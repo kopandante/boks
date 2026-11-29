@@ -286,7 +286,7 @@ func TestReattachOnDocker(t *testing.T) {
 	docker("pull", "-q", image)
 	// A server of twenty apps, each on its own network and on one they all use: subnets of its own, as
 	// docker's default pools run out on a runner well before forty networks.
-	server := func(set, broken int) []Fragment {
+	server := func(set int) []Fragment {
 		quiet("rm", "-f", Container)
 		docker("network", "create", "--subnet", fmt.Sprintf("10.%d.250.0/24", 200+set), "it-home")
 		docker("network", "create", "--subnet", fmt.Sprintf("10.%d.251.0/24", 200+set), "boks-itshared")
@@ -302,14 +302,8 @@ func TestReattachOnDocker(t *testing.T) {
 			net, c := "boks-"+app, app+"-v1-1"
 			docker("network", "create", "--subnet", fmt.Sprintf("10.%d.%d.0/24", 200+set, i), net)
 			t.Cleanup(func() { quiet("rm", "-f", c); quiet("network", "rm", net) })
-			if i == broken {
-				// Created and never started, so that its network can be removed between the read and the join.
-				docker("create", "--name", c, "--label", "boks.app="+app, "--network", net, image, "sleep", "600")
-				docker("network", "connect", "boks-itshared", c)
-			} else {
-				docker("run", "-d", "--name", c, "--label", "boks.app="+app, "--network", net, image, "sleep", "600")
-				docker("network", "connect", "boks-itshared", c)
-			}
+			docker("run", "-d", "--name", c, "--label", "boks.app="+app, "--network", net, image, "sleep", "600")
+			docker("network", "connect", "boks-itshared", c)
 			fs = append(fs, Fragment{App: app, Routes: []Route{{Host: app + ".example.com", Dial: c + ":80"}}})
 		}
 		return append(fs, Fragment{App: "gone", Routes: []Route{{Host: "gone.example.com", Dial: "it-gone-v1-1:80"}}})
@@ -318,7 +312,7 @@ func TestReattachOnDocker(t *testing.T) {
 		return strings.Fields(docker("container", "inspect", "--format", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", Container))
 	}
 
-	fs := server(1, -1)
+	fs := server(1)
 	h := &onHost{}
 	var log strings.Builder
 	start := time.Now()
@@ -347,10 +341,15 @@ func TestReattachOnDocker(t *testing.T) {
 	quiet("network", "rm", "it-home")
 	quiet("network", "rm", "boks-itshared")
 
-	fs = server(2, 10)
+	fs = server(2)
 	t.Logf("the 10th container before the read: %s", docker("container", "inspect", "--format", "{{.State.Status}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", "it10-v1-1"))
+	// A deploy retiring app it10 between the read and the join: its container, then its network, go.
 	h = &onHost{afterRead: func() {
+		docker("rm", "-f", "it10-v1-1")
 		docker("network", "rm", "boks-it10")
+		if out, _ := exec.Command("docker", "network", "inspect", "boks-it10").CombinedOutput(); !strings.Contains(string(out), "not found") {
+			t.Fatalf("boks-it10 is still there: %s", out)
+		}
 	}}
 	err := reattach(context.Background(), h, io.Discard, fs)
 	if err == nil || !strings.Contains(err.Error(), "the route of it10.example.com cannot reach it10-v1-1: joining network boks-it10:") {
