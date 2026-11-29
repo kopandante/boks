@@ -240,6 +240,8 @@ type onHost struct {
 	calls int
 	// afterRead runs once the first call is done: what changes on the server between the read and the join.
 	afterRead func()
+	// said is what each call printed, or its failure.
+	said []string
 }
 
 func (h *onHost) Run(ctx context.Context, args ...string) (string, error) {
@@ -251,8 +253,11 @@ func (h *onHost) Run(ctx context.Context, args ...string) (string, error) {
 	var out, errb strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("%s: %w: %s", args[0], err, strings.TrimSpace(errb.String()))
+		err = fmt.Errorf("%s: %w: %s", args[0], err, strings.TrimSpace(errb.String()))
+		h.said = append(h.said, err.Error())
+		return "", err
 	}
+	h.said = append(h.said, out.String())
 	return strings.TrimSpace(out.String()), nil
 }
 
@@ -343,12 +348,13 @@ func TestReattachOnDocker(t *testing.T) {
 	quiet("network", "rm", "boks-itshared")
 
 	fs = server(2, 10)
+	t.Logf("the 10th container before the read: %s", docker("container", "inspect", "--format", "{{.State.Status}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", "it10-v1-1"))
 	h = &onHost{afterRead: func() {
 		docker("network", "rm", "boks-it10")
 	}}
 	err := reattach(context.Background(), h, io.Discard, fs)
 	if err == nil || !strings.Contains(err.Error(), "the route of it10.example.com cannot reach it10-v1-1: joining network boks-it10:") {
-		t.Fatalf("want the join refused naming boks-it10, got %v", err)
+		t.Fatalf("want the join refused naming boks-it10, got %v; the calls said:\n%s", err, strings.Join(h.said, "\n---\n"))
 	}
 	nets = on()
 	for i := range 20 {
