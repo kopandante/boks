@@ -15,6 +15,10 @@ import (
 // asideName is the proxy container an upgrade set aside, kept until the new one answers.
 const asideName = Container + ".old"
 
+// nextName is the new proxy an upgrade makes while the old one serves: created and put on the routes'
+// networks under this name, renamed to the proxy's only once the old one has stopped.
+const nextName = Container + ".new"
+
 // Image is the image the proxy container was created from; "" when there is no proxy.
 func Image(ctx context.Context, r remote.Runner) (string, error) {
 	out, err := r.Run(ctx, "sh", "-c", "docker inspect -f '{{.Config.Image}}' "+Container+" 2>/dev/null || true")
@@ -23,7 +27,8 @@ func Image(ctx context.Context, r remote.Runner) (string, error) {
 
 // Upgrade replaces the running proxy with one created from image — what `boks proxy upgrade` does,
 // since a boot leaves a running proxy alone. It is a short outage on 80 and 443, open WebSockets
-// included: stop, swap, start. Everything that can refuse does so before the stop: a swap an earlier
+// included: the new container is made and joined to the routes' networks while the old one serves,
+// then the old one stops and the new one starts under its name. Everything that can refuse does so before the stop: a swap an earlier
 // run left cut, a deploy of some app in progress (its reload would meet no proxy), an image that does
 // not pull, a config the new Caddy refuses, an image older than the one running (unless force). Then
 // begin is called with the image the proxy runs, and an error from it stops the upgrade with nothing
@@ -101,7 +106,6 @@ func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, 
 	if err := begin(current); err != nil {
 		return fmt.Errorf("%w; the proxy was not touched", err)
 	}
-	fmt.Fprintf(log, "proxy: replacing %s with %s — 80 and 443 are down until it answers\n", current, image)
 	if err := swapProxy(ctx, r, log, current, image, abs, fs, want); err != nil {
 		return err
 	}
@@ -133,17 +137,38 @@ func checkIdle(ctx context.Context, r remote.Runner) error {
 	return nil
 }
 
-// swapProxy replaces the proxy running current with one created from image in shape s: stop, set aside,
-// create and start the new one; any failure after the stop puts the old one back.
+// swapProxy replaces the proxy running current with one created from image in shape s. The new one is
+// created and joined to the routes' networks under nextName while the old one serves — a network
+// connect per app is the slow part on a server of many — since its ports are taken only when it starts;
+// a failure there removes it and leaves the old proxy as it was. Then the old one stops and is set
+// aside, and the new one takes the proxy's name and starts; any failure after the stop puts the old
+// one back.
 func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, s Shape) error {
+	// A new container left by a run cut before its stop never served: removed, as is a failed one.
+	drop := func() error {
+		if _, err := r.Run(context.WithoutCancel(ctx), "docker", "rm", "-f", nextName); err != nil {
+			return fmt.Errorf("removing %s: %w", nextName, err)
+		}
+		return nil
+	}
+	if err := drop(); err != nil {
+		return fmt.Errorf("%w; the proxy was not touched", err)
+	}
+	if _, err := r.Run(ctx, createArgs(nextName, image, abs, s)...); err != nil {
+		return errors.Join(fmt.Errorf("creating the new proxy: %w; the proxy was not touched", err), drop())
+	}
+	if err := reattachAs(ctx, r, log, fs, nextName); err != nil {
+		return errors.Join(fmt.Errorf("%w; the proxy was not touched", err), drop())
+	}
+	fmt.Fprintf(log, "proxy: replacing %s with %s — 80 and 443 are down until it answers\n", current, image)
 	if _, err := r.Run(ctx, "docker", "stop", Container); err != nil {
-		return putBack(ctx, r, current, fmt.Errorf("stopping the proxy: %w", err))
+		return errors.Join(putBack(ctx, r, current, fmt.Errorf("stopping the proxy: %w", err)), drop())
 	}
 	if _, err := r.Run(ctx, "docker", "rename", Container, asideName); err != nil {
-		return putBack(ctx, r, current, fmt.Errorf("setting the proxy aside: %w", err))
+		return errors.Join(putBack(ctx, r, current, fmt.Errorf("setting the proxy aside: %w", err)), drop())
 	}
-	if err := startNew(ctx, r, log, image, abs, fs, s); err != nil {
-		return putBack(ctx, r, current, fmt.Errorf("the new proxy failed: %w", err))
+	if err := startNew(ctx, r); err != nil {
+		return errors.Join(putBack(ctx, r, current, fmt.Errorf("the new proxy failed: %w", err)), drop())
 	}
 	if _, err := r.Run(ctx, "docker", "rm", "-v", asideName); err != nil {
 		fmt.Fprintf(log, "warning: the old proxy %s could not be removed: %v\n", asideName, err)
@@ -151,13 +176,10 @@ func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, ima
 	return nil
 }
 
-// startNew creates the proxy from image in shape s, on the networks its routes dial, and waits for it
-// to answer with the sysctl a lossless reload needs.
-func startNew(ctx context.Context, r remote.Runner, log io.Writer, image, abs string, fs []Fragment, s Shape) error {
-	if _, err := r.Run(ctx, CreateArgs(image, abs, s)...); err != nil {
-		return err
-	}
-	if err := reattach(ctx, r, log, fs); err != nil {
+// startNew gives the new proxy the proxy's name, starts it and waits for it to answer with the sysctl
+// a lossless reload needs.
+func startNew(ctx context.Context, r remote.Runner) error {
+	if _, err := r.Run(ctx, "docker", "rename", nextName, Container); err != nil {
 		return err
 	}
 	if _, err := r.Run(ctx, "docker", "start", Container); err != nil {

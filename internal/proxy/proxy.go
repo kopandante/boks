@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -194,7 +195,12 @@ func stateDir(ctx context.Context, r remote.Runner) (string, error) {
 // gone has no network to join and costs a warning; any other failure is the boot's, because a route to
 // a container that runs and cannot be reached is an outage the boot would otherwise report as a success.
 func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment) error {
-	on, err := networks(ctx, r)
+	return reattachAs(ctx, r, log, fs, Container)
+}
+
+// reattachAs is reattach for the proxy container named name.
+func reattachAs(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment, name string) error {
+	on, err := containerNetworks(ctx, r, name)
 	if err != nil {
 		return err
 	}
@@ -221,7 +227,7 @@ func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment
 				if joined[net] {
 					continue
 				}
-				if err := Connect(ctx, r, log, net); err != nil {
+				if err := connectAs(ctx, r, log, net, name); err != nil {
 					return fmt.Errorf("the route of %s cannot reach %s: %w", rt.Host, c, err)
 				}
 				joined[net] = true
@@ -359,7 +365,12 @@ func On(ctx context.Context, r remote.Runner, network string) (bool, error) {
 
 // networks are the networks the proxy is attached to.
 func networks(ctx context.Context, r remote.Runner) ([]string, error) {
-	out, err := r.Run(ctx, "docker", "container", "ls", "-a", "--filter", "name=^"+Container+"$", "--format", "{{.Networks}}")
+	return containerNetworks(ctx, r, Container)
+}
+
+// containerNetworks are the networks the container named name is attached to.
+func containerNetworks(ctx context.Context, r remote.Runner, name string) ([]string, error) {
+	out, err := r.Run(ctx, "docker", "container", "ls", "-a", "--filter", "name=^"+regexp.QuoteMeta(name)+"$", "--format", "{{.Networks}}")
 	if err != nil {
 		return nil, fmt.Errorf("checking the proxy's networks: %w", err)
 	}
@@ -370,8 +381,12 @@ func networks(ctx context.Context, r remote.Runner) ([]string, error) {
 // to by name. The proxy joins only the networks of apps whose routes it holds: an app is reached
 // through the proxy, not the proxy through every app.
 func Connect(ctx context.Context, r remote.Runner, log io.Writer, network string) error {
+	return connectAs(ctx, r, log, network, Container)
+}
+
+func connectAs(ctx context.Context, r remote.Runner, log io.Writer, network, name string) error {
 	fmt.Fprintf(log, "proxy: joining network %s\n", network)
-	_, err := r.Run(ctx, "docker", "network", "connect", network, Container)
+	_, err := r.Run(ctx, "docker", "network", "connect", network, name)
 	return err
 }
 

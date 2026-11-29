@@ -116,11 +116,11 @@ func (s *swap) act(cmd string, args []string) (string, error) {
 		}
 		delete(s.boxes, args[2])
 		s.boxes[args[3]] = b
-	case strings.HasPrefix(cmd, "docker create --name "+Container):
-		if _, taken := s.boxes[Container]; taken {
+	case strings.HasPrefix(cmd, "docker create --name "):
+		if _, taken := s.boxes[args[3]]; taken {
 			return "", errors.New("name in use")
 		}
-		s.boxes[Container] = box{"created", args[len(args)-5], Kind}
+		s.boxes[args[3]] = box{"created", args[len(args)-5], Kind}
 	case strings.HasPrefix(cmd, "docker start "):
 		b, ok := s.boxes[args[2]]
 		if !ok {
@@ -130,7 +130,7 @@ func (s *swap) act(cmd string, args []string) (string, error) {
 		s.boxes[args[2]] = b
 	case strings.HasPrefix(cmd, "docker rm "):
 		delete(s.boxes, args[len(args)-1])
-	case strings.HasPrefix(cmd, "docker container ls -a --filter name=^"+Container+"$"):
+	case strings.HasPrefix(cmd, "docker container ls -a --filter name=^"):
 		return "boks", nil
 	case strings.HasPrefix(cmd, "docker exec "+Container+" "):
 		if p.state != "running" {
@@ -191,8 +191,9 @@ func TestUpgradeChecksFirstThenSwaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	order := []string{"sh -c for d in /tmp/boks-*.lock", "docker pull " + newImage, "docker run --rm", "BEGIN " + oldImage,
-		"docker stop boks-proxy", "docker rename boks-proxy boks-proxy.old", "docker create --name boks-proxy",
-		"docker network connect boks-web boks-proxy", "docker start boks-proxy", "docker exec boks-proxy wget",
+		"docker rm -f boks-proxy.new", "docker create --name boks-proxy.new", "docker network connect boks-web boks-proxy.new",
+		"docker stop boks-proxy", "docker rename boks-proxy boks-proxy.old", "docker rename boks-proxy.new boks-proxy",
+		"docker start boks-proxy", "docker exec boks-proxy wget",
 		"docker exec boks-proxy cat /proc/sys", "docker rm -v boks-proxy.old"}
 	last := -1
 	for _, p := range order {
@@ -277,13 +278,12 @@ func TestUpgradePutsTheOldProxyBack(t *testing.T) {
 	cases := map[string]func(*swap){
 		"the new one does not answer": func(s *swap) { s.only["docker exec boks-proxy wget"] = errors.New("connection refused") },
 		"the new one does not start":  func(s *swap) { s.only["docker start boks-proxy"] = errors.New("port is allocated") },
-		"create fails":                func(s *swap) { s.fail["docker create"] = errors.New("no space left") },
-		"a network does not connect":  func(s *swap) { s.fail["docker network connect"] = errors.New("network not found") },
 		"the stop fails":              func(s *swap) { s.fail["docker stop"] = errors.New("timeout") },
 		"the stop's reply is lost":    func(s *swap) { s.lost["docker stop"] = true },
 		"the stop is still under way": func(s *swap) { s.slow = true },
 		"the rename fails":            func(s *swap) { s.fail["docker rename boks-proxy boks-proxy.old"] = errors.New("refused") },
 		"the rename's reply is lost":  func(s *swap) { s.lost["docker rename boks-proxy boks-proxy.old"] = true },
+		"the new one is not renamed":  func(s *swap) { s.fail["docker rename boks-proxy.new"] = errors.New("refused") },
 	}
 	for name, setup := range cases {
 		s := newSwap(oldImage)
@@ -294,6 +294,39 @@ func TestUpgradePutsTheOldProxyBack(t *testing.T) {
 		}
 		if want := map[string]box{Container: {"running", oldImage, Kind}}; !maps.Equal(s.boxes, want) {
 			t.Errorf("%s: want the old proxy alone, running: %v\n%s", name, s.boxes, strings.Join(s.calls, "\n"))
+		}
+	}
+}
+
+// The new proxy is made and joined to the routes' networks while the old one serves: a failure there —
+// or a new container left by an earlier run cut there — removes it and does not stop the old one.
+func TestUpgradeMakesTheNewProxyBeforeTheStop(t *testing.T) {
+	cases := map[string]func(*swap){
+		"create fails":               func(s *swap) { s.fail["docker create"] = errors.New("no space left") },
+		"a network does not connect": func(s *swap) { s.fail["docker network connect"] = errors.New("network not found") },
+		"a cut run left a new one":   func(s *swap) { s.boxes[nextName] = box{"created", oldImage, Kind} },
+	}
+	for name, setup := range cases {
+		s := newSwap(oldImage)
+		setup(s)
+		_, err := s.upgrade(t)
+		if s.boxes[nextName].image == oldImage {
+			t.Errorf("%s: want the left new container removed: %v", name, s.boxes)
+		}
+		if name == "a cut run left a new one" {
+			if err != nil || s.boxes[Container].image != newImage {
+				t.Errorf("%s: want the upgrade through, got %v %v", name, err, s.boxes)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "the proxy was not touched") {
+			t.Errorf("%s: want the failure, the proxy untouched, got %v", name, err)
+		}
+		if i := s.at("docker stop"); i >= 0 {
+			t.Errorf("%s: want no stop, got one:\n%s", name, strings.Join(s.calls, "\n"))
+		}
+		if want := map[string]box{Container: {"running", oldImage, Kind}}; !maps.Equal(s.boxes, want) {
+			t.Errorf("%s: want the old proxy alone, running: %v", name, s.boxes)
 		}
 	}
 }

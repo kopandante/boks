@@ -145,7 +145,8 @@ func reshapeServer() *swap {
 var openEgress = Policy{Revision: 1, Egress: &Egress{Port: 3128, Allow: []string{"203.0.113.10/32"}, Ports: []int{443}}}
 
 // A policy that needs another container makes it again with the image the proxy runs — after the
-// forward proxy and the config are asked of the running Caddy, before anything stops.
+// forward proxy and the config are asked of the running Caddy, and the new container is made, before
+// anything stops.
 func TestReshapePublishesTheEgressPort(t *testing.T) {
 	s := reshapeServer()
 	if err := Reshape(context.Background(), s, io.Discard, openEgress); err != nil {
@@ -153,7 +154,7 @@ func TestReshapePublishesTheEgressPort(t *testing.T) {
 	}
 	mods, valid, stop, create := s.at("docker exec "+Container+" caddy list-modules"), s.at("docker exec "+Container+" caddy validate"),
 		s.at("docker stop "+Container), s.at("docker create --name "+Container)
-	if mods < 0 || valid < mods || stop < valid || create < stop {
+	if mods < 0 || valid < mods || create < valid || stop < create {
 		t.Errorf("order: modules %d validate %d stop %d create %d\n%v", mods, valid, stop, create, s.calls)
 	}
 	if c := s.calls[create]; !strings.Contains(c, "-p 3128:3128") || !strings.Contains(c, " "+oldImage+" caddy run") {

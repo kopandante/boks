@@ -1167,8 +1167,12 @@ func caddyRunning(ctx context.Context, r remote.Runner) (bool, error) {
 // every request, and Docker rotates no log by default: the proxy's log is capped at 5 × 10 MB, with
 // the driver named so the caps apply whatever the daemon's default driver is. s adds what the server's
 // policy needs: the egress port and the hosts file.
-func CreateArgs(image, abs string, s Shape) []string {
-	args := []string{"docker", "create", "--name", Container, "--restart", "unless-stopped", "--label", "boks.proxy=" + Kind,
+func CreateArgs(image, abs string, s Shape) []string { return createArgs(Container, image, abs, s) }
+
+// createArgs are CreateArgs for a container named name: an upgrade makes the new proxy under another
+// name while the old one still serves.
+func createArgs(name, image, abs string, s Shape) []string {
+	args := []string{"docker", "create", "--name", name, "--restart", "unless-stopped", "--label", "boks.proxy=" + Kind,
 		"--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=5",
 		"--sysctl", migrateReq + "=1", "--network", Network, "-p", "80:80", "-p", "443:443"}
 	args = append(args, s.args()...)
