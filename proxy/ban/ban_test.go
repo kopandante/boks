@@ -758,3 +758,93 @@ func TestDenyRangesMustParse(t *testing.T) {
 		t.Errorf("want refused naming deny_ranges: %v", err)
 	}
 }
+
+// A trap bans on the first request to its paths: that request and every later one of the address,
+// to any path, get 403, and the journal's line names the path. Another address is untouched.
+func TestATrapBansOnTheFirstRequest(t *testing.T) {
+	fixture(t)
+	h, logs := provisioned(t, `{"duration": "24h", "rules": [
+		{"name": "pages", "limit": 120, "window": "1m", "class": "page"},
+		{"name": "scanner-paths", "window": "1m", "trap": true, "paths": ["^/\\.env", "^/config\\.php$"]}]}`)
+	if code := serve(t, h, request("198.51.100.1", "/ru/catalog")); code != 200 {
+		t.Fatalf("a page before the trap: %d", code)
+	}
+	if code := serve(t, h, request("198.51.100.1", "/.env.backup")); code != 403 {
+		t.Errorf("the trap's first request: want 403, got %d", code)
+	}
+	if code := serve(t, h, request("198.51.100.1", "/ru/catalog")); code != 403 {
+		t.Errorf("a page after the trap: want 403, got %d", code)
+	}
+	if code := serve(t, h, request("198.51.100.2", "/ru/catalog")); code != 200 {
+		t.Errorf("another address: %d", code)
+	}
+	l := logs.FilterMessage("address banned").All()
+	if len(l) != 1 || l[0].ContextMap()["rule"] != "scanner-paths" || l[0].ContextMap()["path"] != "/.env.backup" {
+		t.Errorf("want one line naming the trap and its path: %v", l)
+	}
+}
+
+// A request a browser made from another site's page is not counted by a trap — any page can embed
+// …/config.php as an image — while the same request from the address itself is. A rule that is not a
+// trap counts it as before.
+func TestATrapSkipsCrossSiteRequests(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, `{"duration": "24h", "rules": [
+		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/config\\.php$"]},
+		{"name": "count", "limit": 100, "window": "1m", "paths": ["^/config\\.php$"]}]}`)
+	for _, site := range []string{"cross-site", "Cross-Site"} {
+		if code := serve(t, h, request("198.51.100.3", "/config.php", "Sec-Fetch-Site", site, "Sec-Fetch-Dest", "image")); code != 200 {
+			t.Errorf("Sec-Fetch-Site %s: want 200, got %d", site, code)
+		}
+	}
+	if got := shared.counters("198.51.100.3"); !maps.Equal(got, map[string]int{"count": 2}) {
+		t.Errorf("want only the rule that is not a trap counting cross-site requests: %v", got)
+	}
+	for _, site := range []string{"same-origin", "same-site", "none", ""} {
+		ip := "198.51.100." + fmt.Sprint(10+len(site))
+		if code := serve(t, h, request(ip, "/config.php", "Sec-Fetch-Site", site)); code != 403 {
+			t.Errorf("Sec-Fetch-Site %q: want 403, got %d", site, code)
+		}
+	}
+}
+
+// An exempt address and a private one are never banned by a trap: their request passes and the
+// journal keeps a line with the path, so whose it was can be asked afterwards.
+func TestATrapSparesExemptAddressesAndLogsThem(t *testing.T) {
+	fixture(t)
+	h, logs := provisioned(t, `{"duration": "24h", "exempt_ranges": ["203.0.113.0/24"], "rules": [
+		{"name": "scanner-paths", "window": "1m", "trap": true, "paths": ["^/\\.env"]}]}`)
+	for _, ip := range []string{"203.0.113.9", "10.88.0.6"} {
+		for i := 0; i < 2; i++ {
+			if code := serve(t, h, request(ip, "/.env")); code != 200 {
+				t.Errorf("%s: want 200, got %d", ip, code)
+			}
+		}
+	}
+	if serve(t, h, request("203.0.113.9", "/ru")) != 200 || logs.FilterMessage("address banned").Len() != 0 {
+		t.Errorf("want no ban of an exempt address")
+	}
+	spared := logs.FilterMessage("trap spared").All()
+	if len(spared) != 4 || spared[0].ContextMap()["path"] != "/.env" || spared[0].ContextMap()["ip"] != "203.0.113.9" {
+		t.Errorf("want a line per spared trap request with its path: %d lines", len(spared))
+	}
+}
+
+// A trap needs paths — without them it would ban every address on its first request — and takes no
+// limit; a rule that is not a trap still needs one.
+func TestValidateRefusesATrapWithoutPathsOrWithALimit(t *testing.T) {
+	for _, c := range []struct{ rule, want string }{
+		{`{"name": "t", "window": "1m", "trap": true}`, "without paths"},
+		{`{"name": "t", "limit": 1, "window": "1m", "trap": true, "paths": ["^/\\.env"]}`, "limit goes without it"},
+		{`{"name": "t", "window": "1m", "paths": ["^/\\.env"]}`, "must be at least 1"},
+	} {
+		var h Handler
+		if err := json.Unmarshal([]byte(`{"duration": "24h", "rules": [`+c.rule+`]}`), &h); err != nil {
+			t.Fatal(err)
+		}
+		h.MaxTracked, h.MaxFingerprints = 1, 1
+		if err := h.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: want %q, got %v", c.rule, c.want, err)
+		}
+	}
+}

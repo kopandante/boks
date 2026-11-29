@@ -110,6 +110,11 @@ type Rule struct {
 	Class string `json:"class,omitempty"`
 	// Paths are patterns on the cleaned path.
 	Paths []string `json:"paths,omitempty"`
+	// Trap makes the rule a path no site has and only scanners ask for (/.env, /config.php): its first
+	// request bans, so Limit goes without it, and Paths are required. A request a browser made from
+	// another site's page (Sec-Fetch-Site: cross-site) is not counted: any page can embed an image of
+	// …/config.php, and its visitors would be banned for it.
+	Trap bool `json:"trap,omitempty"`
 }
 
 // rule is a Rule with its paths compiled.
@@ -119,6 +124,7 @@ type rule struct {
 	window time.Duration
 	class  string
 	paths  []*regexp.Regexp
+	trap   bool
 }
 
 // declared are the handler's rules as its config gives them: Rules, or Limit and Window as default.
@@ -146,7 +152,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	}
 	h.rules = nil
 	for _, d := range h.declared() {
-		r := rule{name: d.Name, limit: d.Limit, window: time.Duration(d.Window), class: d.Class}
+		r := rule{name: d.Name, limit: d.Limit, window: time.Duration(d.Window), class: d.Class, trap: d.Trap}
 		if r.class == "" {
 			r.class = "all"
 		}
@@ -220,7 +226,11 @@ func (h *Handler) Validate() error {
 			return errors.New("rules: a rule without a name")
 		case names[r.Name]:
 			return fmt.Errorf("rules[%s]: the name is used twice", r.Name)
-		case r.Limit < 1:
+		case r.Trap && len(r.Paths) == 0:
+			return fmt.Errorf("rules[%s]: a trap without paths would ban every address on its first request", r.Name)
+		case r.Trap && r.Limit != 0:
+			return fmt.Errorf("rules[%s]: limit %d: a trap bans on its first request, limit goes without it", r.Name, r.Limit)
+		case !r.Trap && r.Limit < 1:
 			return fmt.Errorf("rules[%s]: limit %d: must be at least 1", r.Name, r.Limit)
 		case r.Window <= 0:
 			return fmt.Errorf("rules[%s]: window %s: must be positive", r.Name, time.Duration(r.Window))
@@ -256,6 +266,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		return refuse(w, "Forbidden\n")
 	}
 	if h.exemptAddr(addr) || h.keyed(r) {
+		if t, ok := h.trapped(r); ok {
+			// An exempt address or a partner's read is never banned; its trap request is kept in the
+			// journal, so whose it was can be asked afterwards.
+			h.logger.Info("trap spared", zap.String("ip", addr.String()), zap.String("host", r.Host),
+				zap.String("rule", t), zap.String("path", r.URL.Path), zap.String("user_agent", sample(r.UserAgent())))
+		}
 		return next.ServeHTTP(w, r)
 	}
 	if h.Heuristics.on() && forged(r.Header) && h.flag(r, addr) {
@@ -266,7 +282,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		return refuse(w, tooMany)
 	case newlyBanned:
 		h.logger.Warn("address banned", zap.String("ip", addr.String()), zap.String("host", r.Host),
-			zap.String("rule", v.rule.name), zap.Int("count", v.count), zap.Stringer("window", v.rule.window),
+			zap.String("rule", v.rule.name), zap.String("path", r.URL.Path), zap.Int("count", v.count), zap.Stringer("window", v.rule.window),
 			zap.String("until", v.until.UTC().Format(time.RFC3339)))
 		return refuse(w, tooMany)
 	case full:
@@ -377,6 +393,8 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		switch {
 		case ru.class == "page" && !page, ru.class == "api" && !api:
 			continue
+		case ru.trap && strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site"):
+			continue
 		case len(ru.paths) > 0:
 			if !slices.ContainsFunc(ru.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
 				continue
@@ -387,6 +405,18 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		bits |= 1 << i
 	}
 	return bits
+}
+
+// trapped is the name of the first trap rule counting r, if any: what a request of an address no rule
+// counts would have tripped.
+func (h *Handler) trapped(r *http.Request) (string, bool) {
+	bits := h.counting(r)
+	for i, ru := range h.rules {
+		if ru.trap && bits&(1<<i) != 0 {
+			return ru.name, true
+		}
+	}
+	return "", false
 }
 
 // Interface guards.

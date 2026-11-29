@@ -366,6 +366,11 @@ func TestParseServerBanRejects(t *testing.T) {
 		{rules(`[{name: All, limit: 1, window: 1m}]`), "must match"},
 		{rules(`[{name: a, limit: 1, window: 1m}, {name: a, limit: 2, window: 10m}]`), "ban: rules[a]: the name is used twice"},
 		{rules(`[{name: a, window: 1m}]`), "ban: rules[a]: limit 0: must be at least 1"},
+		// A trap bans on its first request: without paths it would ban every address, and a limit beside
+		// it says something the proxy would not do.
+		{rules(`[{name: a, trap: true}]`), "ban: rules[a]: a trap without paths would ban every address"},
+		{rules(`[{name: a, trap: true, limit: 1, paths: ["^/\\.env"]}]`), "ban: rules[a]: limit 1: a trap bans on its first request"},
+		{rules(`[{name: a, trap: true, paths: ["^/\\.env"], window: 2h}]`), "ban: rules[a]: window: 2h is longer than 1h"},
 		{rules(`[{name: a, limit: 1}]`), `ban: rules[a]: window: "" is not a duration`},
 		{rules(`[{name: a, limit: 1, window: 2h}]`), "ban: rules[a]: window: 2h is longer than 1h"},
 		{rules(`[{name: a, limit: 1, window: 1m, class: pages}]`), `ban: rules[a]: class "pages" must be all, page or api`},
@@ -572,5 +577,19 @@ func TestParseServerRefusesTheWorkerAlone(t *testing.T) {
 	}
 	if _, err := ParseServer([]byte("servers: [a]\nrevision: 1\ntrusted_proxies: [\"2a06:98c0:3600::103\", 173.245.48.0/20]\n")); err != nil {
 		t.Errorf("beside another range: %v", err)
+	}
+}
+
+// A trap takes no limit and a window of DefaultBanWindow when the file names none.
+func TestParseServerBanTrap(t *testing.T) {
+	s, err := ParseServer([]byte("servers: [a]\nrevision: 1\nban:\n  rules:\n    - {name: pages, limit: 120, window: 1m, class: page}\n" +
+		"    - {name: scanner-paths, trap: true, paths: [\"^/\\\\.env\"]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []BanRule{{Name: "pages", Limit: 120, Window: "1m", Class: "page"},
+		{Name: "scanner-paths", Window: DefaultBanWindow, Class: "all", Paths: []string{"^/\\.env"}, Trap: true}}
+	if !reflect.DeepEqual(s.Ban.Rules, want) {
+		t.Errorf("rules: %+v", s.Ban.Rules)
 	}
 }

@@ -155,9 +155,16 @@ const DenyFormat = 9
 // spare_bearer.
 const KeyFormat = 10
 
-// OriginPullFormat is the format of a server whose policy has the trusted proxies' CA, and the newest
-// this boks reads; 11, the CA's first, is read too.
+// OriginPullFormat is the format of a server whose policy has the trusted proxies' CA; 11, the CA's
+// first, is read too.
 const OriginPullFormat = 12
+
+// TrapFormat is the format of a server whose policy has a trap — a ban rule whose first request bans
+// and which leaves out a browser's request from another site's page — and the newest this boks reads.
+// A boks of format 12 would read the rule without the trap: a limit of 0 its proxy refuses, or, put
+// back by hand, a rule that bans the visitors of any page embedding the path. Like 8 to 12, it is
+// written only in the marker, by `boks server apply` of a policy that has one.
+const TrapFormat = 13
 
 func fragmentPath(app string) string { return path.Join(Dir, "routes", app+".json") }
 
@@ -835,9 +842,9 @@ func Fragments(ctx context.Context, r remote.Runner) ([]Fragment, error) {
 		// The format a fragment opens with; one written before it was introduced has none.
 		var format int
 		if json.Unmarshal(v, &format) == nil {
-			if format > OriginPullFormat {
+			if format > TrapFormat {
 				return nil, fmt.Errorf("reading the proxy's routes: a route file has format %d, newer than this boks (%d) knows; "+
-					"update boks before changing this server", format, OriginPullFormat)
+					"update boks before changing this server", format, TrapFormat)
 			}
 			continue
 		}
