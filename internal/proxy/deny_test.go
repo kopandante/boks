@@ -246,8 +246,15 @@ func probeTrapValid(probe string) bool {
 						continue
 					}
 					paths, _ := r["paths"].([]any)
+					for _, p := range paths {
+						if s, _ := p.(string); s == "" {
+							return false
+						}
+					}
+					name, _ := r["name"].(string)
+					window, _ := r["window"].(string)
 					limit, hasLimit := r["limit"]
-					return r["name"] != "" && len(paths) > 0 && (!hasLimit || limit == float64(0)) && r["window"] != ""
+					return name != "" && len(paths) > 0 && (!hasLimit || limit == float64(0)) && window != ""
 				}
 			}
 		}

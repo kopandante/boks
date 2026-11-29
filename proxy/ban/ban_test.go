@@ -967,6 +967,10 @@ func TestATrapNeverBansASearchCrawler(t *testing.T) {
 	for _, c := range []struct{ ip, ua, by string }{
 		{"192.178.4.5", google, "range"},
 		{"157.55.39.20", bing, "range"},
+		{"2001:4860:4801:10::5", google, "range"},
+		{"108.177.2.1", "AdsBot-Google (+http://www.google.com/adsbot.html)", "range"},
+		{"108.177.2.2", "Mediapartners-Google", "range"},
+		{"157.55.39.21", "Mozilla/5.0 (compatible; Googlebot/2.1; bingbot/2.0)", "range"},
 		{"198.51.100.82", "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)", "name"},
 		{"198.51.100.83", "Mozilla/5.0 (compatible; Yeti/1.1; +https://naver.me/spd)", "name"},
 		{"198.51.100.84", "Mozilla/5.0 (compatible; Daum/4.1; +http://cs.daum.net/faq/15/4118.html?faqId=28966) Daumoa", "name"},
@@ -981,7 +985,11 @@ func TestATrapNeverBansASearchCrawler(t *testing.T) {
 			t.Errorf("%s: want two lines spared by %s: %v", c.ip, c.by, l)
 		}
 	}
-	for _, c := range []struct{ ip, ua string }{{"198.51.100.85", google}, {"198.51.100.86", bing}, {"198.51.100.87", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}} {
+	for _, c := range []struct{ ip, ua string }{
+		{"198.51.100.85", google}, {"198.51.100.86", bing}, {"198.51.100.87", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+		{"157.55.39.22", google}, {"192.178.4.7", bing}, {"192.178.4.8", "AdsBot-Google (+http://www.google.com/adsbot.html)"},
+		{"2001:db8::85", google},
+	} {
 		if code := serve(t, h, request(c.ip, "/wp-login.php", "User-Agent", c.ua)); code != 403 {
 			t.Errorf("%s from %s: want 403, got %d", c.ua, c.ip, code)
 		}
@@ -991,7 +999,7 @@ func TestATrapNeverBansASearchCrawler(t *testing.T) {
 // Every robot's ranges file reads, and each holds the ranges of its owner's list.
 func TestCrawlerRanges(t *testing.T) {
 	ps := crawlerRanges()
-	for f, at := range map[string]string{"common-crawlers.json": "66.249.66.1", "bingbot.json": "40.77.167.10"} {
+	for f, at := range map[string]string{"common-crawlers.json": "66.249.66.1", "special-crawlers.json": "108.177.2.1", "bingbot.json": "40.77.167.10"} {
 		if len(ps[f]) < 10 {
 			t.Errorf("%s: %d ranges", f, len(ps[f]))
 		}
@@ -1091,5 +1099,47 @@ func TestATrapOutlastsARulesBan(t *testing.T) {
 	c.add(41 * time.Minute)
 	if code := serve(t, h, request("198.51.100.120", "/ru")); code != 200 {
 		t.Errorf("past the trap's ban: want 200, got %d", code)
+	}
+}
+
+// With the traps' half of the table full, an address a rule banned stays banned on the bait, though no
+// rule but the trap counts it.
+func TestARulesBanHoldsOnTheBaitWithTheTrapsFull(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, `{"duration": "1h", "max_tracked": 4, "rules": [{"name": "pages", "limit": 1, "window": "1m", "paths": ["^/ru"]},
+		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`)
+	for i := range 2 {
+		if code := serve(t, h, request(fmt.Sprintf("198.51.100.%d", 130+i), "/.env")); code != 403 {
+			t.Fatalf("bait %d within the traps' half: want 403, got %d", i, code)
+		}
+	}
+	serve(t, h, request("198.51.100.140", "/ru"))
+	if code := serve(t, h, request("198.51.100.140", "/ru")); code != 403 {
+		t.Fatalf("the rule's ban: %d", code)
+	}
+	if code := serve(t, h, request("198.51.100.140", "/.env")); code != 403 {
+		t.Errorf("the bait from the rule-banned address with the traps full: want 403, got %d", code)
+	}
+	if code := serve(t, h, request("198.51.100.141", "/.env")); code != 200 {
+		t.Errorf("the bait from a new address with the traps full: want 200, got %d", code)
+	}
+}
+
+// A rule's ban from before a reload that shortened duration is not cut short by the trap's.
+func TestATrapKeepsALongerRulesBan(t *testing.T) {
+	c := fixture(t)
+	const rules = `"rules": [{"name": "all", "limit": 1, "window": "1m"}, {"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`
+	long, _ := provisioned(t, `{"duration": "24h", `+rules)
+	serve(t, long, request("198.51.100.150", "/ru"))
+	if code := serve(t, long, request("198.51.100.150", "/ru")); code != 403 {
+		t.Fatalf("the rule's ban: %d", code)
+	}
+	short, _ := provisioned(t, `{"duration": "1h", `+rules)
+	if code := serve(t, short, request("198.51.100.150", "/.env")); code != 403 {
+		t.Fatalf("the bait while banned: %d", code)
+	}
+	c.add(2 * time.Hour)
+	if code := serve(t, short, request("198.51.100.150", "/ru")); code != 403 {
+		t.Errorf("past the trap's hour, within the rule's day: want 403, got %d", code)
 	}
 }
