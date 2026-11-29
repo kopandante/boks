@@ -848,3 +848,86 @@ func TestValidateRefusesATrapWithoutPathsOrWithALimit(t *testing.T) {
 		}
 	}
 }
+
+// A trap counts a request only over HTTPS: a browser sends Fetch Metadata only to a secure origin, so
+// over plain HTTP — on port 80, or past Cloudflare from a visitor's http:// — another site's page could
+// have it ask for the bait with nothing to say so.
+func TestATrapCountsOnlyOverHTTPS(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, `{"duration": "24h", "rules": [{"name": "trap", "window": "1m", "trap": true, "paths": ["^/config\\.php$"]}]}`)
+	plain := request("198.51.100.30", "/config.php")
+	plain.TLS = nil
+	for name, r := range map[string]*http.Request{
+		"port 80":             plain,
+		"http past the proxy": request("198.51.100.31", "/config.php", "X-Forwarded-Proto", "http"),
+	} {
+		if code := serve(t, h, r); code != 200 {
+			t.Errorf("%s: want 200, got %d", name, code)
+		}
+	}
+	if n := shared.len(); n != 0 {
+		t.Errorf("want plain HTTP counted by no trap, %d addresses tracked", n)
+	}
+	for _, r := range []*http.Request{request("198.51.100.32", "/config.php"), request("198.51.100.33", "/config.php", "X-Forwarded-Proto", "HTTPS")} {
+		if code := serve(t, h, r); code != 403 {
+			t.Errorf("over HTTPS: want 403, got %d", code)
+		}
+	}
+}
+
+// The bait bans the address even when a banned fingerprint refused it first: the address's next request
+// without the forged headers is refused too, and the rules that are not traps count nothing of it.
+func TestATrapBansPastTheFingerprintsRefusal(t *testing.T) {
+	fixture(t)
+	h, logs := provisioned(t, `{"duration": "24h", "rules": [{"name": "all", "limit": 100000, "window": "1m"},
+		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/config\\.php$"]}],
+		"heuristics": {"mode": "ban", "cluster": {"limit": 5, "window": "10m", "min_addresses": 3}}}`)
+	for n := range 6 {
+		serve(t, h, storm.as(home(n%3), "/"))
+	}
+	if code := serve(t, h, storm.as(home(60), "/")); code != 403 {
+		t.Fatalf("want the fingerprint banned first: %d", code)
+	}
+	if code := serve(t, h, storm.as(home(61), "/config.php")); code != 403 {
+		t.Errorf("the bait with the banned fingerprint: want 403, got %d", code)
+	}
+	if code := serve(t, h, browsers[1].as(home(61), "/")); code != 403 {
+		t.Errorf("the address's next request without the sign: want 403, got %d", code)
+	}
+	if code := serve(t, h, browsers[1].as(home(60), "/")); code != 200 {
+		t.Errorf("an address the fingerprint alone refused: want 200, got %d", code)
+	}
+	if got := shared.counters(home(61)); !maps.Equal(got, map[string]int{"trap": 1}) {
+		t.Errorf("want only the trap counting the refused bait: %v", got)
+	}
+	if l := logs.FilterMessage("address banned").All(); len(l) != 1 || l[0].ContextMap()["ip"] != home(61) {
+		t.Errorf("want one ban, of the bait's address: %v", l)
+	}
+}
+
+// Traps hold at most half the table: a trap's ban keeps its entry for the duration on one request, so
+// past half a new address asking for bait passes unbanned, with one warning, counted by the other rules only.
+func TestATrapHoldsHalfTheTable(t *testing.T) {
+	fixture(t)
+	h, logs := provisioned(t, `{"duration": "24h", "max_tracked": 4, "rules": [{"name": "all", "limit": 100, "window": "1m"},
+		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`)
+	for i := range 2 {
+		if code := serve(t, h, request(fmt.Sprintf("198.51.100.%d", 40+i), "/.env")); code != 403 {
+			t.Fatalf("bait %d within half the table: want 403, got %d", i, code)
+		}
+	}
+	for i := range 2 {
+		if code := serve(t, h, request(fmt.Sprintf("198.51.100.%d", 50+i), "/.env")); code != 200 {
+			t.Errorf("bait %d past half the table: want 200, got %d", i, code)
+		}
+	}
+	if n := logs.FilterMessage("traps hold half the addresses tracked; new addresses asking for bait pass unbanned until old bans end").Len(); n != 1 {
+		t.Errorf("want one warning, got %d", n)
+	}
+	for i := range 2 {
+		serve(t, h, request(fmt.Sprintf("198.51.100.%d", 60+i), "/ru"))
+	}
+	if n := shared.len(); n != 4 {
+		t.Errorf("want the rules tracking the other half: %d addresses tracked", n)
+	}
+}

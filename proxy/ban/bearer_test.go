@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/caddyserver/caddy/v2"
+	"go.uber.org/zap"
 )
 
 var (
@@ -149,5 +150,26 @@ func TestABearerMustBeWhole(t *testing.T) {
 			t.Errorf("%s: want refused, got %v", name, err)
 		}
 		cancel()
+	}
+}
+
+// A partner's keyed read of a path a trap holds passes unbanned, with an info line naming the trap.
+func TestAKeyedReadOfATrapIsSparedAndLogged(t *testing.T) {
+	fixture(t)
+	policy := strings.Replace(keyedPolicy, `"rules": [{"name": "all", "limit": 3, "window": "1m"}]`,
+		`"rules": [{"name": "all", "limit": 3, "window": "1m"}, {"name": "trap", "window": "1m", "trap": true, "paths": ["^/api/encar/\\.env$"]}]`, 1)
+	if policy == keyedPolicy {
+		t.Fatal("the policy has no trap")
+	}
+	h, logs := provisioned(t, policy)
+	if code := serve(t, h, read("198.51.100.70", "cars.glavdoroga.ru", "GET", "/api/encar/.env", "Bearer "+partnerKey)); code != 200 {
+		t.Errorf("a keyed read of the bait: want 200, got %d", code)
+	}
+	if code := serve(t, h, read("198.51.100.70", "cars.glavdoroga.ru", "GET", "/ru", "")); code != 200 {
+		t.Errorf("the address after it: want 200, got %d", code)
+	}
+	l := logs.FilterMessage("trap spared").All()
+	if len(l) != 1 || l[0].Level != zap.InfoLevel || l[0].ContextMap()["rule"] != "trap" || l[0].ContextMap()["path"] != "/api/encar/.env" {
+		t.Errorf("want one info line naming the trap: %v", l)
 	}
 }

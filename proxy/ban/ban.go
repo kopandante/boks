@@ -91,6 +91,7 @@ type Handler struct {
 
 	bearers []*bearer
 	rules   []rule
+	traps   uint64 // bit i for rules[i] that is a trap
 	paths   []*regexp.Regexp
 	ranges  []netip.Prefix
 	deny    []netip.Prefix
@@ -150,9 +151,12 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 	if h.MaxFingerprints == 0 {
 		h.MaxFingerprints = DefaultMaxFingerprints
 	}
-	h.rules = nil
+	h.rules, h.traps = nil, 0
 	for _, d := range h.declared() {
 		r := rule{name: d.Name, limit: d.Limit, window: time.Duration(d.Window), class: d.Class, trap: d.Trap}
+		if r.trap {
+			h.traps |= 1 << len(h.rules)
+		}
 		if r.class == "" {
 			r.class = "all"
 		}
@@ -275,21 +279,36 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		return next.ServeHTTP(w, r)
 	}
 	if h.Heuristics.on() && forged(r.Header) && h.flag(r, addr) {
+		// The bait still bans the address: the fingerprint's refusal alone would let its next request
+		// without the forged headers through. The rules' counts are left as they were before traps.
+		h.count(r, addr, h.counting(r)&h.traps)
 		return refuse(w, "Forbidden\n")
 	}
-	switch v := h.store.hit(addr, h.rules, h.counting(r), time.Duration(h.Duration), h.MaxTracked); v.outcome {
-	case banned:
+	if h.count(r, addr, h.counting(r)) {
 		return refuse(w, tooMany)
+	}
+	return next.ServeHTTP(w, r)
+}
+
+// count counts r of addr toward the rules of counts, writes what the journal is to have of it, and says
+// whether addr is banned.
+func (h *Handler) count(r *http.Request, addr netip.Addr, counts uint64) bool {
+	switch v := h.store.hit(addr, h.rules, counts, time.Duration(h.Duration), h.MaxTracked); v.outcome {
+	case banned:
+		return true
 	case newlyBanned:
 		h.logger.Warn("address banned", zap.String("ip", addr.String()), zap.String("host", r.Host),
 			zap.String("rule", v.rule.name), zap.String("path", r.URL.Path), zap.Int("count", v.count), zap.Stringer("window", v.rule.window),
 			zap.String("until", v.until.UTC().Format(time.RFC3339)))
-		return refuse(w, tooMany)
+		return true
 	case full:
 		h.logger.Error("too many addresses tracked; new ones pass uncounted until old ones expire",
 			zap.Int("max_tracked", h.MaxTracked))
+	case trapsFull:
+		h.logger.Warn("traps hold half the addresses tracked; new addresses asking for bait pass unbanned until old bans end",
+			zap.Int("max_tracked", h.MaxTracked), zap.String("path", r.URL.Path))
 	}
-	return next.ServeHTTP(w, r)
+	return false
 }
 
 // flag counts a flagged request toward its fingerprint's cluster, writes what the journal is to have
@@ -393,7 +412,7 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		switch {
 		case ru.class == "page" && !page, ru.class == "api" && !api:
 			continue
-		case ru.trap && strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site"):
+		case ru.trap && (strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") || !secure(r)):
 			continue
 		case len(ru.paths) > 0:
 			if !slices.ContainsFunc(ru.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
@@ -405,6 +424,18 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		bits |= 1 << i
 	}
 	return bits
+}
+
+// secure says whether r reached the visitor's side over HTTPS: a browser sends Fetch Metadata only to a
+// secure origin, so over plain HTTP another site's page could have it ask for the bait with nothing to
+// tell it from a scanner. Behind a proxy (Cloudflare) X-Forwarded-Proto says what the visitor used; port 80
+// answers with the redirect, and the browser's request to HTTPS says it is cross-site.
+func secure(r *http.Request) bool {
+	if r.TLS == nil {
+		return false
+	}
+	p := r.Header.Get("X-Forwarded-Proto")
+	return p == "" || strings.EqualFold(p, "https")
 }
 
 // trapped is the name of the first trap rule counting r, if any: what a request of an address no rule

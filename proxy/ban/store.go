@@ -31,6 +31,9 @@ type store struct {
 	// full is set while a new address could not be tracked, so the overflow is logged once per
 	// episode rather than per request.
 	full bool
+	// trapsFull is set while traps passed a new address past half the table, so it is logged once per
+	// episode.
+	trapsFull bool
 
 	// prints are the heuristics' clusters by fingerprint, swept at most once a cluster's window, and
 	// printsFull is full for them.
@@ -82,6 +85,7 @@ const (
 	banned              // banned before this request
 	newlyBanned         // this request started the ban
 	full                // the store is full and the address was not counted; first such request
+	trapsFull           // half the store is taken and a new address's bait was not counted by its traps; first such request
 )
 
 type verdict struct {
@@ -108,8 +112,19 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 		// The ban ended: the address starts fresh windows.
 		e.banned, e.counters = time.Time{}, nil
 	}
+	// A trap's ban holds an entry for the whole duration on one request, where a rule's count goes with
+	// its window: past half the table the traps leave a new address's bait to the other rules, so bait
+	// asked from fresh addresses cannot take the table from them.
+	passed := pass
+	if t := traps(rules); e == nil && counts&t != 0 && len(s.entries) >= maxTracked/2 {
+		counts &^= t
+		if !s.trapsFull {
+			passed = trapsFull
+		}
+		s.trapsFull = true
+	}
 	if counts == 0 {
-		return verdict{outcome: pass}
+		return verdict{outcome: passed}
 	}
 	if e == nil {
 		if len(s.entries) >= maxTracked {
@@ -122,6 +137,9 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 			return verdict{outcome: full}
 		}
 		s.full = false
+		if len(s.entries) < maxTracked/2 {
+			s.trapsFull = false
+		}
 		e = &entry{}
 		s.entries[a] = e
 	}
@@ -139,7 +157,7 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 			return verdict{outcome: newlyBanned, rule: r, count: int(c.count), until: e.banned}
 		}
 	}
-	return verdict{outcome: pass}
+	return verdict{outcome: passed}
 }
 
 // counter is e's count for r, a new one when e has none of r's name. A rule of that name whose limit
@@ -293,4 +311,15 @@ func (s *store) denied(a netip.Addr, every time.Duration, max int) bool {
 	}
 	s.logged[a] = now
 	return true
+}
+
+// traps are the bits of rules that are traps.
+func traps(rules []rule) uint64 {
+	var t uint64
+	for i, r := range rules {
+		if r.trap {
+			t |= 1 << i
+		}
+	}
+	return t
 }
