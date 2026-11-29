@@ -101,9 +101,16 @@ type verdict struct {
 
 // hit counts one request of a toward each of rules that counts it — bit i of counts for rules[i] —
 // and says what to do with it. A request no rule counts only asks whether a is banned.
-func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) verdict {
+func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) (v verdict) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	passed := pass
+	// The traps' warning is owed until a verdict carries it: a rule's ban of the same request would lose it.
+	defer func() {
+		if passed == trapsFull && v.outcome != trapsFull {
+			s.trapsFull = false
+		}
+	}()
 	now := s.now()
 	if until, ok := s.trapped[a]; ok {
 		if now.Before(until) {
@@ -111,7 +118,6 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 		}
 		delete(s.trapped, a)
 	}
-	passed := pass
 	if t := counts & traps(rules); t != 0 {
 		counts &^= t
 		if e := s.entries[a]; e != nil && now.Before(e.banned) {
@@ -345,6 +351,8 @@ func (s *store) trap(a netip.Addr, rules []rule, bits uint64, now time.Time, dur
 	s.trapsFull = false
 	until := now.Add(duration)
 	s.trapped[a] = until
+	// As a rule's ban ends with fresh windows, so does a trap's: the counts from before it are gone.
+	delete(s.entries, a)
 	return verdict{outcome: newlyBanned, rule: rules[mathbits.TrailingZeros64(bits)], count: 1, until: until}, true
 }
 

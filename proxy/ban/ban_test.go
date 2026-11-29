@@ -862,6 +862,11 @@ func TestATrapCountsOnlyOverHTTPSAndOnlyFromItsOwnSite(t *testing.T) {
 		"port 80":                plain,
 		"another site's page":    request("198.51.100.31", "/config.php", "Referer", "https://forum.example.org/thread/7"),
 		"another site, any case": request("198.51.100.32", "/config.php", "Referer", "HTTPS://Forum.Example.ORG/"),
+		"port 80 claiming https": func() *http.Request {
+			r := request("198.51.100.37", "/config.php", "X-Forwarded-Proto", "https")
+			r.TLS = nil
+			return r
+		}(),
 	} {
 		if code := serve(t, h, r); code != 200 {
 			t.Errorf("%s: want 200, got %d", name, code)
@@ -942,5 +947,78 @@ func TestATrapHoldsHalfTheTableOfItsOwn(t *testing.T) {
 	}
 	if code := serve(t, h, request("198.51.100.40", "/ru")); code != 200 {
 		t.Errorf("an address whose trap ban ended: want 200, got %d", code)
+	}
+}
+
+// A search engine's robot is never banned by a trap, whatever bait it asks for and over whatever
+// connection: its request passes, with an info line naming the trap; the same request without the
+// robot's name bans.
+func TestATrapNeverBansASearchCrawler(t *testing.T) {
+	fixture(t)
+	h, logs := provisioned(t, `{"duration": "24h", "rules": [{"name": "trap", "window": "1m", "trap": true, "paths": ["\\.php$", "^/\\.env"]}]}`)
+	for i, ua := range []string{
+		"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+		"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm) Chrome/116.0 Safari/537.36",
+		"Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)",
+		"Mozilla/5.0 (compatible; Yeti/1.1; +https://naver.me/spd)",
+		"Mozilla/5.0 (compatible; Daum/4.1; +http://cs.daum.net/faq/15/4118.html?faqId=28966) Daumoa",
+	} {
+		ip := fmt.Sprintf("198.51.100.%d", 80+i)
+		for _, p := range []string{"/wp-login.php", "/.env"} {
+			if code := serve(t, h, request(ip, p, "User-Agent", ua)); code != 200 {
+				t.Errorf("%s %s: want 200, got %d", ua, p, code)
+			}
+		}
+	}
+	if n := logs.FilterMessage("trap spared").Len(); n != 10 {
+		t.Errorf("want a line per spared bait, got %d", n)
+	}
+	if code := serve(t, h, request("198.51.100.90", "/wp-login.php", "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")); code != 403 {
+		t.Errorf("the bait without a robot's name: want 403, got %d", code)
+	}
+}
+
+// A trap's ban lasts its duration and ends with fresh windows, as a rule's does: requests from before it
+// count nothing after.
+func TestATrapsBanLastsItsDurationAndEndsFresh(t *testing.T) {
+	c := fixture(t)
+	h, _ := provisioned(t, `{"duration": "24h", "rules": [{"name": "all", "limit": 3, "window": "1h"},
+		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/config\\.php$"]}]}`)
+	for range 3 {
+		serve(t, h, request("198.51.100.95", "/ru"))
+	}
+	if code := serve(t, h, request("198.51.100.95", "/config.php")); code != 403 {
+		t.Fatalf("the bait: want 403, got %d", code)
+	}
+	c.add(24*time.Hour - time.Minute)
+	if code := serve(t, h, request("198.51.100.95", "/ru")); code != 403 {
+		t.Errorf("a minute before the ban ends: want 403, got %d", code)
+	}
+	c.add(2 * time.Minute)
+	for i := range 3 {
+		if code := serve(t, h, request("198.51.100.95", "/ru")); code != 200 {
+			t.Errorf("request %d after the ban: want 200, got %d", i, code)
+		}
+	}
+}
+
+// The traps' warning is not lost to a rule that bans the same request: the next bait past the traps'
+// half carries it.
+func TestTheTrapsWarningOutlivesARulesBan(t *testing.T) {
+	fixture(t)
+	h, logs := provisioned(t, `{"duration": "24h", "max_tracked": 2, "rules": [{"name": "all", "limit": 1, "window": "1m"},
+		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`)
+	serve(t, h, request("198.51.100.96", "/.env"))
+	serve(t, h, request("198.51.100.97", "/ru"))
+	if code := serve(t, h, request("198.51.100.97", "/.env")); code != 403 {
+		t.Fatalf("past the traps' half, the rule's limit: want 403, got %d", code)
+	}
+	const warn = "traps hold half the addresses tracked; new addresses asking for bait pass unbanned until old bans end"
+	if n := logs.FilterMessage(warn).Len(); n != 0 {
+		t.Fatalf("a rule's ban carries no warning: %d", n)
+	}
+	serve(t, h, request("198.51.100.98", "/.env"))
+	if n := logs.FilterMessage(warn).Len(); n != 1 {
+		t.Errorf("want the warning on the next bait, got %d", n)
 	}
 }

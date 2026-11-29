@@ -130,6 +130,9 @@ func TestATrapMarksFormat13(t *testing.T) {
 	if marker := d.files[Dir+"/routes/_server.json"]; marker != "13\n" {
 		t.Errorf("want the marker at 13: %q", marker)
 	}
+	if conf := strings.Join(strings.Fields(d.files[appliedPath()]), ""); !strings.Contains(conf, `{"name":"scanner-paths","limit":0,"window":"1m","class":"all","paths":["^/\\.env"],"trap":true}`) {
+		t.Errorf("want the trap in the config the proxy loads: %s", conf)
+	}
 	if fs, err := Fragments(context.Background(), d); err != nil || len(fs) != 1 {
 		t.Errorf("want this boks to read past format 13: %+v %v", fs, err)
 	}

@@ -279,6 +279,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 		return next.ServeHTTP(w, r)
 	}
+	if searchCrawler.MatchString(r.UserAgent()) {
+		if t, ok := h.bait(r); ok {
+			h.logger.Info("trap spared", zap.String("ip", addr.String()), zap.String("host", r.Host), zap.String("rule", t),
+				zap.String("path", r.URL.Path), zap.String("user_agent", sample(r.UserAgent())), zap.String("why", "search crawler"))
+		}
+	}
 	if h.Heuristics.on() && forged(r.Header) && h.flag(r, addr) {
 		// The bait still bans the address: the fingerprint's refusal alone would let its next request
 		// without the forged headers through. The rules' counts are left as they were before traps.
@@ -415,7 +421,7 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		switch {
 		case ru.class == "page" && !page, ru.class == "api" && !api:
 			continue
-		case ru.trap && (crossSite(r) || r.TLS == nil):
+		case ru.trap && (crossSite(r) || r.TLS == nil || searchCrawler.MatchString(r.UserAgent())):
 			continue
 		case len(ru.paths) > 0:
 			if !slices.ContainsFunc(ru.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
@@ -427,6 +433,29 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		bits |= 1 << i
 	}
 	return bits
+}
+
+// searchCrawler is the User-Agent of a search engine's robot, which a trap never bans: a robot follows
+// any link it finds, and a page linking /wp-login.php of one of our sites would take the site out of the
+// index for the ban. The name alone is asked — a scanner that claims it escapes the trap, not the rules.
+var searchCrawler = regexp.MustCompile(`(?i)\b(googlebot|google-inspectiontool|storebot-google|adsbot-google|mediapartners-google|` +
+	`bingbot|bingpreview|msnbot|adidxbot|yandex(bot|images|mobilebot|video|media|renderresourcesbot|accessibilitybot)|` +
+	`duckduckbot|applebot|yeti|daumoa|baiduspider)\b`)
+
+// bait is the name of the first trap whose class and paths r matches, whoever sent it.
+func (h *Handler) bait(r *http.Request) (string, bool) {
+	p := path.Clean(r.URL.Path)
+	api := p == "/api" || strings.HasPrefix(p, "/api/")
+	page := r.Method == http.MethodGet && !api && r.Header.Get("Next-Router-Prefetch") == ""
+	for _, ru := range h.rules {
+		if !ru.trap || ru.class == "page" && !page || ru.class == "api" && !api {
+			continue
+		}
+		if slices.ContainsFunc(ru.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
+			return ru.name, true
+		}
+	}
+	return "", false
 }
 
 // crossSite says whether a browser made r from another site's page, which a trap does not count: any page
