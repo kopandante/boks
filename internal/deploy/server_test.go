@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"math/big"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -460,5 +461,30 @@ func TestApplyServerAsksTheServersBoksBeforeTheSwap(t *testing.T) {
 	err = json.Unmarshal([]byte(f.stdin[check]), &c)
 	if asked := c.Policy; err != nil || asked.Revision != 2 || asked.Floor != 2 || asked.Egress == nil {
 		t.Errorf("asked about %q (%v), want next with its floor", f.stdin[check], err)
+	}
+}
+
+// An unban runs under the admission lock and is a line of the server's journal: the address, and what
+// was lifted — "no ban" when there was none, failed when the proxy refused.
+func TestUnbanProxyJournalsTheAddress(t *testing.T) {
+	a := netip.MustParseAddr("198.51.100.7")
+	for answer, want := range map[string]string{
+		`{"addr":"198.51.100.7","rule":true,"trap":true}` + "\nboks-unban 200":   `"result":"ok: rule and trap"`,
+		`{"addr":"198.51.100.7","rule":false,"trap":true}` + "\nboks-unban 200":  `"result":"ok: trap"`,
+		`{"addr":"198.51.100.7","rule":false,"trap":false}` + "\nboks-unban 200": `"result":"ok: no ban"`,
+		"bad\nboks-unban 500": `"result":"failed"`,
+	} {
+		f := upgradeFake()
+		f.out[proxyImage] = "boks-caddy:2.11.7-fp0aab84d-ban13-gate18-go1.27.3"
+		f.out["docker exec boks-proxy curl"] = answer
+		_, err := UnbanProxy(context.Background(), f, io.Discard, a, fixed)
+		j := f.appends[serverLog]
+		if !strings.Contains(j, `"action":"proxy unban","to":"198.51.100.7"`) || !strings.Contains(j, want) || (err != nil) != (want == `"result":"failed"`) {
+			t.Errorf("%q: want %s journaled, got %v %s", answer, want, err, j)
+		}
+		lock, ask, unlock := f.at(admitTake(proxyHolder)), f.at("docker exec boks-proxy curl"), f.at(admitGive(proxyHolder))
+		if lock < 0 || ask < lock || unlock < ask {
+			t.Errorf("%q: want the unban under the admission lock: %v", answer, f.calls)
+		}
 	}
 }

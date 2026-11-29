@@ -1,0 +1,99 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kopandante/boks/internal/remote"
+)
+
+// unbanLevel is the ban level of the first boks-caddy image with the unban route (proxy/ban admin.go).
+const unbanLevel = 13
+
+// unbanPath is the route proxy/ban adds to Caddy's admin API; the module is a separate Go module, so
+// the path is written twice and TestUnbanAsksTheRouteTheModuleServes reads it from there.
+const unbanPath = "/boks/ban/unban"
+
+// Unbanned is what an unban lifted: the ban a rate rule gave the address, the ban a trap gave it, each
+// with the end it had. Neither is the answer for an address that had no ban.
+type Unbanned struct {
+	Addr      string    `json:"addr"`
+	Rule      bool      `json:"rule"`
+	RuleUntil time.Time `json:"rule_until,omitzero"`
+	Trap      bool      `json:"trap"`
+	TrapUntil time.Time `json:"trap_until,omitzero"`
+}
+
+// UnbanAddr is addr as one IP address alone — no range, no name, no zone — in the form the ban
+// handler keys it: an IPv4 address mapped into IPv6 is the IPv4 address.
+func UnbanAddr(addr string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(strings.TrimSpace(addr))
+	if err != nil || a.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("%q is not one IP address: an unban takes one address, not a range or a name", addr)
+	}
+	return a.Unmap(), nil
+}
+
+// Unban lifts the ban of one address in the running proxy: a rate rule's and a trap's, which live in
+// the proxy's memory (a restart clears them all). It asks the route the ban module adds to Caddy's
+// admin API, from inside the container, as a reload does. A fingerprint's ban is its cluster's, of any
+// address, and the policy's deny is the operator's: neither is touched. A proxy from an image before
+// ban13 has no such route and is refused with what to do instead.
+func Unban(ctx context.Context, r remote.Runner, a netip.Addr) (Unbanned, error) {
+	state, kind, err := State(ctx, r)
+	if err != nil {
+		return Unbanned{}, err
+	}
+	if state == "" {
+		return Unbanned{}, fmt.Errorf("there is no %s on this server: no address is banned", Container)
+	}
+	if kind != Kind {
+		return Unbanned{}, NotCaddy()
+	}
+	if state != "running" {
+		return Unbanned{}, fmt.Errorf("%s is %s: its bans went with its process, none is left to lift", Container, state)
+	}
+	image, err := Image(ctx, r)
+	if err != nil {
+		return Unbanned{}, err
+	}
+	if ban, _, ok := imageLevel(image); ok && ban < unbanLevel {
+		return Unbanned{}, noUnbanRoute(image)
+	}
+	out, err := r.Run(ctx, "docker", "exec", Container, "curl", "-q", "-sS", "--max-time", "5",
+		"--data-urlencode", "addr="+a.String(), "-w", `\n`+unbanMark+`%{http_code}`, adminURL+unbanPath)
+	if err != nil {
+		return Unbanned{}, fmt.Errorf("asking %s to unban %s: %w", Container, a, err)
+	}
+	body, status := out, ""
+	if i := strings.LastIndex(out, unbanMark); i >= 0 {
+		body, status = out[:i], strings.TrimSpace(out[i+len(unbanMark):])
+	}
+	switch code, _ := strconv.Atoi(status); {
+	case code == 200:
+	case code == 404:
+		// An image boks does not number, without the route.
+		return Unbanned{}, noUnbanRoute(image)
+	default:
+		return Unbanned{}, fmt.Errorf("%s refused to unban %s: %s %s", Container, a, status, strings.TrimSpace(body))
+	}
+	var u Unbanned
+	if err := json.Unmarshal([]byte(body), &u); err != nil {
+		return Unbanned{}, fmt.Errorf("%s answered the unban of %s with %q: %w", Container, a, strings.TrimSpace(body), err)
+	}
+	return u, nil
+}
+
+// unbanMark starts the line curl writes last, the answer's status.
+const unbanMark = "boks-unban "
+
+func noUnbanRoute(image string) error {
+	return fmt.Errorf("the proxy runs %s, an image before ban%d: it has no unban route. Upgrade it (`boks proxy upgrade` "+
+		"with an image of ban%d or later); until then, add the address's range to exempt_ranges in a new revision of the "+
+		"server's policy and `boks server apply` — the address is not counted and gets no 403 from that apply on", image, unbanLevel, unbanLevel)
+}

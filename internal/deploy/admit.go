@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -423,4 +424,42 @@ func CheckCPUs(ctx context.Context, r remote.Runner, cfg *config.Config) error {
 		return fmt.Errorf("cpus: %s is more than the %d CPUs of this server, and docker would refuse the container", cfg.CPUs, n)
 	}
 	return nil
+}
+
+// UnbanProxy lifts the ban of one address in the running proxy (proxy.Unban), under the server's
+// admission lock — an upgrade swapping the proxy holds it, and an unban in the middle of a swap would
+// reach the proxy on its way out — and in the server's journal, the address and what was lifted.
+func UnbanProxy(ctx context.Context, r remote.Runner, log io.Writer, a netip.Addr, o Options) (proxy.Unbanned, error) {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	adm, err := admit(ctx, r, log, proxyHolder, o)
+	if err != nil {
+		return proxy.Unbanned{}, err
+	}
+	defer adm.release(ctx)
+	op, err := beginServer(ctx, r, log, o, unbanAction, "", a.String())
+	if err != nil {
+		return proxy.Unbanned{}, err
+	}
+	u, err := proxy.Unban(ctx, r, a)
+	finish(ctx, r, log, serverJournal, op, unbanResult(u, err), o.Now())
+	return u, err
+}
+
+const unbanAction = "proxy unban"
+
+// unbanResult is the journal's word for an unban: the bans lifted, "no ban" when there was none.
+func unbanResult(u proxy.Unbanned, err error) string {
+	switch {
+	case err != nil:
+		return "failed"
+	case u.Rule && u.Trap:
+		return "ok: rule and trap"
+	case u.Rule:
+		return "ok: rule"
+	case u.Trap:
+		return "ok: trap"
+	}
+	return "ok: no ban"
 }
