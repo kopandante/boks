@@ -160,8 +160,7 @@ func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, ima
 	}
 	fmt.Fprintf(log, "proxy: replacing %s with %s — 80 and 443 are down until it answers\n", current, image)
 	if _, err := r.Run(ctx, "docker", "stop", Container); err != nil {
-		// The old one may not have gone aside: putBack leaves the new one, removed here.
-		return errors.Join(putBack(ctx, r, current, fmt.Errorf("stopping the proxy: %w", err)), drop())
+		return putBack(ctx, r, current, fmt.Errorf("stopping the proxy: %w", err))
 	}
 	if _, err := r.Run(ctx, "docker", "rename", Container, asideName); err != nil {
 		return putBack(ctx, r, current, fmt.Errorf("setting the proxy aside: %w", err))
@@ -201,18 +200,18 @@ func putBack(ctx context.Context, r remote.Runner, current string, cause error) 
 	ctx = context.WithoutCancel(ctx)
 	restore := func() error {
 		var stopErr error
+		// The new one is under its own name, or under the proxy's once a rename whose reply was lost has
+		// gone through. Removed under its own name first: docker then either has renamed it already, and
+		// it is found under the proxy's below, or refuses a rename still under way — it can no longer take
+		// the name the old one goes back to.
+		if err := dropNext(ctx, r); err != nil {
+			return err
+		}
 		aside, err := exists(ctx, r, asideName)
 		if err != nil {
 			return err
 		}
 		if aside {
-			// The new one is under its own name, or under the proxy's once a rename whose reply was lost
-			// has gone through. Removed under its own name first: docker then either has renamed it
-			// already, and it is found under the proxy's, or refuses the rename still under way — it can
-			// no longer take the name the old one goes back to.
-			if err := dropNext(ctx, r); err != nil {
-				return err
-			}
 			if made, err := exists(ctx, r, Container); err != nil {
 				return err
 			} else if made {
