@@ -201,6 +201,9 @@ func TestCheckBanAsksForTheTrapOnlyWithOne(t *testing.T) {
 		if got := strings.Contains(r.stdin, `"trap":true`); got != c.withTrap {
 			t.Errorf("want the trap in the probe %v: %s", c.withTrap, r.stdin)
 		}
+		if c.withTrap && !probeTrapValid(r.stdin) {
+			t.Errorf("want the probe's trap one the handler takes — paths, no limit: %s", r.stdin)
+		}
 		if !json.Valid([]byte(r.stdin)) {
 			t.Errorf("the probe is not JSON: %s", r.stdin)
 		}
@@ -214,4 +217,40 @@ func TestBanStringNamesTheTrap(t *testing.T) {
 	if got := b.String(); !strings.Contains(got, "scanner-paths: a trap on 2 paths, the first request bans") {
 		t.Errorf("got %s", got)
 	}
+}
+
+// probeTrapValid says whether the probe's trap rule is one the handler's Validate takes: a name, paths,
+// no limit, a window.
+func probeTrapValid(probe string) bool {
+	var doc struct {
+		Apps struct {
+			HTTP struct {
+				Servers map[string]struct {
+					Routes []struct {
+						Handle []struct {
+							Rules []map[string]any `json:"rules"`
+						} `json:"handle"`
+					} `json:"routes"`
+				} `json:"servers"`
+			} `json:"http"`
+		} `json:"apps"`
+	}
+	if json.Unmarshal([]byte(probe), &doc) != nil {
+		return false
+	}
+	for _, srv := range doc.Apps.HTTP.Servers {
+		for _, rt := range srv.Routes {
+			for _, h := range rt.Handle {
+				for _, r := range h.Rules {
+					if r["trap"] != true {
+						continue
+					}
+					paths, _ := r["paths"].([]any)
+					limit, hasLimit := r["limit"]
+					return r["name"] != "" && len(paths) > 0 && (!hasLimit || limit == float64(0)) && r["window"] != ""
+				}
+			}
+		}
+	}
+	return false
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -950,31 +951,70 @@ func TestATrapHoldsHalfTheTableOfItsOwn(t *testing.T) {
 	}
 }
 
-// A search engine's robot is never banned by a trap, whatever bait it asks for and over whatever
-// connection: its request passes, with an info line naming the trap; the same request without the
-// robot's name bans.
+// A search engine's robot is never banned by a trap: Googlebot and bingbot from the ranges Google and Bing
+// publish, the robots whose owners publish none by the name. Each spared bait has an info line saying by
+// what. A Googlebot or bingbot from any other address is a scanner calling itself one, and is banned.
 func TestATrapNeverBansASearchCrawler(t *testing.T) {
 	fixture(t)
 	h, logs := provisioned(t, `{"duration": "24h", "rules": [{"name": "trap", "window": "1m", "trap": true, "paths": ["\\.php$", "^/\\.env"]}]}`)
-	for i, ua := range []string{
-		"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
-		"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm) Chrome/116.0 Safari/537.36",
-		"Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)",
-		"Mozilla/5.0 (compatible; Yeti/1.1; +https://naver.me/spd)",
-		"Mozilla/5.0 (compatible; Daum/4.1; +http://cs.daum.net/faq/15/4118.html?faqId=28966) Daumoa",
+	const (
+		google = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+		bing   = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm) Chrome/116.0 Safari/537.36"
+	)
+	for _, c := range []struct{ ip, ua, by string }{
+		{"192.178.4.5", google, "range"},
+		{"157.55.39.20", bing, "range"},
+		{"198.51.100.82", "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)", "name"},
+		{"198.51.100.83", "Mozilla/5.0 (compatible; Yeti/1.1; +https://naver.me/spd)", "name"},
+		{"198.51.100.84", "Mozilla/5.0 (compatible; Daum/4.1; +http://cs.daum.net/faq/15/4118.html?faqId=28966) Daumoa", "name"},
 	} {
-		ip := fmt.Sprintf("198.51.100.%d", 80+i)
 		for _, p := range []string{"/wp-login.php", "/.env"} {
-			if code := serve(t, h, request(ip, p, "User-Agent", ua)); code != 200 {
-				t.Errorf("%s %s: want 200, got %d", ua, p, code)
+			if code := serve(t, h, request(c.ip, p, "User-Agent", c.ua)); code != 200 {
+				t.Errorf("%s from %s %s: want 200, got %d", c.ua, c.ip, p, code)
 			}
 		}
+		l := logs.FilterField(zap.String("ip", c.ip)).FilterMessage("trap spared").All()
+		if len(l) != 2 || l[0].ContextMap()["why"] != "search crawler by "+c.by {
+			t.Errorf("%s: want two lines spared by %s: %v", c.ip, c.by, l)
+		}
 	}
-	if n := logs.FilterMessage("trap spared").Len(); n != 10 {
-		t.Errorf("want a line per spared bait, got %d", n)
+	for _, c := range []struct{ ip, ua string }{{"198.51.100.85", google}, {"198.51.100.86", bing}, {"198.51.100.87", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}} {
+		if code := serve(t, h, request(c.ip, "/wp-login.php", "User-Agent", c.ua)); code != 403 {
+			t.Errorf("%s from %s: want 403, got %d", c.ua, c.ip, code)
+		}
 	}
-	if code := serve(t, h, request("198.51.100.90", "/wp-login.php", "User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")); code != 403 {
-		t.Errorf("the bait without a robot's name: want 403, got %d", code)
+}
+
+// Every robot's ranges file reads, and each holds the ranges of its owner's list.
+func TestCrawlerRanges(t *testing.T) {
+	ps := crawlerRanges()
+	for f, at := range map[string]string{"common-crawlers.json": "66.249.66.1", "bingbot.json": "40.77.167.10"} {
+		if len(ps[f]) < 10 {
+			t.Errorf("%s: %d ranges", f, len(ps[f]))
+		}
+		if !slices.ContainsFunc(ps[f], func(p netip.Prefix) bool { return p.Contains(netip.MustParseAddr(at)) }) {
+			t.Errorf("%s: want %s in its ranges", f, at)
+		}
+	}
+}
+
+// A person opening the bait in the browser themselves — a link from a mail or chat application — is not
+// counted by a trap: Fetch Metadata says none, navigate, document. A real browser loading it any other
+// way is.
+func TestATrapSparesALinkAPersonOpened(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, `{"duration": "24h", "rules": [{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`)
+	if code := serve(t, h, request("198.51.100.110", "/.env", "Sec-Fetch-Site", "None", "Sec-Fetch-Mode", "Navigate", "Sec-Fetch-Dest", "Document")); code != 200 {
+		t.Errorf("a link a person opened: want 200, got %d", code)
+	}
+	for i, hdr := range [][]string{
+		{"Sec-Fetch-Site", "none", "Sec-Fetch-Mode", "cors", "Sec-Fetch-Dest", "empty"},
+		{"Sec-Fetch-Site", "none", "Sec-Fetch-Mode", "navigate", "Sec-Fetch-Dest", "iframe"},
+		{"Sec-Fetch-Site", "same-origin", "Sec-Fetch-Mode", "navigate", "Sec-Fetch-Dest", "document"},
+	} {
+		if code := serve(t, h, request(fmt.Sprintf("198.51.100.%d", 111+i), "/.env", hdr...)); code != 403 {
+			t.Errorf("%v: want 403, got %d", hdr, code)
+		}
 	}
 }
 
@@ -982,7 +1022,7 @@ func TestATrapNeverBansASearchCrawler(t *testing.T) {
 // count nothing after.
 func TestATrapsBanLastsItsDurationAndEndsFresh(t *testing.T) {
 	c := fixture(t)
-	h, _ := provisioned(t, `{"duration": "24h", "rules": [{"name": "all", "limit": 3, "window": "1h"},
+	h, _ := provisioned(t, `{"duration": "30m", "rules": [{"name": "all", "limit": 3, "window": "1h"},
 		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/config\\.php$"]}]}`)
 	for range 3 {
 		serve(t, h, request("198.51.100.95", "/ru"))
@@ -990,7 +1030,7 @@ func TestATrapsBanLastsItsDurationAndEndsFresh(t *testing.T) {
 	if code := serve(t, h, request("198.51.100.95", "/config.php")); code != 403 {
 		t.Fatalf("the bait: want 403, got %d", code)
 	}
-	c.add(24*time.Hour - time.Minute)
+	c.add(29 * time.Minute)
 	if code := serve(t, h, request("198.51.100.95", "/ru")); code != 403 {
 		t.Errorf("a minute before the ban ends: want 403, got %d", code)
 	}
@@ -1020,5 +1060,32 @@ func TestTheTrapsWarningOutlivesARulesBan(t *testing.T) {
 	serve(t, h, request("198.51.100.98", "/.env"))
 	if n := logs.FilterMessage(warn).Len(); n != 1 {
 		t.Errorf("want the warning on the next bait, got %d", n)
+	}
+}
+
+// An address a rule banned that asks for the bait gets the trap's ban from that request: the rule's ban
+// ending does not let it back.
+func TestATrapOutlastsARulesBan(t *testing.T) {
+	c := fixture(t)
+	h, logs := provisioned(t, `{"duration": "1h", "rules": [{"name": "all", "limit": 1, "window": "1m"},
+		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`)
+	serve(t, h, request("198.51.100.120", "/ru"))
+	if code := serve(t, h, request("198.51.100.120", "/ru")); code != 403 {
+		t.Fatalf("the rule's ban: %d", code)
+	}
+	c.add(50 * time.Minute)
+	if code := serve(t, h, request("198.51.100.120", "/.env")); code != 403 {
+		t.Fatalf("the bait while banned: %d", code)
+	}
+	c.add(20 * time.Minute)
+	if code := serve(t, h, request("198.51.100.120", "/ru")); code != 403 {
+		t.Errorf("past the rule's ban, within the trap's: want 403, got %d", code)
+	}
+	if l := logs.FilterMessage("address banned").FilterField(zap.String("rule", "trap")).Len(); l != 1 {
+		t.Errorf("want the trap's ban logged: %d", l)
+	}
+	c.add(41 * time.Minute)
+	if code := serve(t, h, request("198.51.100.120", "/ru")); code != 200 {
+		t.Errorf("past the trap's ban: want 200, got %d", code)
 	}
 }

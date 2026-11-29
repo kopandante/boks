@@ -120,9 +120,8 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 	}
 	if t := counts & traps(rules); t != 0 {
 		counts &^= t
-		if e := s.entries[a]; e != nil && now.Before(e.banned) {
-			return verdict{outcome: banned, until: e.banned}
-		}
+		// An address a rule banned gets the trap's ban too, from now: its bait is no less a scanner's
+		// for the rule having caught it first, and the rule's ban may be about to end.
 		if v, ok := s.trap(a, rules, t, now, duration, maxTracked); ok {
 			return v
 		}
