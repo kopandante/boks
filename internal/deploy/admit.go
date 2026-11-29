@@ -150,7 +150,7 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 		}
 		if owner != "" && owner != waiting {
 			if owner == proxyHolder {
-				fmt.Fprintln(log, "waiting for a `boks proxy boot`, `boks cert` or `boks server` run to finish with the proxy on this server")
+				fmt.Fprintln(log, "waiting for a `boks proxy boot`, `boks proxy unban`, `boks cert` or `boks server` run to finish with the proxy on this server")
 			} else {
 				fmt.Fprintf(log, "waiting for the deploy of %s to finish admitting its container on this server\n", owner)
 			}
@@ -162,7 +162,7 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 			}
 			// Not having let go in this long does not prove the owner died, so the lock is not taken over.
 			if owner == proxyHolder {
-				return nil, fmt.Errorf("a `boks proxy boot`, `boks cert` or `boks server` run has held the admission lock %s for over %s; "+
+				return nil, fmt.Errorf("a `boks proxy boot`, `boks proxy unban`, `boks cert` or `boks server` run has held the admission lock %s for over %s; "+
 					"if none is running, `boks unlock` clears it", admitLock, wait)
 			}
 			return nil, fmt.Errorf("the deploy of %s has held the admission lock %s for over %s; "+
@@ -428,7 +428,9 @@ func CheckCPUs(ctx context.Context, r remote.Runner, cfg *config.Config) error {
 
 // UnbanProxy lifts the ban of one address in the running proxy (proxy.Unban), under the server's
 // admission lock — an upgrade swapping the proxy holds it, and an unban in the middle of a swap would
-// reach the proxy on its way out — and in the server's journal, the address and what was lifted.
+// reach the proxy on its way out — and in the server's journal, the address and what was lifted. Its
+// entry is opened by itself, not by beginServer: an unban changes nothing a cut upgrade or apply left,
+// so the entry they left open stays the one `boks server status` names.
 func UnbanProxy(ctx context.Context, r remote.Runner, log io.Writer, a netip.Addr, o Options) (proxy.Unbanned, error) {
 	if o.Now == nil {
 		o.Now = time.Now
@@ -438,7 +440,7 @@ func UnbanProxy(ctx context.Context, r remote.Runner, log io.Writer, a netip.Add
 		return proxy.Unbanned{}, err
 	}
 	defer adm.release(ctx)
-	op, err := beginServer(ctx, r, log, o, unbanAction, "", a.String())
+	op, err := release.Begin(ctx, r, serverJournal, unbanAction, "", a.String(), o.Now())
 	if err != nil {
 		return proxy.Unbanned{}, err
 	}

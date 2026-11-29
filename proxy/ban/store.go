@@ -374,7 +374,9 @@ type lifted struct {
 }
 
 // unban lifts the bans of a — a rule's and a trap's — as their end would: the rule's counts go with
-// the ban, so the address starts fresh windows, as it does when a ban ends. A fingerprint's ban is its
+// the ban, so the address starts fresh windows, as it does when a ban ends. A trap that caught an
+// address a rule had banned took the rule's ban into its own (trap), so that ban is lifted as the trap's,
+// with the later end of the two. A fingerprint's ban is its
 // cluster's, of any address, and stays. An address with no ban in force is no error: nothing is lifted.
 func (s *store) unban(a netip.Addr) lifted {
 	s.mu.Lock()

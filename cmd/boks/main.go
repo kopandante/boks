@@ -549,7 +549,9 @@ func proxyCmd(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		if err != nil {
 			return err
 		}
-		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error {
+		// Every server, whatever one refuses: a server still on an image before ban13 does not keep the
+		// others' bans in place.
+		return everyServer(cfg.Servers, out, "unban "+a.String(), func(r remote.Runner) error {
 			u, err := deploy.UnbanProxy(ctx, r, out, a, deploy.Options{Now: now})
 			if err == nil {
 				printUnbanned(out, u)
@@ -949,14 +951,13 @@ var fetchBoks deploy.Fetch = fetchURL
 // printUnbanned says what an unban lifted on one server, and what it does not touch.
 func printUnbanned(out io.Writer, u proxy.Unbanned) {
 	if !u.Rule && !u.Trap {
-		fmt.Fprintf(out, "%s: no ban (no rate rule or trap had banned it)\n", u.Addr)
-		return
+		fmt.Fprintf(out, "%s: no ban in force from a rate rule or a trap: none was given, it ended, or it was lifted already\n", u.Addr)
 	}
 	if u.Rule {
 		fmt.Fprintf(out, "%s: lifted the rate rule's ban (until %s), its counts with it\n", u.Addr, u.RuleUntil.UTC().Format(time.RFC3339))
 	}
 	if u.Trap {
-		fmt.Fprintf(out, "%s: lifted the trap's ban (until %s)\n", u.Addr, u.TrapUntil.UTC().Format(time.RFC3339))
+		fmt.Fprintf(out, "%s: lifted the trap's ban (until %s), which holds any rate rule's earlier ban of it\n", u.Addr, u.TrapUntil.UTC().Format(time.RFC3339))
 	}
-	fmt.Fprintln(out, "  a fingerprint's ban and the policy's deny are not lifted by an unban")
+	fmt.Fprintln(out, "  a fingerprint's ban and the policy's deny_ranges are not lifted by an unban: either can still refuse it")
 }

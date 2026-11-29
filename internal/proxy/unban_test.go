@@ -43,7 +43,7 @@ func TestUnbanAsksTheAdminRoute(t *testing.T) {
 		t.Fatalf("want the trap's ban lifted: %+v %v", u, err)
 	}
 	ask := f.calls[at(f.calls, askUnban)]
-	if !strings.Contains(ask, "--data-urlencode addr=198.51.100.7 ") || !strings.HasSuffix(ask, " http://127.0.0.1:2019/boks/ban/unban") {
+	if !strings.Contains(ask, "--data-urlencode addr=198.51.100.7 ") || !strings.Contains(ask, " --noproxy * ") || !strings.HasSuffix(ask, " http://127.0.0.1:2019/boks/ban/unban") {
 		t.Errorf("want one address posted to the unban route: %s", ask)
 	}
 }
@@ -55,6 +55,7 @@ func TestUnbanRefusesWhereNoRouteIs(t *testing.T) {
 	for name, c := range map[string]struct{ state, image, want string }{
 		"no proxy":      {"", ban13, "there is no boks-proxy"},
 		"stopped":       {"exited\tcaddy", ban13, "its bans went with its process"},
+		"paused":        {"paused\tcaddy", ban13, "unpause it"},
 		"kamal-proxy":   {"running\t", ban13, "boks proxy migrate"},
 		"before ban13":  {running, "ghcr.io/kopandante/boks-caddy:2.11.7-fp0aab84d-ban12-gate18-go1.27.3", "before ban13"},
 		"before, a sha": {running, "ghcr.io/kopandante/boks-caddy:2.11.7-fp0aab84d-ban12-gate18-go1.27.3-95ebccd", "exempt_ranges"},
@@ -72,16 +73,22 @@ func TestUnbanRefusesWhereNoRouteIs(t *testing.T) {
 func TestUnbanSaysTheRoutesRefusal(t *testing.T) {
 	a, _ := UnbanAddr("198.51.100.7")
 	for answer, want := range map[string]string{
-		"404 page not found\n" + unbanMark + "404":                  "no unban route",
-		`{"error":"not one IP address"}` + "\n" + unbanMark + "400": `400 {"error":"not one IP address"}`,
-		"{}garbage\n" + unbanMark + "200":                           "answered the unban",
+		"404 page not found\n" + unbanMark + "404":                       "an image boks does not number, without the unban route",
+		`{"error":"not one IP address"}` + "\n" + unbanMark + "400":      `400 {"error":"not one IP address"}`,
+		"{}garbage\n" + unbanMark + "200":                                "answered the unban",
+		"{}\n" + unbanMark + "200":                                       "not the answer of the unban route",
+		`{"addr":"198.51.100.8","trap":true}` + "\n" + unbanMark + "200": "not the answer of the unban route",
 	} {
 		f := unbanFake("caddy:custom", answer)
 		if _, err := Unban(context.Background(), f, a); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: want %q, got %v", answer, want, err)
 		}
 	}
-	f := unbanFake(ban13, "")
+	f := unbanFake(ban13, "404 page not found\n"+unbanMark+"404")
+	if _, err := Unban(context.Background(), f, a); err == nil || !strings.Contains(err.Error(), "of ban13, and still its admin API has no /boks/ban/unban") {
+		t.Errorf("a ban13 image without the route: want it said as such, got %v", err)
+	}
+	f = unbanFake(ban13, "")
 	f.fail[askUnban] = errors.New("curl: (7) Failed to connect")
 	if _, err := Unban(context.Background(), f, a); err == nil || !strings.Contains(err.Error(), "Failed to connect") {
 		t.Errorf("want the transport's failure said, got %v", err)

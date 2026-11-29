@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/caddyserver/caddy/v2"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // unbanOf asks the admin route to lift the bans of addr, as `boks proxy unban` does: the status and the
@@ -126,14 +128,15 @@ func TestUnbanRefusesWhatIsNotOneAddress(t *testing.T) {
 	}
 }
 
-// A fingerprint's ban is its cluster's, of any address, and an unban of an address leaves it.
+// A fingerprint's ban is its cluster's, of any address, and an unban that lifts an address's ban leaves it.
 func TestUnbanLeavesAFingerprintsBan(t *testing.T) {
 	fixture(t)
 	shared.mu.Lock()
 	shared.prints["fp"] = &print{banned: shared.now().Add(time.Hour), reached: true}
+	shared.trapped[netip.MustParseAddr("198.51.100.7")] = shared.now().Add(time.Hour)
 	shared.mu.Unlock()
-	if _, err := unbanOf(t, http.MethodPost, "198.51.100.7"); err != nil {
-		t.Fatal(err)
+	if u, err := unbanOf(t, http.MethodPost, "198.51.100.7"); err != nil || !u.Trap {
+		t.Fatalf("want the address's ban lifted: %+v %v", u, err)
 	}
 	shared.mu.Lock()
 	defer shared.mu.Unlock()
@@ -164,5 +167,63 @@ func TestUnbanSaysAnEndedBanIsNone(t *testing.T) {
 	shared.mu.Unlock()
 	if u, err := unbanOf(t, http.MethodPost, a.String()); err != nil || u.Rule || u.Trap || !u.RuleUntil.IsZero() || !u.TrapUntil.IsZero() {
 		t.Errorf("want nothing lifted: %+v %v", u, err)
+	}
+}
+
+// A rule's ban of an address that then takes a trap's bait goes into the trap's ban, with the later end
+// of the two — here the rule's, from before a reload that shortened the duration: the unban lifts it as
+// the trap's, with that end, and the address passes.
+func TestUnbanLiftsARulesBanATrapTookIn(t *testing.T) {
+	c := fixture(t)
+	rules := `"rules": [{"name": "all", "limit": 2, "window": "1m"}, {"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]`
+	h, _ := provisioned(t, `{"duration": "24h", `+rules+`}`)
+	for range 3 {
+		serve(t, h, request("198.51.100.7", "/"))
+	}
+	h, _ = provisioned(t, `{"duration": "1h", `+rules+`}`)
+	serve(t, h, request("198.51.100.7", "/.env"))
+	if u, err := unbanOf(t, http.MethodPost, "198.51.100.7"); err != nil || !u.Trap || u.Rule || !u.TrapUntil.Equal(c.now().Add(24*time.Hour)) {
+		t.Errorf("want one ban lifted, the trap's with the rule's end: %+v %v", u, err)
+	}
+	if serve(t, h, request("198.51.100.7", "/")) != http.StatusOK {
+		t.Error("want the address to pass")
+	}
+}
+
+// Each lift is a warning in the proxy's journal, with the address and what was lifted; nothing lifted,
+// no line.
+func TestUnbanSaysTheLiftInTheJournal(t *testing.T) {
+	c := fixture(t)
+	core, logs := observer.New(zap.InfoLevel)
+	was := unbanLog
+	unbanLog = func() *zap.Logger { return zap.New(core) }
+	t.Cleanup(func() { unbanLog = was })
+	shared.mu.Lock()
+	shared.trapped[netip.MustParseAddr("198.51.100.7")] = c.now().Add(time.Hour)
+	shared.mu.Unlock()
+	unbanOf(t, http.MethodPost, "198.51.100.7")
+	unbanOf(t, http.MethodPost, "198.51.100.7")
+	got := logs.FilterMessage("address unbanned").FilterLevelExact(zap.WarnLevel).All()
+	if len(got) != 1 || got[0].ContextMap()["ip"] != "198.51.100.7" || got[0].ContextMap()["trap"] != true || got[0].ContextMap()["rule"] != false {
+		t.Errorf("want one warning of the trap's lift: %v", logs.All())
+	}
+}
+
+// Two addr fields are two addresses: refused, the first not lifted.
+func TestUnbanRefusesTwoAddresses(t *testing.T) {
+	c := fixture(t)
+	shared.mu.Lock()
+	shared.trapped[netip.MustParseAddr("198.51.100.7")] = c.now().Add(time.Hour)
+	shared.mu.Unlock()
+	r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:2019"+unbanPath, strings.NewReader("addr=198.51.100.7&addr=198.51.100.8"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	var api caddy.APIError
+	if err := unbanHandler(httptest.NewRecorder(), r); !errors.As(err, &api) || api.HTTPStatus != 400 || !strings.Contains(err.Error(), "one address") {
+		t.Errorf("want 400, got %v", err)
+	}
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	if _, ok := shared.trapped[netip.MustParseAddr("198.51.100.7")]; !ok {
+		t.Error("a refused unban lifted the first address")
 	}
 }

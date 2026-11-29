@@ -29,6 +29,10 @@ func (adminAPI) Routes() []caddy.AdminRoute {
 	return []caddy.AdminRoute{{Pattern: unbanPath, Handler: caddy.AdminHandlerFunc(unbanHandler)}}
 }
 
+// unbanLog is where an unban is said: the ban handler's own logger name, so the lift sits with the bans
+// in the proxy's journal. A test watches it.
+var unbanLog = func() *zap.Logger { return caddy.Log().Named("http.handlers.boks_ban") }
+
 // unbanned is the answer of unbanPath: the address and what was lifted, each ban with the end it had.
 type unbanned struct {
 	Addr      string    `json:"addr"`
@@ -49,13 +53,16 @@ func unbanHandler(w http.ResponseWriter, r *http.Request) error {
 	if err := r.ParseForm(); err != nil {
 		return caddy.APIError{HTTPStatus: http.StatusBadRequest, Err: err}
 	}
+	if len(r.PostForm["addr"]) > 1 {
+		return caddy.APIError{HTTPStatus: http.StatusBadRequest, Err: fmt.Errorf("an unban takes one address, not %d", len(r.PostForm["addr"]))}
+	}
 	a, err := parseUnbanAddr(r.PostForm.Get("addr"))
 	if err != nil {
 		return caddy.APIError{HTTPStatus: http.StatusBadRequest, Err: err}
 	}
 	l := shared.unban(a)
 	if l.rule || l.trap {
-		caddy.Log().Named("http.handlers.boks_ban").Warn("address unbanned", zap.String("ip", a.String()),
+		unbanLog().Warn("address unbanned", zap.String("ip", a.String()),
 			zap.Bool("rule", l.rule), zap.Bool("trap", l.trap), zap.Time("rule_until", l.ruleUntil), zap.Time("trap_until", l.trapUntil))
 	}
 	w.Header().Set("Content-Type", "application/json")

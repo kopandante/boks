@@ -55,6 +55,9 @@ func Unban(ctx context.Context, r remote.Runner, a netip.Addr) (Unbanned, error)
 	if kind != Kind {
 		return Unbanned{}, NotCaddy()
 	}
+	if state == "paused" {
+		return Unbanned{}, fmt.Errorf("%s is paused: its bans are still in its process; unpause it and unban again", Container)
+	}
 	if state != "running" {
 		return Unbanned{}, fmt.Errorf("%s is %s: its bans went with its process, none is left to lift", Container, state)
 	}
@@ -62,10 +65,12 @@ func Unban(ctx context.Context, r remote.Runner, a netip.Addr) (Unbanned, error)
 	if err != nil {
 		return Unbanned{}, err
 	}
-	if ban, _, ok := imageLevel(image); ok && ban < unbanLevel {
-		return Unbanned{}, noUnbanRoute(image)
+	ban, _, numbered := imageLevel(image)
+	if numbered && ban < unbanLevel {
+		return Unbanned{}, noUnbanRoute(fmt.Sprintf("the proxy runs %s, an image before ban%d: it has no unban route", image, unbanLevel))
 	}
-	out, err := r.Run(ctx, "docker", "exec", Container, "curl", "-q", "-sS", "--max-time", "5",
+	// --noproxy '*': the request is the container's own loopback, whatever proxy its environment names.
+	out, err := r.Run(ctx, "docker", "exec", Container, "curl", "-q", "-sS", "--noproxy", "*", "--max-time", "5",
 		"--data-urlencode", "addr="+a.String(), "-w", `\n`+unbanMark+`%{http_code}`, adminURL+unbanPath)
 	if err != nil {
 		return Unbanned{}, fmt.Errorf("asking %s to unban %s: %w", Container, a, err)
@@ -76,15 +81,16 @@ func Unban(ctx context.Context, r remote.Runner, a netip.Addr) (Unbanned, error)
 	}
 	switch code, _ := strconv.Atoi(status); {
 	case code == 200:
+	case code == 404 && !numbered:
+		return Unbanned{}, noUnbanRoute(fmt.Sprintf("the proxy runs %s, an image boks does not number, without the unban route", image))
 	case code == 404:
-		// An image boks does not number, without the route.
-		return Unbanned{}, noUnbanRoute(image)
+		return Unbanned{}, fmt.Errorf("the proxy runs %s, of ban%d, and still its admin API has no %s (404): the image is not the one its tag names", image, ban, unbanPath)
 	default:
 		return Unbanned{}, fmt.Errorf("%s refused to unban %s: %s %s", Container, a, status, strings.TrimSpace(body))
 	}
 	var u Unbanned
-	if err := json.Unmarshal([]byte(body), &u); err != nil {
-		return Unbanned{}, fmt.Errorf("%s answered the unban of %s with %q: %w", Container, a, strings.TrimSpace(body), err)
+	if err := json.Unmarshal([]byte(body), &u); err != nil || u.Addr != a.String() {
+		return Unbanned{}, fmt.Errorf("%s answered the unban of %s with %q, not the answer of the unban route", Container, a, strings.TrimSpace(body))
 	}
 	return u, nil
 }
@@ -92,8 +98,9 @@ func Unban(ctx context.Context, r remote.Runner, a netip.Addr) (Unbanned, error)
 // unbanMark starts the line curl writes last, the answer's status.
 const unbanMark = "boks-unban "
 
-func noUnbanRoute(image string) error {
-	return fmt.Errorf("the proxy runs %s, an image before ban%d: it has no unban route. Upgrade it (`boks proxy upgrade` "+
-		"with an image of ban%d or later); until then, add the address's range to exempt_ranges in a new revision of the "+
-		"server's policy and `boks server apply` — the address is not counted and gets no 403 from that apply on", image, unbanLevel, unbanLevel)
+// noUnbanRoute is the refusal of a proxy without the route, with what to do instead.
+func noUnbanRoute(why string) error {
+	return fmt.Errorf("%s. Upgrade it (proxy_image of ban%d or later, `boks proxy upgrade`); until then, add the address's "+
+		"range to exempt_ranges in a new revision of the server's policy and `boks server apply <server.yml>`: from that apply "+
+		"on the address is neither counted nor banned (a deny_ranges entry of the policy still refuses it)", why, unbanLevel)
 }
