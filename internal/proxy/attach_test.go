@@ -265,10 +265,13 @@ func (h *onHost) Pipe(ctx context.Context, _ []byte, args ...string) (string, er
 	return h.Run(ctx, args...)
 }
 
-// On a real docker (BOKS_DOCKER=1, the CI job proxy attach): a proxy created and not started, as an
+// On a real docker (BOKS_DOCKER=1, the CI job proxy attach). A proxy created and not started, as an
 // upgrade makes it, joins twenty apps' own networks in two calls, and not the network the apps share; a
-// route to a container that is gone is a warning. Then the tenth container's network gone between the read and the join fails
-// the join with the route, the container and that network named: the nine before it joined, none after.
+// route to a container that is gone is a warning. Then a deploy retires the tenth app between the read and
+// the join. A created proxy is joined to its gone network all the same — docker checks a network of a
+// container only when it starts — and the start is what fails, which puts the old proxy back in an
+// upgrade. A running proxy, as a boot finds one, is refused at that network: the route, the container and
+// the network named, the nine before it joined, none after.
 func TestReattachOnDocker(t *testing.T) {
 	if os.Getenv("BOKS_DOCKER") != "1" {
 		t.Skip("needs docker: BOKS_DOCKER=1")
@@ -284,24 +287,32 @@ func TestReattachOnDocker(t *testing.T) {
 	}
 	quiet := func(args ...string) { exec.Command("docker", args...).Run() }
 	docker("pull", "-q", image)
-	// A server of twenty apps, each on its own network and on one they all use: subnets of its own, as
-	// docker's default pools run out on a runner well before forty networks.
-	server := func(set int) []Fragment {
+	teardown := func() {
 		quiet("rm", "-f", Container)
+		for i := range 20 {
+			quiet("rm", "-f", fmt.Sprintf("it%d-v1-1", i))
+			quiet("network", "rm", fmt.Sprintf("boks-it%d", i))
+		}
+		quiet("network", "rm", "it-home")
+		quiet("network", "rm", "boks-itshared")
+	}
+	t.Cleanup(teardown)
+	// A server of twenty apps, each on its own network and on one they all use, and its proxy, created or
+	// running: subnets of its own, as docker's default pools run out on a runner well before forty networks.
+	server := func(set int, running bool) []Fragment {
+		teardown()
 		docker("network", "create", "--subnet", fmt.Sprintf("10.%d.250.0/24", 200+set), "it-home")
 		docker("network", "create", "--subnet", fmt.Sprintf("10.%d.251.0/24", 200+set), "boks-itshared")
-		t.Cleanup(func() {
-			quiet("rm", "-f", Container)
-			quiet("network", "rm", "it-home")
-			quiet("network", "rm", "boks-itshared")
-		})
-		docker("create", "--name", Container, "--network", "it-home", image, "sleep", "600")
+		proxy := []string{"create"}
+		if running {
+			proxy = []string{"run", "-d"}
+		}
+		docker(append(proxy, "--name", Container, "--network", "it-home", image, "sleep", "600")...)
 		var fs []Fragment
 		for i := range 20 {
 			app := fmt.Sprintf("it%d", i)
 			net, c := "boks-"+app, app+"-v1-1"
 			docker("network", "create", "--subnet", fmt.Sprintf("10.%d.%d.0/24", 200+set, i), net)
-			t.Cleanup(func() { quiet("rm", "-f", c); quiet("network", "rm", net) })
 			docker("run", "-d", "--name", c, "--label", "boks.app="+app, "--network", net, image, "sleep", "600")
 			docker("network", "connect", "boks-itshared", c)
 			fs = append(fs, Fragment{App: app, Routes: []Route{{Host: app + ".example.com", Dial: c + ":80"}}})
@@ -311,8 +322,13 @@ func TestReattachOnDocker(t *testing.T) {
 	on := func() []string {
 		return strings.Fields(docker("container", "inspect", "--format", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", Container))
 	}
+	// A deploy retiring app it10 between the read and the join: its container, then its network, go.
+	retire := func() {
+		docker("rm", "-f", "it10-v1-1")
+		docker("network", "rm", "boks-it10")
+	}
 
-	fs := server(1)
+	fs := server(1, false)
 	h := &onHost{}
 	var log strings.Builder
 	start := time.Now()
@@ -331,29 +347,22 @@ func TestReattachOnDocker(t *testing.T) {
 	}
 	t.Logf("20 networks joined in %d calls: %v", h.calls, took)
 
-	for _, c := range []string{Container} {
-		quiet("rm", "-f", c)
+	fs = server(2, false)
+	h = &onHost{afterRead: retire}
+	if err := reattach(context.Background(), h, io.Discard, fs); err != nil {
+		t.Fatalf("a created proxy: want its join through, got %v", err)
 	}
-	for i := range 20 {
-		quiet("rm", "-f", fmt.Sprintf("it%d-v1-1", i))
-		quiet("network", "rm", fmt.Sprintf("boks-it%d", i))
+	out, err := exec.Command("docker", "start", Container).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "boks-it10") {
+		t.Fatalf("a created proxy joined to a gone network: want its start refused naming it, got %v %s", err, out)
 	}
-	quiet("network", "rm", "it-home")
-	quiet("network", "rm", "boks-itshared")
+	t.Logf("a created proxy, the 10th network gone before the join: joined; the start refused: %s", strings.TrimSpace(string(out)))
 
-	fs = server(2)
-	t.Logf("the 10th container before the read: %s", docker("container", "inspect", "--format", "{{.State.Status}} {{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", "it10-v1-1"))
-	// A deploy retiring app it10 between the read and the join: its container, then its network, go.
-	h = &onHost{afterRead: func() {
-		docker("rm", "-f", "it10-v1-1")
-		docker("network", "rm", "boks-it10")
-		if out, _ := exec.Command("docker", "network", "inspect", "boks-it10").CombinedOutput(); !strings.Contains(string(out), "not found") {
-			t.Fatalf("boks-it10 is still there: %s", out)
-		}
-	}}
-	err := reattach(context.Background(), h, io.Discard, fs)
+	fs = server(3, true)
+	h = &onHost{afterRead: retire}
+	err = reattach(context.Background(), h, io.Discard, fs)
 	if err == nil || !strings.Contains(err.Error(), "the route of it10.example.com cannot reach it10-v1-1: joining network boks-it10:") {
-		t.Fatalf("want the join refused naming boks-it10, got %v; the calls said:\n%s", err, strings.Join(h.said, "\n---\n"))
+		t.Fatalf("a running proxy: want the join refused naming boks-it10, got %v; the calls said:\n%s", err, strings.Join(h.said, "\n---\n"))
 	}
 	nets = on()
 	for i := range 20 {
@@ -362,5 +371,5 @@ func TestReattachOnDocker(t *testing.T) {
 			break
 		}
 	}
-	t.Logf("the 10th of 20 networks gone between the read and the join: %v", err)
+	t.Logf("a running proxy, the 10th network gone before the join: %v", err)
 }
