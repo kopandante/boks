@@ -1478,8 +1478,11 @@ Upgrade под замком допуска и в журнале сервера; 
 должен ответить. Маршруты в `.boks/_proxy/`, сертификаты в томах переживают подмену. **Окно
 недоступности** — остановка старого, два rename и start: 1–2 с (boks-lab2, зонд каждые 20 мс, общие
 SSH-соединения; без них 2–4 с) плюс ожидание остановки Caddy. Grace period в конфиге не задан
-(«eternal grace period»), и Caddy с живыми соединениями (websocket) ждёт до SIGKILL от `docker stop`,
-то есть 10 с по умолчанию docker. У kamal-proxy при `docker restart` было 0,19 с.
+(«eternal grace period»): слушатели Caddy закрывает сразу, а живые соединения (websocket) ждёт до
+SIGKILL от `docker stop`. Upgrade даёт старому 3 с (`docker stop -t 3`, `upgradeStopWait`): обычный
+запрос успевает завершиться, а новые в это время всё равно отвергаются. Возврат старого при откате и
+пересоздание под egress ждут по умолчанию docker, 10 с. На hb-sites 22.11 после SIGKILL docker ждал
+остановки контейнера ещё 10 с («failed to exit within 10s of kill»), хотя процесс вышел сразу. У kamal-proxy при `docker restart` было 0,19 с.
 
 ## Что такое boks
 

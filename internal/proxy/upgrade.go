@@ -110,7 +110,7 @@ func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, 
 	if err := begin(current); err != nil {
 		return fmt.Errorf("%w; the proxy was not touched", err)
 	}
-	if err := swapProxy(ctx, r, log, current, image, abs, fs, want); err != nil {
+	if err := swapProxy(ctx, r, log, current, image, abs, fs, want, upgradeStopWait); err != nil {
 		return err
 	}
 	fmt.Fprintf(log, "proxy: runs %s\n", image)
@@ -141,13 +141,20 @@ func checkIdle(ctx context.Context, r remote.Runner) error {
 	return nil
 }
 
+// upgradeStopWait is how long, in seconds, an upgrade gives the old proxy to stop before docker kills it.
+// Caddy closes its listeners at once and then waits for the requests in flight with no limit of its own
+// (no grace_period in the config), so each second of the wait refuses every new request for the sake of a
+// few unfinished ones. 3 lets an ordinary request finish; a websocket is cut either way. Docker's own
+// default is 10, what the hb-sites upgrade of 22.11 waited.
+const upgradeStopWait = "3"
+
 // swapProxy replaces the proxy running current with one created from image in shape s. The new one is
 // created and joined to the routes' networks under nextName while the old one serves — a network
 // connect per app is the slow part on a server of many — since its ports are taken only when it starts;
 // a failure there removes it and leaves the old proxy as it was. Then the old one stops and is set
 // aside, and the new one takes the proxy's name and starts; any failure after the stop puts the old
-// one back.
-func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, s Shape) error {
+// one back. stopWait, when set, is docker stop's -t for the old one; empty leaves docker's own.
+func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, s Shape, stopWait string) error {
 	drop := func() error { return dropNext(ctx, r) }
 	if err := drop(); err != nil {
 		return fmt.Errorf("%w; the proxy was not touched", err)
@@ -159,7 +166,11 @@ func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, ima
 		return errors.Join(fmt.Errorf("%w; the proxy was not touched", err), drop())
 	}
 	fmt.Fprintf(log, "proxy: replacing %s with %s — 80 and 443 are down until it answers\n", current, image)
-	if _, err := r.Run(ctx, "docker", "stop", Container); err != nil {
+	stop := []string{"docker", "stop", Container}
+	if stopWait != "" {
+		stop = []string{"docker", "stop", "-t", stopWait, Container}
+	}
+	if _, err := r.Run(ctx, stop...); err != nil {
 		return putBack(ctx, r, current, fmt.Errorf("stopping the proxy: %w", err))
 	}
 	if _, err := r.Run(ctx, "docker", "rename", Container, asideName); err != nil {
