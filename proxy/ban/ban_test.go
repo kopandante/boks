@@ -849,28 +849,32 @@ func TestValidateRefusesATrapWithoutPathsOrWithALimit(t *testing.T) {
 	}
 }
 
-// A trap counts a request only over HTTPS: a browser sends Fetch Metadata only to a secure origin, so
-// over plain HTTP — on port 80, or past Cloudflare from a visitor's http:// — another site's page could
-// have it ask for the bait with nothing to say so.
-func TestATrapCountsOnlyOverHTTPS(t *testing.T) {
+// A trap counts a request only over HTTPS: a browser sends Fetch Metadata only to a secure origin, so over
+// plain HTTP another site's page could have it ask for the bait with nothing to say so. X-Forwarded-Proto
+// is not asked — a client sets any — and a request naming another site's page in Referer, as a browser
+// without Fetch Metadata does, is not counted either.
+func TestATrapCountsOnlyOverHTTPSAndOnlyFromItsOwnSite(t *testing.T) {
 	fixture(t)
 	h, _ := provisioned(t, `{"duration": "24h", "rules": [{"name": "trap", "window": "1m", "trap": true, "paths": ["^/config\\.php$"]}]}`)
 	plain := request("198.51.100.30", "/config.php")
 	plain.TLS = nil
 	for name, r := range map[string]*http.Request{
-		"port 80":             plain,
-		"http past the proxy": request("198.51.100.31", "/config.php", "X-Forwarded-Proto", "http"),
+		"port 80":                plain,
+		"another site's page":    request("198.51.100.31", "/config.php", "Referer", "https://forum.example.org/thread/7"),
+		"another site, any case": request("198.51.100.32", "/config.php", "Referer", "HTTPS://Forum.Example.ORG/"),
 	} {
 		if code := serve(t, h, r); code != 200 {
 			t.Errorf("%s: want 200, got %d", name, code)
 		}
 	}
-	if n := shared.len(); n != 0 {
-		t.Errorf("want plain HTTP counted by no trap, %d addresses tracked", n)
-	}
-	for _, r := range []*http.Request{request("198.51.100.32", "/config.php"), request("198.51.100.33", "/config.php", "X-Forwarded-Proto", "HTTPS")} {
+	for name, r := range map[string]*http.Request{
+		"no referer":           request("198.51.100.33", "/config.php"),
+		"forwarded as http":    request("198.51.100.34", "/config.php", "X-Forwarded-Proto", "http"),
+		"its own page":         request("198.51.100.35", "/config.php", "Referer", "https://CARS.dbauto.kr/ru"),
+		"a referer of nothing": request("198.51.100.36", "/config.php", "Referer", "/ru"),
+	} {
 		if code := serve(t, h, r); code != 403 {
-			t.Errorf("over HTTPS: want 403, got %d", code)
+			t.Errorf("%s: want 403, got %d", name, code)
 		}
 	}
 }
@@ -897,37 +901,46 @@ func TestATrapBansPastTheFingerprintsRefusal(t *testing.T) {
 	if code := serve(t, h, browsers[1].as(home(60), "/")); code != 200 {
 		t.Errorf("an address the fingerprint alone refused: want 200, got %d", code)
 	}
-	if got := shared.counters(home(61)); !maps.Equal(got, map[string]int{"trap": 1}) {
-		t.Errorf("want only the trap counting the refused bait: %v", got)
+	if got := shared.counters(home(61)); len(got) != 0 {
+		t.Errorf("want no rule counting the refused bait: %v", got)
 	}
 	if l := logs.FilterMessage("address banned").All(); len(l) != 1 || l[0].ContextMap()["ip"] != home(61) {
 		t.Errorf("want one ban, of the bait's address: %v", l)
 	}
 }
 
-// Traps hold at most half the table: a trap's ban keeps its entry for the duration on one request, so
-// past half a new address asking for bait passes unbanned, with one warning, counted by the other rules only.
-func TestATrapHoldsHalfTheTable(t *testing.T) {
-	fixture(t)
+// Traps keep their bans apart from the rules' table and hold at most half of max_tracked: past it bait
+// passes unbanned — from a new address or one the rules already count — with one warning, the rules count
+// as before, and once the traps' bans end the bait bans again.
+func TestATrapHoldsHalfTheTableOfItsOwn(t *testing.T) {
+	c := fixture(t)
 	h, logs := provisioned(t, `{"duration": "24h", "max_tracked": 4, "rules": [{"name": "all", "limit": 100, "window": "1m"},
 		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`)
 	for i := range 2 {
 		if code := serve(t, h, request(fmt.Sprintf("198.51.100.%d", 40+i), "/.env")); code != 403 {
-			t.Fatalf("bait %d within half the table: want 403, got %d", i, code)
+			t.Fatalf("bait %d within the traps' half: want 403, got %d", i, code)
 		}
 	}
-	for i := range 2 {
-		if code := serve(t, h, request(fmt.Sprintf("198.51.100.%d", 50+i), "/.env")); code != 200 {
-			t.Errorf("bait %d past half the table: want 200, got %d", i, code)
+	if n := shared.len(); n != 0 {
+		t.Errorf("want the traps' bans out of the rules' table: %d entries", n)
+	}
+	serve(t, h, request("198.51.100.51", "/ru"))
+	for _, ip := range []string{"198.51.100.50", "198.51.100.51", "198.51.100.51"} {
+		if code := serve(t, h, request(ip, "/.env")); code != 200 {
+			t.Errorf("bait from %s past the traps' half: want 200, got %d", ip, code)
 		}
 	}
 	if n := logs.FilterMessage("traps hold half the addresses tracked; new addresses asking for bait pass unbanned until old bans end").Len(); n != 1 {
 		t.Errorf("want one warning, got %d", n)
 	}
-	for i := range 2 {
-		serve(t, h, request(fmt.Sprintf("198.51.100.%d", 60+i), "/ru"))
+	if got := shared.counters("198.51.100.51"); !maps.Equal(got, map[string]int{"all": 3}) {
+		t.Errorf("want the rules counting the unbanned bait as before: %v", got)
 	}
-	if n := shared.len(); n != 4 {
-		t.Errorf("want the rules tracking the other half: %d addresses tracked", n)
+	c.add(25 * time.Hour)
+	if code := serve(t, h, request("198.51.100.52", "/.env")); code != 403 {
+		t.Errorf("after the traps' bans ended: want 403, got %d", code)
+	}
+	if code := serve(t, h, request("198.51.100.40", "/ru")); code != 200 {
+		t.Errorf("an address whose trap ban ended: want 200, got %d", code)
 	}
 }

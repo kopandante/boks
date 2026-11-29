@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -281,7 +282,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if h.Heuristics.on() && forged(r.Header) && h.flag(r, addr) {
 		// The bait still bans the address: the fingerprint's refusal alone would let its next request
 		// without the forged headers through. The rules' counts are left as they were before traps.
-		h.count(r, addr, h.counting(r)&h.traps)
+		if t := h.counting(r) & h.traps; t != 0 {
+			h.count(r, addr, t)
+		}
 		return refuse(w, "Forbidden\n")
 	}
 	if h.count(r, addr, h.counting(r)) {
@@ -412,7 +415,7 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		switch {
 		case ru.class == "page" && !page, ru.class == "api" && !api:
 			continue
-		case ru.trap && (strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") || !secure(r)):
+		case ru.trap && (crossSite(r) || r.TLS == nil):
 			continue
 		case len(ru.paths) > 0:
 			if !slices.ContainsFunc(ru.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
@@ -426,16 +429,28 @@ func (h *Handler) counting(r *http.Request) uint64 {
 	return bits
 }
 
-// secure says whether r reached the visitor's side over HTTPS: a browser sends Fetch Metadata only to a
-// secure origin, so over plain HTTP another site's page could have it ask for the bait with nothing to
-// tell it from a scanner. Behind a proxy (Cloudflare) X-Forwarded-Proto says what the visitor used; port 80
-// answers with the redirect, and the browser's request to HTTPS says it is cross-site.
-func secure(r *http.Request) bool {
-	if r.TLS == nil {
+// crossSite says whether a browser made r from another site's page, which a trap does not count: any page
+// can embed the bait as an image. Fetch Metadata says so; a browser without it (Safari before 16.4) still
+// names the page in Referer by default. A trap counts no request over plain HTTP either: a browser sends
+// Fetch Metadata only to a secure origin, and port 80 answers with the redirect, after which the request
+// over HTTPS says it. Which header the connection carried is not asked: a client sets any.
+func crossSite(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return true
+	}
+	ref := r.Header.Get("Referer")
+	if ref == "" {
 		return false
 	}
-	p := r.Header.Get("X-Forwarded-Proto")
-	return p == "" || strings.EqualFold(p, "https")
+	u, err := url.Parse(ref)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.Host)
+	if err != nil {
+		host = r.Host
+	}
+	return !strings.EqualFold(u.Hostname(), host)
 }
 
 // trapped is the name of the first trap rule counting r, if any: what a request of an address no rule
