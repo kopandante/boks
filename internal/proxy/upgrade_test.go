@@ -31,6 +31,9 @@ type swap struct {
 	stopping bool
 	calls    []string
 	joined   []string // container network, as docker network connect joined them
+	// failAfter holds fail back until a call starting with it has run.
+	failAfter string
+	armed     bool
 }
 
 const (
@@ -57,8 +60,11 @@ var filterArg = regexp.MustCompile(`^docker ps -a --filter name=(\S+) --format (
 func (s *swap) Run(_ context.Context, args ...string) (string, error) {
 	cmd := strings.Join(args, " ")
 	s.calls = append(s.calls, cmd)
+	if s.failAfter != "" && strings.HasPrefix(cmd, s.failAfter) {
+		s.armed = true
+	}
 	for p, err := range s.fail {
-		if strings.HasPrefix(cmd, p) {
+		if strings.HasPrefix(cmd, p) && (s.failAfter == "" || s.armed) {
 			return "", err
 		}
 	}
@@ -294,6 +300,11 @@ func TestUpgradePutsTheOldProxyBack(t *testing.T) {
 		"the rename's reply is lost":   func(s *swap) { s.lost["docker rename boks-proxy boks-proxy.old"] = true },
 		"the new one is not renamed":   func(s *swap) { s.fail["docker rename boks-proxy.new"] = errors.New("refused") },
 		"the new one's rename is lost": func(s *swap) { s.lost["docker rename boks-proxy.new"] = true },
+		"the new one is not removed": func(s *swap) {
+			s.only["docker start boks-proxy"] = errors.New("port is allocated")
+			s.fail["docker rm -f boks-proxy.new"] = errors.New("daemon busy")
+			s.failAfter = "docker stop"
+		},
 	}
 	for name, setup := range cases {
 		s := newSwap(oldImage)

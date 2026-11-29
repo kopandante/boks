@@ -198,15 +198,14 @@ func startNew(ctx context.Context, r remote.Runner) error {
 // started and asked to answer.
 func putBack(ctx context.Context, r remote.Runner, current string, cause error) error {
 	ctx = context.WithoutCancel(ctx)
+	var dropErr error
 	restore := func() error {
 		var stopErr error
 		// The new one is under its own name, or under the proxy's once a rename whose reply was lost has
 		// gone through. Removed under its own name first: docker then either has renamed it already, and
 		// it is found under the proxy's below, or refuses a rename still under way — it can no longer take
-		// the name the old one goes back to.
-		if err := dropNext(ctx, r); err != nil {
-			return err
-		}
+		// the name the old one goes back to. Its failure does not stop the old one coming back.
+		dropErr = dropNext(ctx, r)
 		aside, err := exists(ctx, r, asideName)
 		if err != nil {
 			return err
@@ -238,6 +237,9 @@ func putBack(ctx context.Context, r remote.Runner, current string, cause error) 
 		return fmt.Errorf("%w; putting the old proxy back failed too: %v — see `docker ps -a --filter name=%s`, "+
 			"then `docker rm -f %s; docker rename %s %s; docker start %s` if %s is there", cause, err, Container,
 			Container, asideName, Container, Container, asideName)
+	}
+	if dropErr != nil {
+		return fmt.Errorf("%w; %s serves again; %v — remove it with `docker rm -f %s`", cause, current, dropErr, nextName)
 	}
 	return fmt.Errorf("%w; %s serves again", cause, current)
 }
