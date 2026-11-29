@@ -263,7 +263,7 @@ func TestUpgradeProxyJournalsTheSwapAlone(t *testing.T) {
 	if j := f.appends[serverLog]; !strings.Contains(j, `"action":"proxy upgrade","from":"caddy:old","to":"caddy:new"`) || !strings.Contains(j, `"result":"ok"`) {
 		t.Errorf("want the swap journaled and closed: %s", j)
 	}
-	lock, stop, unlock := f.at(admitTake(proxyHolder)), f.at("docker stop boks-proxy"), f.at(admitGive(proxyHolder))
+	lock, stop, unlock := f.at(admitTake(proxyHolder)), f.at("docker stop -t 3 boks-proxy"), f.at(admitGive(proxyHolder))
 	if lock < 0 || stop < lock || unlock < stop {
 		t.Errorf("want the swap under the admission lock: %v", f.calls)
 	}
