@@ -85,6 +85,23 @@ func TestReattachIsTwoCalls(t *testing.T) {
 	}
 }
 
+// A route host reaches the scripts without control characters: an argument of a process cannot carry
+// a NUL, and the host is only named in their messages.
+func TestReattachHostsWithoutControlCharacters(t *testing.T) {
+	a := &answering{}
+	fs := []Fragment{{App: "app0", Routes: []Route{{Host: "api.example.com{x\x00}\n", Dial: "app0-v1-1:80"}}}}
+	if err := reattach(context.Background(), a, io.Discard, fs); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range a.calls {
+		for _, arg := range call[4:] {
+			if strings.ContainsAny(arg, "\x00\n") {
+				t.Errorf("want no control characters in %q", arg)
+			}
+		}
+	}
+}
+
 // A read that came back without a line for every container fails the boot rather than leaving the
 // proxy off a network it was never told of.
 func TestReattachRefusesAShortRead(t *testing.T) {
@@ -213,9 +230,9 @@ func TestTheReadScript(t *testing.T) {
 	}
 }
 
-// The join joins the networks in their order and says each; the first that fails stops it with exit 1 and
-// one line naming the route, the container and the network — what it joined before stays, nothing after
-// is tried.
+// The join joins the networks in their order and says each; the first that fails stops it with exit 1,
+// the networks joined by then on stderr — they stay, and the runner keeps no stdout of a failed call — and
+// last one line naming the route, the container and the network; nothing after is tried.
 func TestTheJoinScript(t *testing.T) {
 	list := []string{Container, "boks-a", "a.example.com", "a-v1-1", "boks-b", "b.example.com", "b-v1-1", "boks-c", "c.example.com", "c-v1-1"}
 	dir := t.TempDir()
@@ -229,9 +246,9 @@ func TestTheJoinScript(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"docker": fakeDocker, "fail-net-boks-b": ""})
 	_, stderr, err = runScript(t, dir, joinScript, joinName, list...)
 	joined, _ = os.ReadFile(filepath.Join(dir, "joined"))
-	want := "the route of b.example.com cannot reach b-v1-1: joining network boks-b: Error response from daemon: network boks-b not found"
-	if code := exitCode(err); code != 1 || !strings.Contains(stderr, want) || strings.Contains(stderr, "\n") || string(joined) != "boks-a boks-proxy\n" {
-		t.Errorf("want exit 1, one line %q, boks-a alone joined: %d %q %q", want, code, stderr, joined)
+	want := "joined\tboks-a\nthe route of b.example.com cannot reach b-v1-1: joining network boks-b: Error response from daemon: network boks-b not found"
+	if code := exitCode(err); code != 1 || strings.TrimSpace(stderr) != want || string(joined) != "boks-a boks-proxy\n" {
+		t.Errorf("want exit 1, the joined boks-a then one line %q, boks-a alone joined: %d %q %q", want, code, stderr, joined)
 	}
 }
 
@@ -273,8 +290,12 @@ func (h *onHost) Pipe(ctx context.Context, _ []byte, args ...string) (string, er
 // upgrade. A running proxy, as a boot finds one, is refused at that network: the route, the container and
 // the network named, the nine before it joined, none after.
 func TestReattachOnDocker(t *testing.T) {
-	if os.Getenv("BOKS_DOCKER") != "1" {
-		t.Skip("needs docker: BOKS_DOCKER=1")
+	// It creates and removes boks-proxy: only on a runner of CI, never with a docker that may be a server's.
+	if os.Getenv("BOKS_DOCKER") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
+		t.Skip("needs docker on a CI runner: BOKS_DOCKER=1 under GitHub Actions")
+	}
+	if out, err := exec.Command("docker", "container", "inspect", Container).CombinedOutput(); err == nil || !strings.Contains(string(out), "No such") {
+		t.Fatalf("a %s is there already, or docker is not answering: %v %s", Container, err, out)
 	}
 	const image = "busybox:1.37.0"
 	docker := func(args ...string) string {
@@ -361,7 +382,7 @@ func TestReattachOnDocker(t *testing.T) {
 	fs = server(3, true)
 	h = &onHost{afterRead: retire}
 	err = reattach(context.Background(), h, io.Discard, fs)
-	if err == nil || !strings.Contains(err.Error(), "the route of it10.example.com cannot reach it10-v1-1: joining network boks-it10:") {
+	if err == nil || !strings.Contains(err.Error(), "joined\tboks-it9\nthe route of it10.example.com cannot reach it10-v1-1: joining network boks-it10:") {
 		t.Fatalf("a running proxy: want the join refused naming boks-it10, got %v; the calls said:\n%s", err, strings.Join(h.said, "\n---\n"))
 	}
 	nets = on()

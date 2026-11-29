@@ -33,7 +33,7 @@ func Run(run func(args ...string) (string, error), args []string) (string, error
 		for i := 0; i+2 < len(rest); i += 3 {
 			n, h, c := rest[i], rest[i+1], rest[i+2]
 			if _, err := run("docker", "network", "connect", n, p); err != nil {
-				return "", fmt.Errorf("the route of %s cannot reach %s: joining network %s: %w", h, c, n, err)
+				return "", fmt.Errorf("%sthe route of %s cannot reach %s: joining network %s: %w", b.String(), h, c, n, err)
 			}
 			fmt.Fprintf(&b, "joined\t%s\n", n)
 		}

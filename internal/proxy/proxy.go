@@ -209,7 +209,7 @@ func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment
 				continue
 			}
 			of[c] = route{rt.Host, f.App}
-			read = append(read, c, rt.Host)
+			read = append(read, c, said(rt.Host))
 		}
 	}
 	out, err := r.Run(ctx, read...)
@@ -236,7 +236,7 @@ func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment
 			for _, n := range targetNetworks(f[2]) {
 				if !joined[n] {
 					joined[n] = true
-					join = append(join, n, of[f[1]].host, f[1])
+					join = append(join, n, said(of[f[1]].host), f[1])
 				}
 			}
 		}
@@ -257,6 +257,17 @@ func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment
 		}
 	}
 	return nil
+}
+
+// said is host as the scripts' messages name it: without control characters, which an argument of
+// a process cannot all carry (NUL) and a message should not.
+func said(host string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, host)
 }
 
 // targetNetworks are the networks through which the proxy reaches a container docker inspect described
@@ -299,15 +310,19 @@ done`
 
 // joinScript joins proxy $1 to the networks that follow, each given with the host and the container of
 // the route that needs it, in their order, and prints "joined<TAB>network" for each. The first that fails
-// stops it: exit 1 and one line on stderr naming the route, the container and the network. What it
-// joined by then stays, as each join of the calls it replaces stayed, and the next boot finds it joined.
+// stops it with exit 1; stderr has the networks joined by then, which stay — the runner keeps no stdout
+// of a failed call — and last a line naming the route, the container and the network.
 const joinScript = `p=$1; shift
+j=
 while [ $# -ge 3 ]; do
 	n=$1; h=$2; c=$3; shift 3
 	if ! e=$(docker network connect "$n" "$p" 2>&1); then
+		printf '%s' "$j" >&2
 		printf 'the route of %s cannot reach %s: joining network %s: %s' "$h" "$c" "$n" "$e" | tr '\n' ' ' >&2; exit 1
 	fi
 	printf 'joined\t%s\n' "$n"
+	j="${j}joined	$n
+"
 done`
 
 // awaitAnswer waits for a proxy that was just started to answer on its admin endpoint, which it does
