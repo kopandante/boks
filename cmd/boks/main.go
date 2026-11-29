@@ -544,6 +544,9 @@ func proxyCmd(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		force = true
 		args = slices.Delete(slices.Clone(args), i, i+1)
 	}
+	if len(args) > 0 && args[0] == "unban" && len(args) != 2 {
+		return fmt.Errorf("proxy unban takes one IP address: boks proxy unban <ip>")
+	}
 	if len(args) == 2 && args[0] == "unban" {
 		a, err := proxy.UnbanAddr(args[1])
 		if err != nil {

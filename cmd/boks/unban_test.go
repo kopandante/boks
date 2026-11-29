@@ -26,11 +26,14 @@ func TestPrintUnbanned(t *testing.T) {
 	}
 }
 
-// An address that is not one IP address is refused before any server is reached.
+// What is not one IP address is refused before any server is reached: a range, no address, two.
 func TestProxyUnbanRefusesARange(t *testing.T) {
-	err := proxyCmd(t.Context(), nil, []string{"unban", "198.51.100.0/24"}, &strings.Builder{})
-	if err == nil || !strings.Contains(err.Error(), "not one IP address") {
-		t.Errorf("want a refusal, got %v", err)
+	for args, want := range map[string]string{"unban 198.51.100.0/24": "not one IP address", "unban": "takes one IP address",
+		"unban 198.51.100.7 198.51.100.8": "takes one IP address"} {
+		err := proxyCmd(t.Context(), nil, strings.Fields(args), &strings.Builder{})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: want %q, got %v", args, want, err)
+		}
 	}
 }
 
