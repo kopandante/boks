@@ -23,7 +23,11 @@ func unbanOf(t *testing.T, method, addr string) (unbanned, error) {
 	r := httptest.NewRequest(method, "http://127.0.0.1:2019"+unbanPath, strings.NewReader(url.Values{"addr": {addr}}.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
-	if err := unbanHandler(w, r); err != nil {
+	m, err := caddy.GetModule("admin.api.boks_ban")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.New().(caddy.AdminRouter).Routes()[0].Handler.ServeHTTP(w, r); err != nil {
 		return unbanned{}, err
 	}
 	var u unbanned
@@ -200,11 +204,13 @@ func TestUnbanSaysTheLiftInTheJournal(t *testing.T) {
 	t.Cleanup(func() { unbanLog = was })
 	shared.mu.Lock()
 	shared.trapped[netip.MustParseAddr("198.51.100.7")] = c.now().Add(time.Hour)
+	shared.entries[netip.MustParseAddr("198.51.100.8")] = &entry{banned: c.now().Add(time.Hour)}
 	shared.mu.Unlock()
 	unbanOf(t, http.MethodPost, "198.51.100.7")
 	unbanOf(t, http.MethodPost, "198.51.100.7")
+	unbanOf(t, http.MethodPost, "198.51.100.8")
 	got := logs.FilterMessage("address unbanned").FilterLevelExact(zap.WarnLevel).All()
-	if len(got) != 1 || got[0].ContextMap()["ip"] != "198.51.100.7" || got[0].ContextMap()["trap"] != true || got[0].ContextMap()["rule"] != false {
+	if len(got) != 2 || got[1].ContextMap()["ip"] != "198.51.100.8" || got[1].ContextMap()["rule"] != true || got[1].ContextMap()["trap"] != false || got[0].ContextMap()["ip"] != "198.51.100.7" || got[0].ContextMap()["trap"] != true || got[0].ContextMap()["rule"] != false {
 		t.Errorf("want one warning of the trap's lift: %v", logs.All())
 	}
 }
@@ -225,5 +231,20 @@ func TestUnbanRefusesTwoAddresses(t *testing.T) {
 	defer shared.mu.Unlock()
 	if _, ok := shared.trapped[netip.MustParseAddr("198.51.100.7")]; !ok {
 		t.Error("a refused unban lifted the first address")
+	}
+}
+
+// The policy's deny is not a ban: the unban lifts the address's ban and the address is still refused.
+func TestUnbanLeavesThePolicysDeny(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, `{"duration": "1h", "deny_ranges": ["198.51.100.0/24"], "rules": [{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`)
+	shared.mu.Lock()
+	shared.trapped[netip.MustParseAddr("198.51.100.7")] = shared.now().Add(time.Hour)
+	shared.mu.Unlock()
+	if u, err := unbanOf(t, http.MethodPost, "198.51.100.7"); err != nil || !u.Trap {
+		t.Fatalf("want the trap's ban lifted: %+v %v", u, err)
+	}
+	if serve(t, h, request("198.51.100.7", "/")) != http.StatusForbidden {
+		t.Error("want the denied address still refused")
 	}
 }

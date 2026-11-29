@@ -89,10 +89,22 @@ func Unban(ctx context.Context, r remote.Runner, a netip.Addr) (Unbanned, error)
 		return Unbanned{}, fmt.Errorf("%s refused to unban %s: %s %s", Container, a, status, strings.TrimSpace(body))
 	}
 	var u Unbanned
-	if err := json.Unmarshal([]byte(body), &u); err != nil || u.Addr != a.String() {
+	if err := json.Unmarshal([]byte(body), &u); err != nil || !complete(body, u, a) {
 		return Unbanned{}, fmt.Errorf("%s answered the unban of %s with %q, not the answer of the unban route", Container, a, strings.TrimSpace(body))
 	}
 	return u, nil
+}
+
+// complete is whether body is the route's whole answer for a: the address, both verdicts, and the end of
+// each ban it says was lifted — an answer missing any of them is not the route's.
+func complete(body string, u Unbanned, a netip.Addr) bool {
+	var keys map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &keys) != nil {
+		return false
+	}
+	_, rule := keys["rule"]
+	_, trap := keys["trap"]
+	return u.Addr == a.String() && rule && trap && (!u.Rule || !u.RuleUntil.IsZero()) && (!u.Trap || !u.TrapUntil.IsZero())
 }
 
 // unbanMark starts the line curl writes last, the answer's status.

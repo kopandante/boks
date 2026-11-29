@@ -43,7 +43,7 @@ func TestUnbanAsksTheAdminRoute(t *testing.T) {
 		t.Fatalf("want the trap's ban lifted: %+v %v", u, err)
 	}
 	ask := f.calls[at(f.calls, askUnban)]
-	if !strings.Contains(ask, "--data-urlencode addr=198.51.100.7 ") || !strings.Contains(ask, " --noproxy * ") || !strings.HasSuffix(ask, " http://127.0.0.1:2019/boks/ban/unban") {
+	if !strings.Contains(ask, "--data-urlencode addr=198.51.100.7 ") || !strings.Contains(ask, " --noproxy * ") || !strings.Contains(ask, " -w \\n"+unbanMark+"%{http_code} ") || !strings.HasSuffix(ask, " http://127.0.0.1:2019/boks/ban/unban") {
 		t.Errorf("want one address posted to the unban route: %s", ask)
 	}
 }
@@ -73,11 +73,13 @@ func TestUnbanRefusesWhereNoRouteIs(t *testing.T) {
 func TestUnbanSaysTheRoutesRefusal(t *testing.T) {
 	a, _ := UnbanAddr("198.51.100.7")
 	for answer, want := range map[string]string{
-		"404 page not found\n" + unbanMark + "404":                       "an image boks does not number, without the unban route",
-		`{"error":"not one IP address"}` + "\n" + unbanMark + "400":      `400 {"error":"not one IP address"}`,
-		"{}garbage\n" + unbanMark + "200":                                "answered the unban",
-		"{}\n" + unbanMark + "200":                                       "not the answer of the unban route",
-		`{"addr":"198.51.100.8","trap":true}` + "\n" + unbanMark + "200": "not the answer of the unban route",
+		"404 page not found\n" + unbanMark + "404":                                    "an image boks does not number, without the unban route",
+		`{"error":"not one IP address"}` + "\n" + unbanMark + "400":                   `400 {"error":"not one IP address"}`,
+		"{}garbage\n" + unbanMark + "200":                                             "answered the unban",
+		"{}\n" + unbanMark + "200":                                                    "not the answer of the unban route",
+		`{"addr":"198.51.100.7"}` + "\n" + unbanMark + "200":                          "not the answer of the unban route",
+		`{"addr":"198.51.100.7","rule":true,"trap":false}` + "\n" + unbanMark + "200": "not the answer of the unban route",
+		`{"addr":"198.51.100.8","trap":true}` + "\n" + unbanMark + "200":              "not the answer of the unban route",
 	} {
 		f := unbanFake("caddy:custom", answer)
 		if _, err := Unban(context.Background(), f, a); err == nil || !strings.Contains(err.Error(), want) {
