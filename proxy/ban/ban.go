@@ -279,10 +279,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 		return next.ServeHTTP(w, r)
 	}
-	if searchCrawler.MatchString(r.UserAgent()) {
+	if by, ok := crawler(r, addr); ok {
 		if t, ok := h.bait(r); ok {
 			h.logger.Info("trap spared", zap.String("ip", addr.String()), zap.String("host", r.Host), zap.String("rule", t),
-				zap.String("path", r.URL.Path), zap.String("user_agent", sample(r.UserAgent())), zap.String("why", "search crawler"))
+				zap.String("path", r.URL.Path), zap.String("user_agent", sample(r.UserAgent())), zap.String("why", "search crawler by "+by))
 		}
 	}
 	if h.Heuristics.on() && forged(r.Header) && h.flag(r, addr) {
@@ -421,7 +421,7 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		switch {
 		case ru.class == "page" && !page, ru.class == "api" && !api:
 			continue
-		case ru.trap && (crossSite(r) || r.TLS == nil || searchCrawler.MatchString(r.UserAgent())):
+		case ru.trap && (crossSite(r) || r.TLS == nil || opened(r) || spared(r)):
 			continue
 		case len(ru.paths) > 0:
 			if !slices.ContainsFunc(ru.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
@@ -434,13 +434,6 @@ func (h *Handler) counting(r *http.Request) uint64 {
 	}
 	return bits
 }
-
-// searchCrawler is the User-Agent of a search engine's robot, which a trap never bans: a robot follows
-// any link it finds, and a page linking /wp-login.php of one of our sites would take the site out of the
-// index for the ban. The name alone is asked — a scanner that claims it escapes the trap, not the rules.
-var searchCrawler = regexp.MustCompile(`(?i)\b(googlebot|google-inspectiontool|storebot-google|adsbot-google|mediapartners-google|` +
-	`bingbot|bingpreview|msnbot|adidxbot|yandex(bot|images|mobilebot|video|media|renderresourcesbot|accessibilitybot)|` +
-	`duckduckbot|applebot|yeti|daumoa|baiduspider)\b`)
 
 // bait is the name of the first trap whose class and paths r matches, whoever sent it.
 func (h *Handler) bait(r *http.Request) (string, bool) {

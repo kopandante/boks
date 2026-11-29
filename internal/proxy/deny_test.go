@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // denied is the gated policy with an address the ban refuses whatever it sends.
@@ -176,33 +178,41 @@ func TestBanStringNamesTheDeny(t *testing.T) {
 
 // A trap goes into the probe only with one, so an image whose handler knows no trap refuses the apply
 // before anything changes instead of the reload of every deploy after it, and still takes a policy without.
+// The probe's trap is one the handler's Validate takes, so a refusal means the image, not the probe.
 func TestCheckBanAsksForTheTrapOnlyWithOne(t *testing.T) {
 	trapped := gated()
 	b := *trapped.Ban
 	b.Rules = append(slices.Clone(b.Rules), BanRule{Name: "scanner-paths", Window: "1m", Class: "all", Paths: []string{"^/\\.env"}, Trap: true})
 	trapped.Ban = &b
 	for _, c := range []struct {
-		p        Policy
-		refuse   error
-		withTrap bool
-		want     string
+		name   string
+		p      Policy
+		refuse error
+		traps  int
+		want   string
 	}{
-		{gated(), nil, false, ""},
-		{trapped, nil, true, ""},
-		{trapped, errors.New(`unknown field "trap"`), true, "refuses a ban with rules and heuristics and a trap"},
+		{"no trap, an image without one", gated(), nil, 0, ""},
+		{"a trap, an image with one", trapped, nil, 1, ""},
+		{"a trap, an image without one", trapped, errors.New(`unknown field "trap"`), 1, "refuses a ban with rules and heuristics and a trap"},
 	} {
 		d := newDisk()
 		d.ps = "running\tcaddy"
 		r := &probe{disk: d, refuse: c.refuse}
 		err := CheckBan(context.Background(), r, c.p)
 		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
-			t.Errorf("refused %v: got %v", c.refuse, err)
+			t.Errorf("%s: want %q, got %v", c.name, c.want, err)
 		}
-		if got := strings.Contains(r.stdin, `"trap":true`); got != c.withTrap {
-			t.Errorf("want the trap in the probe %v: %s", c.withTrap, r.stdin)
+		traps, err := probeTraps(r.stdin)
+		if err != nil {
+			t.Fatalf("%s: %v: %s", c.name, err, r.stdin)
 		}
-		if !json.Valid([]byte(r.stdin)) {
-			t.Errorf("the probe is not JSON: %s", r.stdin)
+		if len(traps) != c.traps {
+			t.Errorf("%s: want %d traps in the probe, got %d: %s", c.name, c.traps, len(traps), r.stdin)
+		}
+		for _, tr := range traps {
+			if why := trapRefusal(tr); why != "" {
+				t.Errorf("%s: the probe's trap is one the handler refuses — %s: %v", c.name, why, tr)
+			}
 		}
 	}
 }
@@ -214,4 +224,100 @@ func TestBanStringNamesTheTrap(t *testing.T) {
 	if got := b.String(); !strings.Contains(got, "scanner-paths: a trap on 2 paths, the first request bans") {
 		t.Errorf("got %s", got)
 	}
+}
+
+// The checks of trapRefusal, so a probe it passes is not one it cannot tell from a good one.
+func TestTrapRefusalTellsWhatTheHandlerRefuses(t *testing.T) {
+	good := func() map[string]any {
+		return map[string]any{"name": "t", "window": "1m", "class": "all", "paths": []any{"^/\\.env"}, "trap": true}
+	}
+	if why := trapRefusal(good()); why != "" {
+		t.Fatalf("a good trap refused: %s", why)
+	}
+	for _, c := range []struct {
+		key  string
+		val  any
+		want string
+	}{
+		{"name", "", "no name"},
+		{"name", 7, "no name"},
+		{"window", "", "window"},
+		{"window", "soon", "window"},
+		{"window", "-1m", "window"},
+		{"class", "images", "class"},
+		{"paths", nil, "no paths"},
+		{"paths", []any{}, "no paths"},
+		{"paths", []any{""}, "path"},
+		{"paths", []any{3}, "path"},
+		{"paths", []any{"("}, "path"},
+		{"limit", float64(5), "limit"},
+	} {
+		r := good()
+		r[c.key] = c.val
+		if why := trapRefusal(r); !strings.Contains(why, c.want) {
+			t.Errorf("%s=%v: want refused for %q, got %q", c.key, c.val, c.want, why)
+		}
+	}
+}
+
+// probeTraps are the probe's trap rules, as the handler reads them.
+func probeTraps(probe string) ([]map[string]any, error) {
+	var doc struct {
+		Apps struct {
+			HTTP struct {
+				Servers map[string]struct {
+					Routes []struct {
+						Handle []struct {
+							Rules []map[string]any `json:"rules"`
+						} `json:"handle"`
+					} `json:"routes"`
+				} `json:"servers"`
+			} `json:"http"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal([]byte(probe), &doc); err != nil {
+		return nil, fmt.Errorf("the probe is not JSON: %w", err)
+	}
+	var traps []map[string]any
+	for _, srv := range doc.Apps.HTTP.Servers {
+		for _, rt := range srv.Routes {
+			for _, h := range rt.Handle {
+				for _, r := range h.Rules {
+					if r["trap"] == true {
+						traps = append(traps, r)
+					}
+				}
+			}
+		}
+	}
+	return traps, nil
+}
+
+// trapRefusal is why the handler's Validate would refuse trap rule r, as proxy/ban checks it; "" when it
+// takes it. proxy/ban is a module of its own, so its Validate is not called from here.
+func trapRefusal(r map[string]any) string {
+	if name, _ := r["name"].(string); name == "" {
+		return "no name"
+	}
+	window, _ := r["window"].(string)
+	if d, err := time.ParseDuration(window); err != nil || d <= 0 {
+		return fmt.Sprintf("window %q", window)
+	}
+	if c, ok := r["class"]; ok && c != "all" && c != "page" && c != "api" {
+		return fmt.Sprintf("class %v", c)
+	}
+	paths, _ := r["paths"].([]any)
+	if len(paths) == 0 {
+		return "no paths"
+	}
+	for _, p := range paths {
+		s, _ := p.(string)
+		if _, err := regexp.Compile(s); s == "" || err != nil {
+			return fmt.Sprintf("path %v", p)
+		}
+	}
+	if l, ok := r["limit"]; ok && l != float64(0) {
+		return fmt.Sprintf("limit %v", l)
+	}
+	return ""
 }

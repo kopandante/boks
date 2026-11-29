@@ -120,9 +120,8 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 	}
 	if t := counts & traps(rules); t != 0 {
 		counts &^= t
-		if e := s.entries[a]; e != nil && now.Before(e.banned) {
-			return verdict{outcome: banned, until: e.banned}
-		}
+		// An address a rule banned gets the trap's ban too, from now: its bait is no less a scanner's
+		// for the rule having caught it first, and the rule's ban may be about to end.
 		if v, ok := s.trap(a, rules, t, now, duration, maxTracked); ok {
 			return v
 		}
@@ -130,9 +129,6 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 			passed = trapsFull
 		}
 		s.trapsFull = true
-		if counts == 0 {
-			return verdict{outcome: passed}
-		}
 	}
 	if now.Sub(s.swept) >= shortest(rules) {
 		s.sweep(now, rules)
@@ -350,6 +346,10 @@ func (s *store) trap(a netip.Addr, rules []rule, bits uint64, now time.Time, dur
 	}
 	s.trapsFull = false
 	until := now.Add(duration)
+	// A rule's ban from before a reload that shortened duration may outlast the trap's: the longer holds.
+	if e := s.entries[a]; e != nil && e.banned.After(until) {
+		until = e.banned
+	}
 	s.trapped[a] = until
 	// As a rule's ban ends with fresh windows, so does a trap's: the counts from before it are gone.
 	delete(s.entries, a)
