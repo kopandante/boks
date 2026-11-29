@@ -160,13 +160,14 @@ func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, ima
 	}
 	fmt.Fprintf(log, "proxy: replacing %s with %s — 80 and 443 are down until it answers\n", current, image)
 	if _, err := r.Run(ctx, "docker", "stop", Container); err != nil {
+		// The old one may not have gone aside: putBack leaves the new one, removed here.
 		return errors.Join(putBack(ctx, r, current, fmt.Errorf("stopping the proxy: %w", err)), drop())
 	}
 	if _, err := r.Run(ctx, "docker", "rename", Container, asideName); err != nil {
-		return errors.Join(putBack(ctx, r, current, fmt.Errorf("setting the proxy aside: %w", err)), drop())
+		return putBack(ctx, r, current, fmt.Errorf("setting the proxy aside: %w", err))
 	}
 	if err := startNew(ctx, r); err != nil {
-		return errors.Join(putBack(ctx, r, current, fmt.Errorf("the new proxy failed: %w", err)), drop())
+		return putBack(ctx, r, current, fmt.Errorf("the new proxy failed: %w", err))
 	}
 	if _, err := r.Run(ctx, "docker", "rm", "-v", asideName); err != nil {
 		fmt.Fprintf(log, "warning: the old proxy %s could not be removed: %v\n", asideName, err)
