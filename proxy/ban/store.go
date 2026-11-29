@@ -1,6 +1,7 @@
 package ban
 
 import (
+	mathbits "math/bits"
 	"net/netip"
 	"sync"
 	"time"
@@ -31,6 +32,12 @@ type store struct {
 	// full is set while a new address could not be tracked, so the overflow is logged once per
 	// episode rather than per request.
 	full bool
+	// trapped are the addresses a trap banned, and until when — apart from entries, so bans set on one
+	// request each cannot take the table from the rules; at most half of max_tracked, swept at most once
+	// a minute when full. trapsFull is set while bait passed unbanned for it, so that is logged once.
+	trapped      map[netip.Addr]time.Time
+	trappedSwept time.Time
+	trapsFull    bool
 
 	// prints are the heuristics' clusters by fingerprint, swept at most once a cluster's window, and
 	// printsFull is full for them.
@@ -72,7 +79,7 @@ type counter struct {
 
 func newStore(now func() time.Time) *store {
 	return &store{now: now, epoch: now(), entries: map[netip.Addr]*entry{}, prints: map[string]*print{},
-		logged: map[netip.Addr]time.Time{}}
+		logged: map[netip.Addr]time.Time{}, trapped: map[netip.Addr]time.Time{}}
 }
 
 type outcome int
@@ -82,6 +89,7 @@ const (
 	banned              // banned before this request
 	newlyBanned         // this request started the ban
 	full                // the store is full and the address was not counted; first such request
+	trapsFull           // the traps' half of the store is taken and the bait did not ban; first such request
 )
 
 type verdict struct {
@@ -93,10 +101,39 @@ type verdict struct {
 
 // hit counts one request of a toward each of rules that counts it — bit i of counts for rules[i] —
 // and says what to do with it. A request no rule counts only asks whether a is banned.
-func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) verdict {
+func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) (v verdict) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	passed := pass
+	// The traps' warning is owed until a verdict carries it: a rule's ban of the same request would lose it.
+	defer func() {
+		if passed == trapsFull && v.outcome != trapsFull {
+			s.trapsFull = false
+		}
+	}()
 	now := s.now()
+	if until, ok := s.trapped[a]; ok {
+		if now.Before(until) {
+			return verdict{outcome: banned, until: until}
+		}
+		delete(s.trapped, a)
+	}
+	if t := counts & traps(rules); t != 0 {
+		counts &^= t
+		if e := s.entries[a]; e != nil && now.Before(e.banned) {
+			return verdict{outcome: banned, until: e.banned}
+		}
+		if v, ok := s.trap(a, rules, t, now, duration, maxTracked); ok {
+			return v
+		}
+		if !s.trapsFull {
+			passed = trapsFull
+		}
+		s.trapsFull = true
+		if counts == 0 {
+			return verdict{outcome: passed}
+		}
+	}
 	if now.Sub(s.swept) >= shortest(rules) {
 		s.sweep(now, rules)
 	}
@@ -109,7 +146,7 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 		e.banned, e.counters = time.Time{}, nil
 	}
 	if counts == 0 {
-		return verdict{outcome: pass}
+		return verdict{outcome: passed}
 	}
 	if e == nil {
 		if len(s.entries) >= maxTracked {
@@ -139,7 +176,7 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 			return verdict{outcome: newlyBanned, rule: r, count: int(c.count), until: e.banned}
 		}
 	}
-	return verdict{outcome: pass}
+	return verdict{outcome: passed}
 }
 
 // counter is e's count for r, a new one when e has none of r's name. A rule of that name whose limit
@@ -293,4 +330,39 @@ func (s *store) denied(a netip.Addr, every time.Duration, max int) bool {
 	}
 	s.logged[a] = now
 	return true
+}
+
+// trap bans a by the first trap of bits until duration from now, in trapped: a trap's ban holds its
+// address for the whole duration on one request, where a rule's count goes with its window, so traps
+// take at most half of maxTracked of their own. Full and swept within the minute, it does not ban.
+func (s *store) trap(a netip.Addr, rules []rule, bits uint64, now time.Time, duration time.Duration, maxTracked int) (verdict, bool) {
+	limit := max(1, maxTracked/2)
+	if len(s.trapped) >= limit && now.Sub(s.trappedSwept) >= time.Minute {
+		s.trappedSwept = now
+		for k, until := range s.trapped {
+			if !now.Before(until) {
+				delete(s.trapped, k)
+			}
+		}
+	}
+	if len(s.trapped) >= limit {
+		return verdict{}, false
+	}
+	s.trapsFull = false
+	until := now.Add(duration)
+	s.trapped[a] = until
+	// As a rule's ban ends with fresh windows, so does a trap's: the counts from before it are gone.
+	delete(s.entries, a)
+	return verdict{outcome: newlyBanned, rule: rules[mathbits.TrailingZeros64(bits)], count: 1, until: until}, true
+}
+
+// traps are the bits of rules that are traps.
+func traps(rules []rule) uint64 {
+	var t uint64
+	for i, r := range rules {
+		if r.trap {
+			t |= 1 << i
+		}
+	}
+	return t
 }

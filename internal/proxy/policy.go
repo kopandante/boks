@@ -93,6 +93,9 @@ type BanRule struct {
 	Window string   `json:"window"`
 	Class  string   `json:"class"`
 	Paths  []string `json:"paths,omitempty"`
+	// Trap bans on the first request to Paths, Limit 0, and leaves out a request a browser made from
+	// another site's page (Sec-Fetch-Site: cross-site). A policy with one needs TrapFormat.
+	Trap bool `json:"trap,omitempty"`
 }
 
 // BanHeuristics flag a request whose Fetch Metadata no browser sends, and in Mode ban refuse the
@@ -127,6 +130,10 @@ func (b *Ban) String() string {
 			what += " on 1 path"
 		case n > 1:
 			what += fmt.Sprintf(" on %d paths", n)
+		}
+		if r.Trap {
+			rs = append(rs, fmt.Sprintf("%s: a trap%s, the first request bans", r.Name, what))
+			continue
 		}
 		rs = append(rs, fmt.Sprintf("%s: %d%s in %s", r.Name, r.Limit, what, r.Window))
 	}
@@ -212,6 +219,9 @@ func CheckCATerm(p Policy, now time.Time) error {
 // policyFormat is the format a policy needs boks to know: the origin pull's with a CA of the trusted
 // proxies, the keys' with a key, the deny's with a deny, the gate's with a gate, the fragments' with none.
 func policyFormat(p Policy) int {
+	if p.Ban != nil && slices.ContainsFunc(p.Ban.Rules, func(r BanRule) bool { return r.Trap }) {
+		return TrapFormat
+	}
 	if len(p.TrustedProxiesCA) > 0 {
 		return OriginPullFormat
 	}

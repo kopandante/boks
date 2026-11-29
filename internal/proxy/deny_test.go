@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -90,9 +91,50 @@ func TestADenyMarksFormat9(t *testing.T) {
 	if fs, err := Fragments(context.Background(), d); err != nil || len(fs) != 1 {
 		t.Errorf("want this boks to read past format 9: %+v %v", fs, err)
 	}
-	d.files[Dir+"/routes/new.json"] = fmt.Sprintf("%d\n{\"app\": \"new\", \"routes\": []}\n", OriginPullFormat+1)
+	d.files[Dir+"/routes/new.json"] = fmt.Sprintf("%d\n{\"app\": \"new\", \"routes\": []}\n", TrapFormat+1)
 	if _, err := Fragments(context.Background(), d); err == nil || !strings.Contains(err.Error(), "newer than this boks") {
-		t.Errorf("want format %d refused, got %v", OriginPullFormat+1, err)
+		t.Errorf("want format %d refused, got %v", TrapFormat+1, err)
+	}
+}
+
+// A policy with a trap needs TrapFormat whatever else it holds — a deny, the CA — and one without keeps
+// its own; the marker apply writes says so, and this boks reads past it.
+func TestATrapMarksFormat13(t *testing.T) {
+	plain := habsida
+	plain.Ban = hbSitesBan()
+	trapped := func(p Policy) Policy {
+		b := *p.Ban
+		b.Rules = append(slices.Clone(b.Rules), BanRule{Name: "scanner-paths", Window: "1m", Class: "all", Paths: []string{"^/\\.env"}, Trap: true})
+		p.Ban = &b
+		return p
+	}
+	pulled := trapped(plain)
+	pulled.TrustedProxiesCA = [][]byte{[]byte("x")}
+	for _, c := range []struct {
+		name string
+		p    Policy
+		want int
+	}{{"plain", plain, FragmentFormat}, {"trap", trapped(plain), TrapFormat}, {"trap and deny", trapped(denied()), TrapFormat},
+		{"trap and CA", pulled, TrapFormat}, {"deny", denied(), DenyFormat}} {
+		if got := policyFormat(c.p); got != c.want {
+			t.Errorf("%s: want format %d, got %d", c.name, c.want, got)
+		}
+	}
+	d := newDisk()
+	if _, err := SetRoutes(context.Background(), d, io.Discard, "demo", web); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetPolicy(context.Background(), d, io.Discard, trapped(plain)); err != nil {
+		t.Fatal(err)
+	}
+	if marker := d.files[Dir+"/routes/_server.json"]; marker != "13\n" {
+		t.Errorf("want the marker at 13: %q", marker)
+	}
+	if conf := strings.Join(strings.Fields(d.files[appliedPath()]), ""); !strings.Contains(conf, `{"name":"scanner-paths","limit":0,"window":"1m","class":"all","paths":["^/\\.env"],"trap":true}`) {
+		t.Errorf("want the trap in the config the proxy loads: %s", conf)
+	}
+	if fs, err := Fragments(context.Background(), d); err != nil || len(fs) != 1 {
+		t.Errorf("want this boks to read past format 13: %+v %v", fs, err)
 	}
 }
 
@@ -129,5 +171,47 @@ func TestBanStringNamesTheDeny(t *testing.T) {
 	withDeny.DenyRanges = []string{"89.167.100.21/32", "198.51.100.0/24"}
 	if got, want := withDeny.String(), "ban: an address past a rule is refused for 24h — default: 300 in 1m; denied: 89.167.100.21/32, 198.51.100.0/24"; got != want {
 		t.Errorf("\n got %s\nwant %s", got, want)
+	}
+}
+
+// A trap goes into the probe only with one, so an image whose handler knows no trap refuses the apply
+// before anything changes instead of the reload of every deploy after it, and still takes a policy without.
+func TestCheckBanAsksForTheTrapOnlyWithOne(t *testing.T) {
+	trapped := gated()
+	b := *trapped.Ban
+	b.Rules = append(slices.Clone(b.Rules), BanRule{Name: "scanner-paths", Window: "1m", Class: "all", Paths: []string{"^/\\.env"}, Trap: true})
+	trapped.Ban = &b
+	for _, c := range []struct {
+		p        Policy
+		refuse   error
+		withTrap bool
+		want     string
+	}{
+		{gated(), nil, false, ""},
+		{trapped, nil, true, ""},
+		{trapped, errors.New(`unknown field "trap"`), true, "refuses a ban with rules and heuristics and a trap"},
+	} {
+		d := newDisk()
+		d.ps = "running\tcaddy"
+		r := &probe{disk: d, refuse: c.refuse}
+		err := CheckBan(context.Background(), r, c.p)
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("refused %v: got %v", c.refuse, err)
+		}
+		if got := strings.Contains(r.stdin, `"trap":true`); got != c.withTrap {
+			t.Errorf("want the trap in the probe %v: %s", c.withTrap, r.stdin)
+		}
+		if !json.Valid([]byte(r.stdin)) {
+			t.Errorf("the probe is not JSON: %s", r.stdin)
+		}
+	}
+}
+
+// A trap reads in the ban's line as one, not as a limit of nothing.
+func TestBanStringNamesTheTrap(t *testing.T) {
+	b := *dbautoBan
+	b.Rules = []BanRule{{Name: "scanner-paths", Window: "1m", Class: "all", Paths: []string{"^/\\.env", "^/config\\.php$"}, Trap: true}}
+	if got := b.String(); !strings.Contains(got, "scanner-paths: a trap on 2 paths, the first request bans") {
+		t.Errorf("got %s", got)
 	}
 }

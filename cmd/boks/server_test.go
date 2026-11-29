@@ -359,6 +359,7 @@ ban:
   rules:
     - {name: all-10m, limit: 2500, window: 10m}
     - {name: report, limit: 30, window: 1m, class: api, paths: ["^/api/[a-z]+/report$"]}
+    - {name: scanner-paths, trap: true, paths: ["^/\\.env", "^/config\\.php$"]}
   heuristics: {mode: log}
 `))
 	if err != nil {
@@ -366,7 +367,8 @@ ban:
 	}
 	b = policyOf(sc).Ban
 	if want := []proxy.BanRule{{Name: "all-10m", Limit: 2500, Window: "10m", Class: "all"},
-		{Name: "report", Limit: 30, Window: "1m", Class: "api", Paths: []string{"^/api/[a-z]+/report$"}}}; !reflect.DeepEqual(b.Rules, want) {
+		{Name: "report", Limit: 30, Window: "1m", Class: "api", Paths: []string{"^/api/[a-z]+/report$"}},
+		{Name: "scanner-paths", Window: "1m", Class: "all", Paths: []string{"^/\\.env", "^/config\\.php$"}, Trap: true}}; !reflect.DeepEqual(b.Rules, want) {
 		t.Errorf("rules: %+v", b.Rules)
 	}
 	if h := b.Heuristics; h == nil || *h != (proxy.BanHeuristics{Mode: "log", Cluster: proxy.BanCluster{Limit: 300, Window: "10m", MinAddresses: 10}}) {

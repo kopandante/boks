@@ -233,6 +233,11 @@ type BanRule struct {
 	Class string `yaml:"class"`
 	// Paths are regular expressions on the cleaned path.
 	Paths []string `yaml:"paths"`
+	// Trap makes the rule a path no site has and only scanners ask for (/.env, /config.php): the first
+	// request to Paths bans the address, so the rule takes no limit, and Paths are required. A request
+	// a browser made from another site's page (Sec-Fetch-Site: cross-site) is not counted: any page can
+	// embed an image of the path, and its visitors would be banned for it.
+	Trap bool `yaml:"trap"`
 }
 
 // BanHeuristics flag requests whose headers no browser sends together, and the clusters of addresses
@@ -904,8 +909,16 @@ func (r *BanRule) validate() error {
 	if r.Class == "" {
 		r.Class = "all"
 	}
-	if r.Limit < 1 {
+	switch {
+	case r.Trap && len(r.Paths) == 0:
+		return fmt.Errorf("rules[%s]: a trap without paths would ban every address on its first request", r.Name)
+	case r.Trap && r.Limit != 0:
+		return fmt.Errorf("rules[%s]: limit %d: a trap bans on its first request, limit goes without it", r.Name, r.Limit)
+	case !r.Trap && r.Limit < 1:
 		return fmt.Errorf("rules[%s]: limit %d: must be at least 1", r.Name, r.Limit)
+	}
+	if r.Trap && r.Window == "" {
+		r.Window = DefaultBanWindow // a trap's first request bans: its window only keeps the count tidy
 	}
 	window, err := banDuration("window", r.Window, maxBanWindow)
 	if err != nil {

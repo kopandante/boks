@@ -851,7 +851,7 @@ func policyOf(sc *config.Server) proxy.Policy {
 	if b := sc.Ban; b != nil {
 		p.Ban = &proxy.Ban{Duration: b.Duration, ExemptPaths: b.ExemptPaths}
 		for _, r := range b.Rules {
-			p.Ban.Rules = append(p.Ban.Rules, proxy.BanRule{Name: r.Name, Limit: r.Limit, Window: r.Window, Class: r.Class, Paths: r.Paths})
+			p.Ban.Rules = append(p.Ban.Rules, proxy.BanRule{Name: r.Name, Limit: r.Limit, Window: r.Window, Class: r.Class, Paths: r.Paths, Trap: r.Trap})
 		}
 		if h := b.Heuristics; h != nil {
 			p.Ban.Heuristics = &proxy.BanHeuristics{Mode: h.Mode, Cluster: proxy.BanCluster{
