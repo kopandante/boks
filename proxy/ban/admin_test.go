@@ -210,7 +210,7 @@ func TestUnbanSaysTheLiftInTheJournal(t *testing.T) {
 	unbanOf(t, http.MethodPost, "198.51.100.7")
 	unbanOf(t, http.MethodPost, "198.51.100.8")
 	got := logs.FilterMessage("address unbanned").FilterLevelExact(zap.WarnLevel).All()
-	if len(got) != 2 || got[1].ContextMap()["ip"] != "198.51.100.8" || got[1].ContextMap()["rule"] != true || got[1].ContextMap()["trap"] != false || got[0].ContextMap()["ip"] != "198.51.100.7" || got[0].ContextMap()["trap"] != true || got[0].ContextMap()["rule"] != false {
+	if len(got) != 2 || got[1].ContextMap()["ip"] != "198.51.100.8" || got[1].ContextMap()["rule"] != true || got[1].ContextMap()["trap"] != false || got[1].ContextMap()["trap_until"] != nil || got[0].ContextMap()["rule_until"] != nil || got[0].ContextMap()["trap_until"] == nil || got[0].ContextMap()["ip"] != "198.51.100.7" || got[0].ContextMap()["trap"] != true || got[0].ContextMap()["rule"] != false {
 		t.Errorf("want one warning of the trap's lift: %v", logs.All())
 	}
 }

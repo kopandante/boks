@@ -62,8 +62,14 @@ func unbanHandler(w http.ResponseWriter, r *http.Request) error {
 	}
 	l := shared.unban(a)
 	if l.rule || l.trap {
-		unbanLog().Warn("address unbanned", zap.String("ip", a.String()),
-			zap.Bool("rule", l.rule), zap.Bool("trap", l.trap), zap.Time("rule_until", l.ruleUntil), zap.Time("trap_until", l.trapUntil))
+		fields := []zap.Field{zap.String("ip", a.String()), zap.Bool("rule", l.rule), zap.Bool("trap", l.trap)}
+		if l.rule {
+			fields = append(fields, zap.Time("rule_until", l.ruleUntil))
+		}
+		if l.trap {
+			fields = append(fields, zap.Time("trap_until", l.trapUntil))
+		}
+		unbanLog().Warn("address unbanned", fields...)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	return json.NewEncoder(w).Encode(unbanned{Addr: a.String(), Rule: l.rule, RuleUntil: l.ruleUntil, Trap: l.trap, TrapUntil: l.trapUntil})
