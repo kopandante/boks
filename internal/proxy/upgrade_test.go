@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"github.com/kopandante/boks/internal/proxy/attachsim"
 	"maps"
 	"regexp"
 	"slices"
@@ -53,7 +54,10 @@ func newSwap(current string) *swap {
 
 var filterArg = regexp.MustCompile(`^docker ps -a --filter name=(\S+) --format (.*)$`)
 
-func (s *swap) Run(_ context.Context, args ...string) (string, error) {
+func (s *swap) Run(ctx context.Context, args ...string) (string, error) {
+	if attachsim.Is(args) {
+		return attachsim.Run(func(a ...string) (string, error) { return s.Run(ctx, a...) }, args)
+	}
 	cmd := strings.Join(args, " ")
 	s.calls = append(s.calls, cmd)
 	for p, err := range s.fail {
