@@ -33,3 +33,18 @@ func TestProxyUnbanRefusesARange(t *testing.T) {
 		t.Errorf("want a refusal, got %v", err)
 	}
 }
+
+// One ban lifted is one line: the other ban is not said lifted.
+func TestPrintUnbannedSaysOnlyWhatWasLifted(t *testing.T) {
+	until := time.Date(2026, 11, 30, 13, 3, 0, 0, time.UTC)
+	for u, want := range map[proxy.Unbanned]string{
+		{Addr: "198.51.100.7", Rule: true, RuleUntil: until}: "rate rule's ban",
+		{Addr: "198.51.100.7", Trap: true, TrapUntil: until}: "trap's ban",
+	} {
+		var b strings.Builder
+		printUnbanned(&b, u)
+		if strings.Count(b.String(), "lifted the ") != 1 || !strings.Contains(b.String(), "lifted the "+want) {
+			t.Errorf("%+v: want only the %s said lifted: %s", u, want, b.String())
+		}
+	}
+}
