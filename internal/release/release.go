@@ -437,6 +437,13 @@ func Finish(ctx context.Context, r remote.Runner, app, op, result string, now ti
 	return appendEntry(ctx, r, app, Entry{Op: op, Result: result, FinishedAt: now})
 }
 
+// Record writes an operation that leaves nothing for a later run to undo as one closed line: it is never
+// open, so it is never the run `Unfinished` names in place of one that is.
+func Record(ctx context.Context, r remote.Runner, app, action, from, to, result string, started, finished time.Time) error {
+	return appendEntry(ctx, r, app, Entry{Op: fmt.Sprintf("%d", started.UnixNano()), Action: action, From: from, To: to,
+		StartedAt: started, FinishedAt: finished, Result: result})
+}
+
 // Unfinished returns the last operation that was started and never closed.
 func Unfinished(ctx context.Context, r remote.Runner, app string) (*Entry, error) {
 	out, err := r.Run(ctx, "sh", "-c", "cat "+remote.Quote(journalPath(app))+" 2>/dev/null || true")

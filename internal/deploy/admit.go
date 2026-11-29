@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -149,7 +150,7 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 		}
 		if owner != "" && owner != waiting {
 			if owner == proxyHolder {
-				fmt.Fprintln(log, "waiting for a `boks proxy boot`, `boks cert` or `boks server` run to finish with the proxy on this server")
+				fmt.Fprintln(log, "waiting for a `boks proxy` (boot, upgrade, migrate, unban), `boks cert` or `boks server` run to finish with the proxy on this server")
 			} else {
 				fmt.Fprintf(log, "waiting for the deploy of %s to finish admitting its container on this server\n", owner)
 			}
@@ -161,7 +162,7 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 			}
 			// Not having let go in this long does not prove the owner died, so the lock is not taken over.
 			if owner == proxyHolder {
-				return nil, fmt.Errorf("a `boks proxy boot`, `boks cert` or `boks server` run has held the admission lock %s for over %s; "+
+				return nil, fmt.Errorf("a `boks proxy` (boot, upgrade, migrate, unban), `boks cert` or `boks server` run has held the admission lock %s for over %s; "+
 					"if none is running, `boks unlock` clears it", admitLock, wait)
 			}
 			return nil, fmt.Errorf("the deploy of %s has held the admission lock %s for over %s; "+
@@ -423,4 +424,45 @@ func CheckCPUs(ctx context.Context, r remote.Runner, cfg *config.Config) error {
 		return fmt.Errorf("cpus: %s is more than the %d CPUs of this server, and docker would refuse the container", cfg.CPUs, n)
 	}
 	return nil
+}
+
+// UnbanProxy lifts the ban of one address in the running proxy (proxy.Unban), under the server's
+// admission lock — an upgrade swapping the proxy holds it, and an unban in the middle of a swap would
+// reach the proxy on its way out — and in the server's journal, the address and what was lifted. The
+// entry is one closed line written after the answer (release.Record): an unban leaves nothing a later
+// run would have to finish, so it is never the open entry `boks server status` names — the one a cut
+// upgrade or apply left stays named, and none it closes. An answer lost on the way back is journaled
+// failed, the ban possibly lifted: a repeat says which.
+func UnbanProxy(ctx context.Context, r remote.Runner, log io.Writer, a netip.Addr, o Options) (proxy.Unbanned, error) {
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	adm, err := admit(ctx, r, log, proxyHolder, o)
+	if err != nil {
+		return proxy.Unbanned{}, err
+	}
+	defer adm.release(ctx)
+	started := o.Now()
+	u, err := proxy.Unban(ctx, r, a)
+	if jerr := release.Record(context.WithoutCancel(ctx), r, serverJournal, unbanAction, "", a.String(), unbanResult(u, err), started, o.Now()); jerr != nil {
+		fmt.Fprintf(log, "warning: could not journal the unban: %v\n", jerr)
+	}
+	return u, err
+}
+
+const unbanAction = "proxy unban"
+
+// unbanResult is the journal's word for an unban: the bans lifted, "no ban" when there was none.
+func unbanResult(u proxy.Unbanned, err error) string {
+	switch {
+	case err != nil:
+		return "failed"
+	case u.Rule && u.Trap:
+		return "ok: rule and trap"
+	case u.Rule:
+		return "ok: rule"
+	case u.Trap:
+		return "ok: trap"
+	}
+	return "ok: no ban"
 }

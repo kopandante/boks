@@ -366,3 +366,36 @@ func traps(rules []rule) uint64 {
 	}
 	return t
 }
+
+// lifted is what unban took off an address: a rule's ban and a trap's ban, each with the end it had.
+type lifted struct {
+	rule, trap           bool
+	ruleUntil, trapUntil time.Time
+}
+
+// unban lifts the bans of a — a rule's and a trap's — as their end would: the rule's counts go with
+// the ban, so the address starts fresh windows, as it does when a ban ends. A trap that caught an
+// address a rule had banned took the rule's ban into its own (trap), so that ban is lifted as the trap's,
+// with the later end of the two. A fingerprint's ban is its
+// cluster's, of any address, and stays. An address with no ban in force is no error: nothing is lifted.
+func (s *store) unban(a netip.Addr) lifted {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var l lifted
+	if until, ok := s.trapped[a]; ok {
+		l.trap, l.trapUntil = now.Before(until), until
+		delete(s.trapped, a)
+	}
+	if e := s.entries[a]; e != nil && !e.banned.IsZero() {
+		l.rule, l.ruleUntil = now.Before(e.banned), e.banned
+		e.banned, e.counters = time.Time{}, nil
+	}
+	if !l.trap {
+		l.trapUntil = time.Time{}
+	}
+	if !l.rule {
+		l.ruleUntil = time.Time{}
+	}
+	return l
+}

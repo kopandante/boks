@@ -53,6 +53,8 @@ const usage = `usage: boks [-f boks.yml] <command>
                    (a boot leaves a running one alone);
                    80 and 443 are down for the swap, and a failed one puts the old proxy back;
                    an image older than the running one (ban/gate in the tag) needs --force
+  proxy unban <ip> lift the ban a rate rule or a trap gave one address, on each server, and say
+                   which; a fingerprint's ban and the policy's deny stay (proxy of ban13 or later)
   unlock           clear a stale deploy lock, and the server's admission lock if this app or a
                    proxy boot left it
   cert issue       obtain the DNS-01 certificate now, install it, reload the routes
@@ -542,8 +544,26 @@ func proxyCmd(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		force = true
 		args = slices.Delete(slices.Clone(args), i, i+1)
 	}
+	if len(args) > 0 && args[0] == "unban" && len(args) != 2 {
+		return fmt.Errorf("proxy unban takes one IP address: boks proxy unban <ip>")
+	}
+	if len(args) == 2 && args[0] == "unban" {
+		a, err := proxy.UnbanAddr(args[1])
+		if err != nil {
+			return err
+		}
+		// Every server, whatever one refuses: a server still on an image before ban13 does not keep the
+		// others' bans in place.
+		return everyServer(cfg.Servers, out, "unban "+a.String(), func(r remote.Runner) error {
+			u, err := deploy.UnbanProxy(ctx, r, out, a, deploy.Options{Now: now})
+			if err == nil {
+				printUnbanned(out, u)
+			}
+			return err
+		})
+	}
 	if len(args) != 1 {
-		return fmt.Errorf("proxy needs one of: boot, list, migrate, upgrade")
+		return fmt.Errorf("proxy needs one of: boot, list, migrate, upgrade, unban <address>")
 	}
 	switch args[0] {
 	case "boot":
@@ -930,3 +950,17 @@ const maxBuild = 200 << 20
 
 // fetchBoks is how install and apply fetch the server's boks; a test answers in its place.
 var fetchBoks deploy.Fetch = fetchURL
+
+// printUnbanned says what an unban lifted on one server, and what it does not touch.
+func printUnbanned(out io.Writer, u proxy.Unbanned) {
+	if !u.Rule && !u.Trap {
+		fmt.Fprintf(out, "%s: no ban in force from a rate rule or a trap: none was given, it ended, or it was lifted already\n", u.Addr)
+	}
+	if u.Rule {
+		fmt.Fprintf(out, "%s: lifted the rate rule's ban (until %s), its counts with it\n", u.Addr, u.RuleUntil.UTC().Format(time.RFC3339))
+	}
+	if u.Trap {
+		fmt.Fprintf(out, "%s: lifted the trap's ban (until %s), which holds any rate rule's earlier ban of it\n", u.Addr, u.TrapUntil.UTC().Format(time.RFC3339))
+	}
+	fmt.Fprintln(out, "  a fingerprint's ban and the policy's deny_ranges are not lifted by an unban: either can still refuse it")
+}

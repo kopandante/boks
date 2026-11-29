@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"math/big"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/proxy"
+	"github.com/kopandante/boks/internal/release"
 )
 
 const (
@@ -460,5 +462,51 @@ func TestApplyServerAsksTheServersBoksBeforeTheSwap(t *testing.T) {
 	err = json.Unmarshal([]byte(f.stdin[check]), &c)
 	if asked := c.Policy; err != nil || asked.Revision != 2 || asked.Floor != 2 || asked.Egress == nil {
 		t.Errorf("asked about %q (%v), want next with its floor", f.stdin[check], err)
+	}
+}
+
+// An unban runs under the admission lock and is one closed line of the server's journal, written after
+// the answer: the address, and what was lifted — "no ban" when there was none, failed when the proxy
+// refused.
+func TestUnbanProxyJournalsTheAddress(t *testing.T) {
+	a := netip.MustParseAddr("198.51.100.7")
+	const until = `"rule_until":"2026-11-30T13:03:00Z","trap_until":"2026-11-30T13:03:00Z"`
+	for answer, want := range map[string]string{
+		`{"addr":"198.51.100.7","rule":true,"trap":true,` + until + "}\nboks-unban 200":  `"result":"ok: rule and trap"`,
+		`{"addr":"198.51.100.7","rule":true,"trap":false,` + until + "}\nboks-unban 200": `"result":"ok: rule"`,
+		`{"addr":"198.51.100.7","rule":false,"trap":true,` + until + "}\nboks-unban 200": `"result":"ok: trap"`,
+		`{"addr":"198.51.100.7","rule":false,"trap":false}` + "\nboks-unban 200":         `"result":"ok: no ban"`,
+		"bad\nboks-unban 500": `"result":"failed"`,
+	} {
+		f := upgradeFake()
+		f.out[proxyImage] = "boks-caddy:2.11.7-fp0aab84d-ban13-gate18-go1.27.3"
+		f.out["docker exec boks-proxy curl"] = answer
+		_, err := UnbanProxy(context.Background(), f, io.Discard, a, fixed)
+		j := f.appends[serverLog]
+		if strings.Count(j, "\n") != 1 || !strings.Contains(j, `"action":"proxy unban","to":"198.51.100.7"`) || !strings.Contains(j, want) || (err != nil) != (want == `"result":"failed"`) {
+			t.Errorf("%q: want one closed line with %s, got %v %s", answer, want, err, j)
+		}
+		lock, ask, wrote, unlock := f.at(admitTake(proxyHolder)), f.at("docker exec boks-proxy curl"), f.writeAt(serverLog, "proxy unban"), f.at(admitGive(proxyHolder))
+		if lock < 0 || ask < lock || wrote <= ask || unlock < wrote {
+			t.Errorf("%q: want the unban and its line under the admission lock: %v", answer, f.calls)
+		}
+	}
+}
+
+// An unban leaves the entry a cut upgrade left open: read back with the unban's line, it is still the
+// newest unfinished entry, the one `boks server status` names.
+func TestUnbanProxyLeavesACutUpgradeNamed(t *testing.T) {
+	f := upgradeFake()
+	f.out[proxyImage] = "boks-caddy:2.11.7-fp0aab84d-ban13-gate18-go1.27.3"
+	f.out["docker exec boks-proxy curl"] = `{"addr":"198.51.100.7","rule":false,"trap":false}` + "\nboks-unban 200"
+	cut := `{"op":"1","action":"proxy upgrade","from":"caddy:old","to":"caddy:new","started_at":"2023-01-01T00:00:00Z"}` + "\n"
+	f.out["sh -c cat "] = cut
+	if _, err := UnbanProxy(context.Background(), f, io.Discard, netip.MustParseAddr("198.51.100.7"), fixed); err != nil {
+		t.Fatal(err)
+	}
+	back := &fake{out: map[string]string{"sh -c cat ": cut + f.appends[serverLog]}}
+	open, err := release.Unfinished(context.Background(), back, serverJournal)
+	if err != nil || open == nil || open.Op != "1" {
+		t.Errorf("want the cut upgrade still named: %+v %v (journal %s)", open, err, cut+f.appends[serverLog])
 	}
 }
