@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"github.com/kopandante/boks/internal/proxy/attachsim"
 	"maps"
 	"regexp"
 	"slices"
@@ -53,7 +54,10 @@ func newSwap(current string) *swap {
 
 var filterArg = regexp.MustCompile(`^docker ps -a --filter name=(\S+) --format (.*)$`)
 
-func (s *swap) Run(_ context.Context, args ...string) (string, error) {
+func (s *swap) Run(ctx context.Context, args ...string) (string, error) {
+	if attachsim.Is(args) {
+		return attachsim.Run(func(a ...string) (string, error) { return s.Run(ctx, a...) }, args)
+	}
 	cmd := strings.Join(args, " ")
 	s.calls = append(s.calls, cmd)
 	for p, err := range s.fail {
@@ -66,7 +70,8 @@ func (s *swap) Run(_ context.Context, args ...string) (string, error) {
 			return "", err
 		}
 	}
-	if s.slow && cmd == "docker stop "+Container && !s.stopping {
+	stopping := strings.HasPrefix(cmd, "docker stop ") && args[len(args)-1] == Container
+	if s.slow && stopping && !s.stopping {
 		s.stopping = true
 		return "", errors.New("connection lost")
 	}
@@ -77,7 +82,7 @@ func (s *swap) Run(_ context.Context, args ...string) (string, error) {
 		s.boxes[Container] = b
 		return "", nil
 	}
-	s.stopping = s.stopping && cmd != "docker stop "+Container
+	s.stopping = s.stopping && !stopping
 	out, err := s.act(cmd, args)
 	for p := range s.lost {
 		if strings.HasPrefix(cmd, p) {
@@ -105,9 +110,9 @@ func (s *swap) act(cmd string, args []string) (string, error) {
 	case strings.HasPrefix(cmd, "sh -c docker inspect -f"):
 		return s.boxes[Container].image, nil
 	case strings.HasPrefix(cmd, "docker stop "):
-		if b, ok := s.boxes[args[2]]; ok {
+		if b, ok := s.boxes[args[len(args)-1]]; ok {
 			b.state = "exited"
-			s.boxes[args[2]] = b
+			s.boxes[args[len(args)-1]] = b
 		}
 	case strings.HasPrefix(cmd, "docker rename "):
 		b, ok := s.boxes[args[2]]
@@ -191,7 +196,7 @@ func TestUpgradeChecksFirstThenSwaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	order := []string{"sh -c for d in /tmp/boks-*.lock", "docker pull " + newImage, "docker run --rm", "BEGIN " + oldImage,
-		"docker stop boks-proxy", "docker rename boks-proxy boks-proxy.old", "docker create --name boks-proxy",
+		"docker stop -t 3 boks-proxy", "docker rename boks-proxy boks-proxy.old", "docker create --name boks-proxy",
 		"docker network connect boks-web boks-proxy", "docker start boks-proxy", "docker exec boks-proxy wget",
 		"docker exec boks-proxy cat /proc/sys", "docker rm -v boks-proxy.old"}
 	last := -1
@@ -404,5 +409,30 @@ func TestUpgradeRefusesAnOlderImage(t *testing.T) {
 		} else if err != nil || s.boxes[Container].image != c.image {
 			t.Errorf("%s force=%v: %v, runs %s", c.image, c.force, err, s.boxes[Container].image)
 		}
+	}
+}
+
+// An upgrade gives the old proxy 3 seconds to stop, not docker's 10: Caddy has closed its listeners by
+// then, so the wait refuses every new request. The stop that puts the old proxy back, and the swap of
+// Reshape, keep docker's own.
+func TestUpgradeStopsTheOldProxyIn3Seconds(t *testing.T) {
+	s := newSwap(oldImage)
+	if _, err := s.upgrade(t); err != nil {
+		t.Fatal(err)
+	}
+	var stops []string
+	for _, c := range s.calls {
+		if strings.HasPrefix(c, "docker stop ") {
+			stops = append(stops, c)
+		}
+	}
+	if want := []string{"docker stop -t 3 " + Container}; !slices.Equal(stops, want) {
+		t.Errorf("want %v, got %v", want, stops)
+	}
+	s = newSwap(oldImage)
+	s.slow = true
+	s.upgrade(t)
+	if i := s.at("docker stop " + Container); i < 0 || s.calls[i] != "docker stop "+Container {
+		t.Errorf("want the put-back stop with docker's own wait:\n%s", strings.Join(s.calls, "\n"))
 	}
 }

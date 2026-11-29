@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/kopandante/boks/internal/proxy/attachsim"
 	"io"
 	"net"
 	"net/http"
@@ -26,7 +27,10 @@ type fake struct {
 	fail   map[string]error  // failures by command prefix
 }
 
-func (f *fake) Run(_ context.Context, args ...string) (string, error) {
+func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
+	if attachsim.Is(args) {
+		return attachsim.Run(func(a ...string) (string, error) { return f.Run(ctx, a...) }, args)
+	}
 	cmd := strings.Join(args, " ")
 	f.calls = append(f.calls, cmd)
 	if strings.HasPrefix(cmd, "docker ps -a") {

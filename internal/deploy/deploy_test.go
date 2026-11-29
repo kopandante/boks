@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/kopandante/boks/internal/proxy/attachsim"
 	"io"
 	"reflect"
 	"slices"
@@ -172,6 +173,9 @@ func inspectOf(c string) string {
 func (f *fake) fragmentWrite(app string) string { return f.uploads[".boks/_proxy/routes/"+app+".json"] }
 
 func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
+	if attachsim.Is(args) {
+		return attachsim.Run(func(a ...string) (string, error) { return f.Run(ctx, a...) }, args)
+	}
 	cmd := strings.Join(args, " ")
 	f.calls = append(f.calls, cmd)
 	if f.onRun != nil {
