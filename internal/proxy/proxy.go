@@ -194,14 +194,14 @@ func stateDir(ctx context.Context, r remote.Runner) (string, error) {
 // gone has no network to join and costs a warning; any other failure is the boot's, because a route to
 // a container that runs and cannot be reached is an outage the boot would otherwise report as a success.
 //
-// It is one call over SSH, however many routes: in an upgrade it runs while 80 and 443 are down, and a
-// call per container and per network cost about 40 s on a server of twenty apps (hb-sites, 22.11). Which
-// networks to join depends on what docker says of each container and on the networks joined so far,
-// never on the answer of a join, so attachScript decides on the server what this did call by call.
+// It is two calls over SSH however many routes: in an upgrade it runs while 80 and 443 are down, and a
+// call per container and per network cost about 40 s on a server of twenty apps (hb-sites, 22.11).
+// Which networks to join depends on what docker says of the proxy and of each container, never on the
+// answer of a join: readScript reads it all, this decides, joinScript joins the list.
 func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment) error {
-	args := []string{"sh", "-c", attachScript, attachName, Container, config.AppNetwork("")}
 	type route struct{ host, app string }
 	of := map[string]route{}
+	read := []string{"sh", "-c", readScript, readName, Container}
 	for _, f := range fs {
 		for _, rt := range f.Routes {
 			c, _, _ := strings.Cut(rt.Dial, ":")
@@ -209,59 +209,105 @@ func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment
 				continue
 			}
 			of[c] = route{rt.Host, f.App}
-			args = append(args, c, rt.Host)
+			read = append(read, c, rt.Host)
 		}
 	}
-	out, err := r.Run(ctx, args...)
+	out, err := r.Run(ctx, read...)
+	if err != nil {
+		return err
+	}
+	joined, told := map[string]bool{}, 0
+	known := func(c string) bool { _, ok := of[c]; return ok }
+	join := []string{"sh", "-c", joinScript, joinName, Container}
+	for _, line := range strings.Split(out, "\n") {
+		// The runner trims the output, and with it the tab before an empty last field: a field may be missing.
+		f := append(strings.Split(strings.TrimSpace(line), "\t"), "", "")
+		switch {
+		case f[0] == "proxy":
+			for _, n := range strings.Split(f[1], ",") {
+				joined[n] = true
+			}
+		case f[0] == "gone" && known(f[1]):
+			told++
+			rt := of[f[1]]
+			fmt.Fprintf(log, "warning: the route of %s dials %s, which is gone; deploying %s again repairs it\n", rt.host, f[1], rt.app)
+		case f[0] == "on" && known(f[1]):
+			told++
+			for _, n := range targetNetworks(f[2]) {
+				if !joined[n] {
+					joined[n] = true
+					join = append(join, n, of[f[1]].host, f[1])
+				}
+			}
+		}
+	}
+	if told != len(of) {
+		return fmt.Errorf("reading the networks of the routes' containers: %d of %d came back:\n%s", told, len(of), out)
+	}
+	if len(join) == 5 {
+		return nil
+	}
+	out, err = r.Run(ctx, join...)
 	if err != nil {
 		return err
 	}
 	for _, line := range strings.Split(out, "\n") {
-		switch what, arg, _ := strings.Cut(strings.TrimSpace(line), "\t"); what {
-		case "joined":
-			fmt.Fprintf(log, "proxy: joined network %s\n", arg)
-		case "gone":
-			rt := of[arg]
-			fmt.Fprintf(log, "warning: the route of %s dials %s, which is gone; deploying %s again repairs it\n", rt.host, arg, rt.app)
+		if n, ok := strings.CutPrefix(strings.TrimSpace(line), "joined\t"); ok {
+			fmt.Fprintf(log, "proxy: joined network %s\n", n)
 		}
 	}
 	return nil
 }
 
-// attachName is $0 of attachScript, which a test runner knows it by.
-const attachName = "boks-attach"
+// targetNetworks are the networks through which the proxy reaches a container docker inspect described
+// as "app|networks": its app's own network when it is on one, since the others are the networks of apps
+// it uses, and the proxy joins only the networks of what it routes to; otherwise — a copy started by an
+// earlier boks on the network apps shared — all of them.
+func targetNetworks(described string) []string {
+	app, list, _ := strings.Cut(strings.TrimSpace(described), "|")
+	nets := strings.Fields(list)
+	if own := config.AppNetwork(app); app != "" && slices.Contains(nets, own) {
+		return []string{own}
+	}
+	return nets
+}
 
-// attachScript joins proxy $1 to the networks of the containers that follow $2, given as pairs of a
-// container and the host of a route that dials it. A container's networks are its app's own when it is
-// on one — $2 and the app boks.app names, config.AppNetwork — since the others are the networks of
-// apps it uses, and the proxy joins only the networks of what it routes to; otherwise — a copy started by an earlier boks on the network
-// apps shared — all of them. Only docker's own answer that there is no such container counts as gone.
-// It prints a line per network joined and per container gone; on the first failure it stops, says on
-// stderr which route, container and network, and exits 1: what it joined by then stays, as each join
-// of the calls it replaces stayed, and the next boot finds those joined.
-const attachScript = `p=$1; own=$2; shift 2
+// readName and joinName are $0 of the scripts, which a test runner knows them by.
+const (
+	readName = "boks-read-networks"
+	joinName = "boks-join-networks"
+)
+
+// readScript prints the networks of proxy $1 as a line "proxy<TAB>a,b", then a line per container of
+// the pairs that follow — a container and the host of a route that dials it — in their order:
+// "on<TAB>container<TAB>app|networks", or "gone<TAB>container" when docker's own answer is that there
+// is no such container. Any other failure stops it: exit 1 and one line on stderr naming the route.
+const readScript = `p=$1; shift
 if ! on=$(docker container ls -a --filter "name=^$p\$" --format '{{.Networks}}' 2>&1); then
 	printf 'checking the proxy networks: %s' "$on" | tr '\n' ' ' >&2; exit 1
 fi
-on=" $(printf '%s' "$on" | tr ',\n' '  ') "
+printf 'proxy\t%s\n' "$(printf '%s' "$on" | tr '\n' ' ')"
 while [ $# -ge 2 ]; do
 	c=$1; h=$2; shift 2
-	if ! out=$(docker container inspect --format '{{index .Config.Labels "boks.app"}}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$c" 2>&1); then
-		case $out in *'No such container'*|*'No such object'*) printf 'gone\t%s\n' "$c"; continue;; esac
-		printf 'the route of %s dials %s, whose networks could not be read: %s' "$h" "$c" "$out" | tr '\n' ' ' >&2; exit 1
+	if out=$(docker container inspect --format '{{index .Config.Labels "boks.app"}}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$c" 2>&1); then
+		printf 'on\t%s\t%s\n' "$c" "$(printf '%s' "$out" | tr '\n' ' ')"
+		continue
 	fi
-	app=${out%%|*}; nets=${out#*|}
-	if [ -n "$app" ]; then
-		case " $nets " in *" $own$app "*) nets=$own$app;; esac
+	case $out in *'No such container'*|*'No such object'*) printf 'gone\t%s\n' "$c"; continue;; esac
+	printf 'the route of %s dials %s, whose networks could not be read: %s' "$h" "$c" "$out" | tr '\n' ' ' >&2; exit 1
+done`
+
+// joinScript joins proxy $1 to the networks that follow, each given with the host and the container of
+// the route that needs it, in their order, and prints "joined<TAB>network" for each. The first that fails
+// stops it: exit 1 and one line on stderr naming the route, the container and the network. What it
+// joined by then stays, as each join of the calls it replaces stayed, and the next boot finds it joined.
+const joinScript = `p=$1; shift
+while [ $# -ge 3 ]; do
+	n=$1; h=$2; c=$3; shift 3
+	if ! e=$(docker network connect "$n" "$p" 2>&1); then
+		printf 'the route of %s cannot reach %s: joining network %s: %s' "$h" "$c" "$n" "$e" | tr '\n' ' ' >&2; exit 1
 	fi
-	for n in $nets; do
-		case $on in *" $n "*) continue;; esac
-		if ! e=$(docker network connect "$n" "$p" 2>&1); then
-			printf 'the route of %s cannot reach %s: joining network %s: %s' "$h" "$c" "$n" "$e" | tr '\n' ' ' >&2; exit 1
-		fi
-		on="$on$n "
-		printf 'joined\t%s\n' "$n"
-	done
+	printf 'joined\t%s\n' "$n"
 done`
 
 // awaitAnswer waits for a proxy that was just started to answer on its admin endpoint, which it does

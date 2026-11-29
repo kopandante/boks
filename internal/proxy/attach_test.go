@@ -13,16 +13,30 @@ import (
 	"time"
 )
 
-// counting answers every call with nothing and keeps them.
-type counting struct{ calls [][]string }
+// answering is a server whose proxy is on boks and whose every container is its app's, on the app's own
+// network; it keeps the calls.
+type answering struct{ calls [][]string }
 
-func (c *counting) Run(_ context.Context, args ...string) (string, error) {
-	c.calls = append(c.calls, args)
-	return "", nil
+func (a *answering) Run(_ context.Context, args ...string) (string, error) {
+	a.calls = append(a.calls, args)
+	var b strings.Builder
+	switch args[3] {
+	case readName:
+		b.WriteString("proxy\tboks\n")
+		for i := 5; i+1 < len(args); i += 2 {
+			app := strings.TrimSuffix(args[i], "-v1-1")
+			fmt.Fprintf(&b, "on\t%s\t%s|boks-%s boks-cache\n", args[i], app, app)
+		}
+	case joinName:
+		for i := 5; i+2 < len(args); i += 3 {
+			fmt.Fprintf(&b, "joined\t%s\n", args[i])
+		}
+	}
+	return b.String(), nil
 }
 
-func (c *counting) Pipe(ctx context.Context, _ []byte, args ...string) (string, error) {
-	return c.Run(ctx, args...)
+func (a *answering) Pipe(ctx context.Context, _ []byte, args ...string) (string, error) {
+	return a.Run(ctx, args...)
 }
 
 // manyRoutes is n apps, each with two routes to its one container.
@@ -38,32 +52,68 @@ func manyRoutes(n int) []Fragment {
 	return fs
 }
 
-// The proxy joins its routes' networks in one call over SSH however many apps it routes to: in an upgrade
-// the joins run while 80 and 443 are down, and a call each cost hb-sites about 40 s on 22.11. The call
-// names each container once, with the host of its first route.
-func TestReattachIsOneCall(t *testing.T) {
+// The proxy joins its routes' networks in two calls over SSH however many apps it routes to — one reads,
+// one joins, and none joins when nothing is missing: in an upgrade the joins run while 80 and 443 are
+// down, and a call each cost hb-sites about 40 s on 22.11. The read names each container once, with the
+// host of its first route; the join names each network the proxy misses once, with its route.
+func TestReattachIsTwoCalls(t *testing.T) {
 	for _, n := range []int{0, 1, 5, 20} {
-		c := &counting{}
-		if err := reattach(context.Background(), c, io.Discard, manyRoutes(n)); err != nil {
+		a := &answering{}
+		var log strings.Builder
+		if err := reattach(context.Background(), a, &log, manyRoutes(n)); err != nil {
 			t.Fatal(err)
 		}
-		if len(c.calls) != 1 {
-			t.Fatalf("%d apps: want one call, got %d: %v", n, len(c.calls), c.calls)
+		if want := min(n, 1) + 1; len(a.calls) != want {
+			t.Fatalf("%d apps: want %d calls, got %d: %v", n, want, len(a.calls), a.calls)
 		}
-		args := c.calls[0]
-		want := []string{"sh", "-c", attachScript, attachName, Container, "boks-"}
+		read := []string{"sh", "-c", readScript, readName, Container}
+		join := []string{"sh", "-c", joinScript, joinName, Container}
 		for i := range n {
-			want = append(want, fmt.Sprintf("app%d-v1-1", i), fmt.Sprintf("app%d.example.com", i))
+			app := fmt.Sprintf("app%d", i)
+			read = append(read, app+"-v1-1", app+".example.com")
+			join = append(join, "boks-"+app, app+".example.com", app+"-v1-1")
 		}
-		if !slices.Equal(args, want) {
-			t.Errorf("%d apps: want %q, got %q", n, want[3:], args[3:])
+		if !slices.Equal(a.calls[0], read) {
+			t.Errorf("%d apps: want the read %q, got %q", n, read[3:], a.calls[0][3:])
+		}
+		if n > 0 && !slices.Equal(a.calls[1], join) {
+			t.Errorf("%d apps: want the join %q, got %q", n, join[3:], a.calls[1][3:])
+		}
+		if got := strings.Count(log.String(), "proxy: joined network boks-app"); got != n {
+			t.Errorf("%d apps: want each join said, got %d: %q", n, got, log.String())
 		}
 	}
 }
 
-// What the script says it did, the boot says: a line per network joined, a warning per route to a
+// A read that came back without a line for every container fails the boot rather than leaving the
+// proxy off a network it was never told of.
+func TestReattachRefusesAShortRead(t *testing.T) {
+	f := &fake{state: running, out: map[string]string{}}
+	short := &shortRead{f}
+	if err := reattach(context.Background(), short, io.Discard, manyRoutes(3)); err == nil || !strings.Contains(err.Error(), "2 of 3 came back") {
+		t.Errorf("want the short read refused, got %v", err)
+	}
+}
+
+type shortRead struct{ *fake }
+
+func (s *shortRead) Run(ctx context.Context, args ...string) (string, error) {
+	// A line of a container it was not asked of counts for nothing.
+	return "proxy\tboks\non\tapp0-v1-1\tapp0|boks-app0\ngone\tapp1-v1-1\non\tstranger-v1-1\t|boks\n", nil
+}
+
+// Two containers on one network the proxy is not on make one join of it.
+func TestReattachJoinsASharedNetworkOnce(t *testing.T) {
+	f := &fake{state: running, out: map[string]string{networksOf: "boks", inspectOf + "'b-v1-1'": "|boks-test", inspectOf + "'c-v1-1'": "|boks-test"}}
+	fs := []Fragment{{App: "b", Routes: []Route{{Host: "b.example.com", Dial: "b-v1-1:80"}}}, {App: "c", Routes: []Route{{Host: "c.example.com", Dial: "c-v1-1:80"}}}}
+	if err := reattach(context.Background(), f, io.Discard, fs); err != nil || !slices.Equal(joins(f.calls), []string{"docker network connect boks-test boks-proxy"}) {
+		t.Errorf("want boks-test joined once: %v %v", err, f.calls)
+	}
+}
+
+// What the scripts say they did, the boot says: a line per network joined, a warning per route to a
 // container that is gone.
-func TestReattachSaysWhatTheScriptDid(t *testing.T) {
+func TestReattachSaysWhatTheScriptsDid(t *testing.T) {
 	g := &fake{state: running, out: routes()}
 	g.out[inspectOf+"'a-v1-1'"] = "<gone>"
 	g.out[networksOf] = "boks"
@@ -78,16 +128,18 @@ func TestReattachSaysWhatTheScriptDid(t *testing.T) {
 	}
 }
 
-// fakeDocker is a docker for attachScript: the proxy's networks in proxy.nets, a container's app and
+// fakeDocker is a docker for the scripts: the proxy's networks in proxy.nets, a container's app and
 // networks in c-NAME as docker inspect prints them, a join appended to joined. fail-inspect-NAME makes
-// the inspect of NAME fail, fail-net-NET the join of NET.
+// the inspect of NAME fail, fail-net-NET the join of NET, fail-ls the listing of the proxy.
 const fakeDocker = `#!/bin/sh
 d=$FAKE_DOCKER
 case "$1 $2" in
-"container ls") cat "$d/proxy.nets" ;;
+"container ls")
+	if [ -f "$d/fail-ls" ]; then echo "Cannot connect to the Docker daemon" >&2; exit 1; fi
+	cat "$d/proxy.nets" ;;
 "container inspect")
 	c=$5
-	if [ -f "$d/fail-inspect-$c" ]; then echo "Error response from daemon: busy" >&2; exit 1; fi
+	if [ -f "$d/fail-inspect-$c" ]; then printf 'Error response from daemon:\nbusy\n' >&2; exit 1; fi
 	if [ ! -f "$d/c-$c" ]; then echo "Error: No such container: $c" >&2; exit 1; fi
 	cat "$d/c-$c" ;;
 "network connect")
@@ -97,10 +149,10 @@ case "$1 $2" in
 esac
 `
 
-// runScript runs attachScript with sh, as the server's shell would, on a docker made of files in dir.
-func runScript(t *testing.T, dir string, args ...string) (string, string, error) {
+// runScript runs script as $0 name with sh, as the server's shell would, on a docker made of files in dir.
+func runScript(t *testing.T, dir, script, name string, args ...string) (string, string, error) {
 	t.Helper()
-	cmd := exec.Command("sh", append([]string{"-c", attachScript, attachName}, args...)...)
+	cmd := exec.Command("sh", append([]string{"-c", script, name}, args...)...)
 	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_DOCKER="+dir)
 	var out, errb strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -117,68 +169,6 @@ func writeFiles(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
-// The script decides what reattach did call by call: an app's own network for a labelled container, all
-// of them for one an earlier boks started, none the proxy is on or has just joined, a warning line for a
-// container that is gone.
-func TestTheAttachScript(t *testing.T) {
-	dir := t.TempDir()
-	writeFiles(t, dir, map[string]string{
-		"docker":     fakeDocker,
-		"proxy.nets": "boks,boks-old\n",
-		// a uses cache and convex: only its own network is the proxy's.
-		"c-a-v1-1": "a|boks-a boks-cache boks-convex \n",
-		// b was started on the shared network by an earlier boks: unlabelled, all of its networks.
-		"c-b-v1-1": "|boks-test boks boks-old \n",
-		// c's label names an app whose network it is not on: all of them too.
-		"c-c-v1-1": "c|boks-test boks-x \n",
-	})
-	out, stderr, err := runScript(t, dir, Container, "boks-", "a-v1-1", "a.example.com", "gone-v1-1", "g.example.com",
-		"b-v1-1", "b.example.com", "c-v1-1", "c.example.com")
-	if err != nil {
-		t.Fatalf("%v: %s", err, stderr)
-	}
-	if want := "joined\tboks-a\ngone\tgone-v1-1\njoined\tboks-test\njoined\tboks-x\n"; out != want {
-		t.Errorf("want %q, got %q", want, out)
-	}
-	joined, _ := os.ReadFile(filepath.Join(dir, "joined"))
-	if want := "boks-a boks-proxy\nboks-test boks-proxy\nboks-x boks-proxy\n"; string(joined) != want {
-		t.Errorf("want joins %q, got %q", want, joined)
-	}
-}
-
-// The first failure stops the script with exit 1 and a line naming the route, the container and the
-// network; what it joined before stays, nothing after is tried.
-func TestTheAttachScriptStopsAtTheFirstFailure(t *testing.T) {
-	for _, c := range []struct {
-		name, fail, want string
-		joined           string
-	}{
-		{"a join", "fail-net-boks-b", "the route of b.example.com cannot reach b-v1-1: joining network boks-b: Error response from daemon: network boks-b not found", "boks-a boks-proxy\n"},
-		{"an inspect", "fail-inspect-b-v1-1", "the route of b.example.com dials b-v1-1, whose networks could not be read: Error response from daemon: busy", "boks-a boks-proxy\n"},
-		{"the proxy's networks", "proxy.nets", "checking the proxy networks: unexpected docker", ""},
-	} {
-		dir := t.TempDir()
-		writeFiles(t, dir, map[string]string{
-			"docker": fakeDocker, "proxy.nets": "boks\n",
-			"c-a-v1-1": "a|boks-a \n", "c-b-v1-1": "b|boks-b \n", "c-c-v1-1": "c|boks-c \n",
-		})
-		if c.fail == "proxy.nets" {
-			// docker answering the listing with an error: the fake has no such file to cat.
-			writeFiles(t, dir, map[string]string{"docker": strings.Replace(fakeDocker, `cat "$d/proxy.nets"`, `echo "unexpected docker" >&2; exit 1`, 1)})
-		} else {
-			writeFiles(t, dir, map[string]string{c.fail: ""})
-		}
-		_, stderr, err := runScript(t, dir, Container, "boks-", "a-v1-1", "a.example.com", "b-v1-1", "b.example.com", "c-v1-1", "c.example.com")
-		if code := exitCode(err); code != 1 || !strings.Contains(stderr, c.want) || strings.Contains(stderr, "\n") {
-			t.Errorf("%s: want exit 1 and one line %q, got %d %q", c.name, c.want, code, stderr)
-		}
-		joined, _ := os.ReadFile(filepath.Join(dir, "joined"))
-		if string(joined) != c.joined {
-			t.Errorf("%s: want joins %q, got %q", c.name, c.joined, joined)
-		}
-	}
-}
-
 func exitCode(err error) int {
 	if e, ok := err.(*exec.ExitError); ok {
 		return e.ExitCode()
@@ -189,10 +179,85 @@ func exitCode(err error) int {
 	return 0
 }
 
-// On a real docker (BOKS_DOCKER=1, a CI job): a proxy created and not started, as an upgrade makes it,
-// joins twenty apps' networks in one run of the script, a route to a container that is gone a warning line; a network gone in the middle of the list fails
-// it with exit 1 and a line naming that network, the ones before it joined, none after.
-func TestTheAttachScriptOnDocker(t *testing.T) {
+// The read prints the proxy's networks and a line per container in their order — what docker inspect says
+// of it, or that it is gone; it joins nothing. Any other failure stops it with exit 1 and one line naming
+// the route.
+func TestTheReadScript(t *testing.T) {
+	files := map[string]string{
+		"docker": fakeDocker, "proxy.nets": "boks,boks-old\n",
+		"c-a-v1-1": "a|boks-a boks-cache \n", "c-b-v1-1": "|boks-test boks \n",
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, files)
+	out, stderr, err := runScript(t, dir, readScript, readName, Container, "a-v1-1", "a.example.com", "gone-v1-1", "g.example.com", "b-v1-1", "b.example.com")
+	if err != nil {
+		t.Fatalf("%v: %s", err, stderr)
+	}
+	if want := "proxy\tboks,boks-old\non\ta-v1-1\ta|boks-a boks-cache \ngone\tgone-v1-1\non\tb-v1-1\t|boks-test boks \n"; out != want {
+		t.Errorf("want %q, got %q", want, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "joined")); err == nil {
+		t.Error("the read joined a network")
+	}
+	for _, c := range []struct{ fail, want string }{
+		{"fail-inspect-b-v1-1", "the route of b.example.com dials b-v1-1, whose networks could not be read: Error response from daemon: busy"},
+		{"fail-ls", "checking the proxy networks: Cannot connect to the Docker daemon"},
+	} {
+		dir := t.TempDir()
+		writeFiles(t, dir, files)
+		writeFiles(t, dir, map[string]string{c.fail: ""})
+		_, stderr, err := runScript(t, dir, readScript, readName, Container, "a-v1-1", "a.example.com", "b-v1-1", "b.example.com")
+		if code := exitCode(err); code != 1 || !strings.Contains(stderr, c.want) || strings.Contains(stderr, "\n") {
+			t.Errorf("%s: want exit 1 and one line %q, got %d %q", c.fail, c.want, code, stderr)
+		}
+	}
+}
+
+// The join joins the networks in their order and says each; the first that fails stops it with exit 1 and
+// one line naming the route, the container and the network — what it joined before stays, nothing after
+// is tried.
+func TestTheJoinScript(t *testing.T) {
+	list := []string{Container, "boks-a", "a.example.com", "a-v1-1", "boks-b", "b.example.com", "b-v1-1", "boks-c", "c.example.com", "c-v1-1"}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"docker": fakeDocker})
+	out, stderr, err := runScript(t, dir, joinScript, joinName, list...)
+	joined, _ := os.ReadFile(filepath.Join(dir, "joined"))
+	if err != nil || out != "joined\tboks-a\njoined\tboks-b\njoined\tboks-c\n" || string(joined) != "boks-a boks-proxy\nboks-b boks-proxy\nboks-c boks-proxy\n" {
+		t.Errorf("want three joined and said: %v %q %q %q", err, out, joined, stderr)
+	}
+	dir = t.TempDir()
+	writeFiles(t, dir, map[string]string{"docker": fakeDocker, "fail-net-boks-b": ""})
+	_, stderr, err = runScript(t, dir, joinScript, joinName, list...)
+	joined, _ = os.ReadFile(filepath.Join(dir, "joined"))
+	want := "the route of b.example.com cannot reach b-v1-1: joining network boks-b: Error response from daemon: network boks-b not found"
+	if code := exitCode(err); code != 1 || !strings.Contains(stderr, want) || strings.Contains(stderr, "\n") || string(joined) != "boks-a boks-proxy\n" {
+		t.Errorf("want exit 1, one line %q, boks-a alone joined: %d %q %q", want, code, stderr, joined)
+	}
+}
+
+// onHost runs the calls of reattach on this machine, as the server's shell would run them, and counts them.
+type onHost struct{ calls int }
+
+func (h *onHost) Run(ctx context.Context, args ...string) (string, error) {
+	h.calls++
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	var out, errb strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("%s: %w: %s", args[0], err, strings.TrimSpace(errb.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+func (h *onHost) Pipe(ctx context.Context, _ []byte, args ...string) (string, error) {
+	return h.Run(ctx, args...)
+}
+
+// On a real docker (BOKS_DOCKER=1, the CI job proxy attach): a proxy created and not started, as an
+// upgrade makes it, joins twenty apps' own networks in two calls, and not the network the apps share; a
+// route to a container that is gone is a warning. Then a network gone under the tenth container fails
+// the join with the route, the container and that network named: the nine before it joined, none after.
+func TestReattachOnDocker(t *testing.T) {
 	if os.Getenv("BOKS_DOCKER") != "1" {
 		t.Skip("needs docker: BOKS_DOCKER=1")
 	}
@@ -205,66 +270,84 @@ func TestTheAttachScriptOnDocker(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
+	quiet := func(args ...string) { exec.Command("docker", args...).Run() }
 	docker("pull", "-q", image)
-	run := func(proxy string, n int, broken int) (time.Duration, string, string, error) {
-		docker("network", "create", proxy+"-home")
-		t.Cleanup(func() { exec.Command("docker", "rm", "-f", proxy).Run() })
-		t.Cleanup(func() { exec.Command("docker", "network", "rm", proxy+"-home").Run() })
-		docker("create", "--name", proxy, "--network", proxy+"-home", image, "sleep", "600")
-		args := []string{proxy, proxy + "-net-"}
-		for i := range n {
-			app, net, c := fmt.Sprint(i), fmt.Sprintf("%s-net-%d", proxy, i), fmt.Sprintf("%s-app-%d", proxy, i)
-			docker("network", "create", net)
-			t.Cleanup(func() { exec.Command("docker", "network", "rm", net).Run() })
-			t.Cleanup(func() { exec.Command("docker", "rm", "-f", c).Run() })
+	// A server of twenty apps, each on its own network and on one they all use: subnets of its own, as
+	// docker's default pools run out on a runner well before forty networks.
+	server := func(set, broken int) []Fragment {
+		quiet("rm", "-f", Container)
+		docker("network", "create", "--subnet", fmt.Sprintf("10.%d.250.0/24", 200+set), "it-home")
+		docker("network", "create", "--subnet", fmt.Sprintf("10.%d.251.0/24", 200+set), "boks-itshared")
+		t.Cleanup(func() {
+			quiet("rm", "-f", Container)
+			quiet("network", "rm", "it-home")
+			quiet("network", "rm", "boks-itshared")
+		})
+		docker("create", "--name", Container, "--network", "it-home", image, "sleep", "600")
+		var fs []Fragment
+		for i := range 20 {
+			app := fmt.Sprintf("it%d", i)
+			net, c := "boks-"+app, app+"-v1-1"
+			docker("network", "create", "--subnet", fmt.Sprintf("10.%d.%d.0/24", 200+set, i), net)
+			t.Cleanup(func() { quiet("rm", "-f", c); quiet("network", "rm", net) })
 			if i == broken {
-				// Created and never started, its network can be removed under it: inspect still names it.
+				// Created and never started, its network can go from under it; inspect still names it.
 				docker("create", "--name", c, "--label", "boks.app="+app, "--network", net, image, "sleep", "600")
+				docker("network", "connect", "boks-itshared", c)
 				docker("network", "rm", net)
 			} else {
 				docker("run", "-d", "--name", c, "--label", "boks.app="+app, "--network", net, image, "sleep", "600")
+				docker("network", "connect", "boks-itshared", c)
 			}
-			args = append(args, c, app+".example.com")
+			fs = append(fs, Fragment{App: app, Routes: []Route{{Host: app + ".example.com", Dial: c + ":80"}}})
 		}
-		// A route to a container that is gone: docker's own answer, a warning line, not a failure.
-		args = append(args, proxy+"-gone", "gone.example.com")
-		cmd := exec.Command("sh", append([]string{"-c", attachScript, attachName}, args...)...)
-		var out, errb strings.Builder
-		cmd.Stdout, cmd.Stderr = &out, &errb
-		start := time.Now()
-		err := cmd.Run()
-		return time.Since(start), out.String(), errb.String(), err
+		return append(fs, Fragment{App: "gone", Routes: []Route{{Host: "gone.example.com", Dial: "it-gone-v1-1:80"}}})
 	}
-	on := func(proxy string) []string {
-		return strings.Fields(docker("container", "inspect", "--format", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", proxy))
+	on := func() []string {
+		return strings.Fields(docker("container", "inspect", "--format", "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}", Container))
 	}
 
-	took, out, stderr, err := run("boks-it-ok", 20, -1)
-	if err != nil {
-		t.Fatalf("%v: %s", err, stderr)
+	fs := server(1, -1)
+	h := &onHost{}
+	var log strings.Builder
+	start := time.Now()
+	if err := reattach(context.Background(), h, &log, fs); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.HasSuffix(out, "gone\tboks-it-ok-gone\n") {
-		t.Errorf("want the gone container said last: %q", out)
-	}
-	t.Logf("20 networks joined in one run: %v", took)
-	nets := on("boks-it-ok")
+	took := time.Since(start)
+	nets := on()
 	for i := range 20 {
-		if n := fmt.Sprintf("boks-it-ok-net-%d", i); !slices.Contains(nets, n) || !strings.Contains(out, "joined\t"+n+"\n") {
-			t.Errorf("want %s joined and said: %v %q", n, nets, out)
+		if n := fmt.Sprintf("boks-it%d", i); !slices.Contains(nets, n) {
+			t.Errorf("want %s joined: %v", n, nets)
 		}
 	}
-
-	_, _, stderr, err = run("boks-it-cut", 20, 10)
-	if code := exitCode(err); code != 1 || !strings.Contains(stderr, "the route of 10.example.com cannot reach boks-it-cut-app-10: joining network boks-it-cut-net-10:") {
-		t.Fatalf("want exit 1 naming net 10, got %d %q", code, stderr)
+	if h.calls != 2 || slices.Contains(nets, "boks-itshared") || !strings.Contains(log.String(), "it-gone-v1-1, which is gone") {
+		t.Errorf("want two calls, the shared network not joined, the gone one warned: %d %v %q", h.calls, nets, log.String())
 	}
-	nets = on("boks-it-cut")
+	t.Logf("20 networks joined in %d calls: %v", h.calls, took)
+
+	for _, c := range []string{Container} {
+		quiet("rm", "-f", c)
+	}
 	for i := range 20 {
-		n := fmt.Sprintf("boks-it-cut-net-%d", i)
-		if slices.Contains(nets, n) != (i < 10) {
-			t.Errorf("want nets 0-9 joined and none from 10: %v", nets)
+		quiet("rm", "-f", fmt.Sprintf("it%d-v1-1", i))
+		quiet("network", "rm", fmt.Sprintf("boks-it%d", i))
+	}
+	quiet("network", "rm", "it-home")
+	quiet("network", "rm", "boks-itshared")
+
+	fs = server(2, 10)
+	h = &onHost{}
+	err := reattach(context.Background(), h, io.Discard, fs)
+	if err == nil || !strings.Contains(err.Error(), "the route of it10.example.com cannot reach it10-v1-1: joining network boks-it10:") {
+		t.Fatalf("want the join refused naming boks-it10, got %v", err)
+	}
+	nets = on()
+	for i := range 20 {
+		if slices.Contains(nets, fmt.Sprintf("boks-it%d", i)) != (i < 10) {
+			t.Errorf("want boks-it0..9 joined and none from boks-it10: %v", nets)
 			break
 		}
 	}
-	t.Logf("a network gone at 10 of 20: exit 1, %q", strings.TrimSpace(stderr))
+	t.Logf("a network gone under the 10th of 20: %v", err)
 }

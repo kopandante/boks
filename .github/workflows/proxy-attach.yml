@@ -1,5 +1,5 @@
-# Runs the proxy's attach script against a real docker (todo#481). Everything else of the proxy is tested
-# against fakes of docker; this script is the one piece that runs on the server as it is written, so it is
+# Runs the proxy's two network scripts against a real docker (todo#481). Everything else of the proxy is tested
+# against fakes of docker; these scripts are the pieces that run on the server as they are written, so they are
 # run here as the server would run it — /bin/sh is dash on ubuntu, as on the hb-* nodes: twenty networks
 # joined in one run, then one gone in the middle of the list, which must fail it naming that network.
 name: proxy attach
@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-      - name: attach script on docker
+      - name: network scripts on docker
         env:
           BOKS_DOCKER: "1"
-        run: go test ./internal/proxy/ -run 'TheAttachScript|ReattachIsOneCall' -count=1 -v
+        run: go test ./internal/proxy/ -run 'Reattach|TheReadScript|TheJoinScript' -count=1 -v
