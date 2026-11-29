@@ -159,8 +159,8 @@ func CheckEgress(ctx context.Context, r remote.Runner, p Policy) error {
 // nothing of its shape — validates banProbe in a container of its own. Caddy decodes a module's
 // config strictly, so an image without the handler, or with one older than the fields this boks
 // writes, refuses it; asking for the module alone would take the handler of format 6, which refuses
-// the rules on the next reload. The probe holds deny_ranges only when p has them: an image whose
-// handler predates them still runs a policy without.
+// the rules on the next reload. The probe holds deny_ranges and a trap only when p has them: an image
+// whose handler predates them still runs a policy without.
 func CheckBan(ctx context.Context, r remote.Runner, p Policy) error {
 	if p.Ban == nil {
 		return nil
@@ -190,29 +190,34 @@ func CheckBan(ctx context.Context, r remote.Runner, p Policy) error {
 const (
 	probeDenyMatch = `"match":[{"client_ip":{"ranges":["198.51.100.0/24"]}}],`
 	probeDeny      = `,"deny_ranges":["198.51.100.0/24"]`
+	probeTrap      = `,{"name":"probe-trap","window":"1m","class":"all","paths":["^/\\.env"],"trap":true}`
 	probeBearer    = `,"bearer":[{"hosts":["probe.example.com"],"paths":["^/api/"],"methods":["GET"],` +
 		`"digests":["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]}]`
 )
 
 // banProbeOf is a config of p's ban, and nothing else Caddy would reach out for — no admin endpoint, one
-// server no one connects to — with the fields it asks the image for: deny_ranges only when p has them,
-// the partners' keys only with spare_bearer, so an image whose handler predates either still runs a
-// policy without it.
+// server no one connects to — with the fields it asks the image for: deny_ranges and a trap only when p
+// has them, the partners' keys only with spare_bearer, so an image whose handler predates any of them
+// still runs a policy without it.
 func banProbeOf(p Policy) ([]byte, string) {
-	match, extra, fields := ``, ``, "rules and heuristics"
+	match, rules, extra, fields := ``, ``, ``, "rules and heuristics"
 	if len(p.Ban.DenyRanges) > 0 {
 		match, extra, fields = probeDenyMatch, probeDeny, "rules, heuristics and deny_ranges"
+	}
+	if slices.ContainsFunc(p.Ban.Rules, func(r BanRule) bool { return r.Trap }) {
+		rules = probeTrap
+		fields += " and a trap"
 	}
 	if p.SpareBearer {
 		extra += probeBearer
 		fields += " and the gate's partner keys"
 	}
-	return probeOf(match, extra), fields
+	return probeOf(match, rules, extra), fields
 }
 
-func probeOf(match, deny string) []byte {
+func probeOf(match, rules, deny string) []byte {
 	return []byte(`{"admin":{"disabled":true},"apps":{"http":{"servers":{"probe":{"listen":[":80"],"routes":[{` + match + `"handle":[` +
-		`{"handler":"boks_ban","duration":"1h","rules":[{"name":"probe","limit":1,"window":"1m","class":"api","paths":["^/api/"]}],` +
+		`{"handler":"boks_ban","duration":"1h","rules":[{"name":"probe","limit":1,"window":"1m","class":"api","paths":["^/api/"]}` + rules + `],` +
 		`"heuristics":{"mode":"log","cluster":{"limit":1,"window":"1m","min_addresses":2}},` +
 		`"exempt_paths":["^/api/pics"],"exempt_ranges":["203.0.113.0/24"]` + deny + `}]}]}}}}}`)
 }

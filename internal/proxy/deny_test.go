@@ -170,3 +170,45 @@ func TestBanStringNamesTheDeny(t *testing.T) {
 		t.Errorf("\n got %s\nwant %s", got, want)
 	}
 }
+
+// A trap goes into the probe only with one, so an image whose handler knows no trap refuses the apply
+// before anything changes instead of the reload of every deploy after it, and still takes a policy without.
+func TestCheckBanAsksForTheTrapOnlyWithOne(t *testing.T) {
+	trapped := gated()
+	b := *trapped.Ban
+	b.Rules = append(slices.Clone(b.Rules), BanRule{Name: "scanner-paths", Window: "1m", Class: "all", Paths: []string{"^/\\.env"}, Trap: true})
+	trapped.Ban = &b
+	for _, c := range []struct {
+		p        Policy
+		refuse   error
+		withTrap bool
+		want     string
+	}{
+		{gated(), nil, false, ""},
+		{trapped, nil, true, ""},
+		{trapped, errors.New(`unknown field "trap"`), true, "refuses a ban with rules and heuristics and a trap"},
+	} {
+		d := newDisk()
+		d.ps = "running\tcaddy"
+		r := &probe{disk: d, refuse: c.refuse}
+		err := CheckBan(context.Background(), r, c.p)
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("refused %v: got %v", c.refuse, err)
+		}
+		if got := strings.Contains(r.stdin, `"trap":true`); got != c.withTrap {
+			t.Errorf("want the trap in the probe %v: %s", c.withTrap, r.stdin)
+		}
+		if !json.Valid([]byte(r.stdin)) {
+			t.Errorf("the probe is not JSON: %s", r.stdin)
+		}
+	}
+}
+
+// A trap reads in the ban's line as one, not as a limit of nothing.
+func TestBanStringNamesTheTrap(t *testing.T) {
+	b := *dbautoBan
+	b.Rules = []BanRule{{Name: "scanner-paths", Window: "1m", Class: "all", Paths: []string{"^/\\.env", "^/config\\.php$"}, Trap: true}}
+	if got := b.String(); !strings.Contains(got, "scanner-paths: a trap on 2 paths, the first request bans") {
+		t.Errorf("got %s", got)
+	}
+}

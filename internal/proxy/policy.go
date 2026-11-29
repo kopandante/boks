@@ -131,6 +131,10 @@ func (b *Ban) String() string {
 		case n > 1:
 			what += fmt.Sprintf(" on %d paths", n)
 		}
+		if r.Trap {
+			rs = append(rs, fmt.Sprintf("%s: a trap%s, the first request bans", r.Name, what))
+			continue
+		}
 		rs = append(rs, fmt.Sprintf("%s: %d%s in %s", r.Name, r.Limit, what, r.Window))
 	}
 	s := fmt.Sprintf("ban: an address past a rule is refused for %s — %s", b.Duration, strings.Join(rs, "; "))
