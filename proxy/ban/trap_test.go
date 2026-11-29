@@ -257,14 +257,14 @@ func TestATrapAndARulesBan(t *testing.T) {
 
 // Traps keep their bans apart from the rules' table and hold at most half of max_tracked. Past it: bait from
 // a new address passes unbanned with one warning and the rules count it as before; an address a rule banned
-// stays banned on the bait though no rule but the trap counts it, its ban not extended; once the traps'
-// bans end, bait bans again.
+// stays banned on bait that no rule but the trap counts, its ban not extended; once the traps' bans
+// end, bait bans again.
 func TestATrapHoldsHalfTheTable(t *testing.T) {
 	c := fixture(t)
 	h, logs := provisioned(t, `{"duration": "1h", "max_tracked": 4, "rules": [
 		{"name": "pages", "limit": 1, "window": "1m", "paths": ["^/ru"]},
-		{"name": "all", "limit": 100, "window": "1m"},
-		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$"]}]}`)
+		{"name": "env", "limit": 100, "window": "1m", "paths": ["^/\\.env$"]},
+		{"name": "trap", "window": "1m", "trap": true, "paths": ["^/\\.env$", "^/\\.git/"]}]}`)
 	for i := range 2 {
 		if code := serve(t, h, request(fmt.Sprintf("198.51.100.%d", 30+i), "/.env")); code != 403 {
 			t.Fatalf("bait %d within the traps' half: want 403, got %d", i, code)
@@ -278,7 +278,7 @@ func TestATrapHoldsHalfTheTable(t *testing.T) {
 			t.Errorf("bait from a new address past the traps' half: want 200, got %d", code)
 		}
 	}
-	if got := shared.counters("198.51.100.40"); !maps.Equal(got, map[string]int{"all": 2}) {
+	if got := shared.counters("198.51.100.40"); !maps.Equal(got, map[string]int{"env": 2}) {
 		t.Errorf("want the rules counting the unbanned bait: %v", got)
 	}
 	if n := logs.FilterMessage(trapsFullWarning).Len(); n != 1 {
@@ -289,8 +289,8 @@ func TestATrapHoldsHalfTheTable(t *testing.T) {
 		t.Fatalf("the rule's ban: %d", code)
 	}
 	c.add(30 * time.Minute)
-	if code := serve(t, h, request("198.51.100.41", "/.env")); code != 403 {
-		t.Errorf("the bait from the rule-banned address with the traps full: want 403, got %d", code)
+	if code := serve(t, h, request("198.51.100.41", "/.git/config")); code != 403 {
+		t.Errorf("bait only the trap counts, from the rule-banned address with the traps full: want 403, got %d", code)
 	}
 	c.add(31 * time.Minute)
 	if code := serve(t, h, request("198.51.100.41", "/ru")); code != 200 {
