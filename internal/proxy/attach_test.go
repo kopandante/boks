@@ -236,10 +236,17 @@ func TestTheJoinScript(t *testing.T) {
 }
 
 // onHost runs the calls of reattach on this machine, as the server's shell would run them, and counts them.
-type onHost struct{ calls int }
+type onHost struct {
+	calls int
+	// afterRead runs once the first call is done: what changes on the server between the read and the join.
+	afterRead func()
+}
 
 func (h *onHost) Run(ctx context.Context, args ...string) (string, error) {
 	h.calls++
+	if h.calls == 2 && h.afterRead != nil {
+		h.afterRead()
+	}
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	var out, errb strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &errb
@@ -255,7 +262,7 @@ func (h *onHost) Pipe(ctx context.Context, _ []byte, args ...string) (string, er
 
 // On a real docker (BOKS_DOCKER=1, the CI job proxy attach): a proxy created and not started, as an
 // upgrade makes it, joins twenty apps' own networks in two calls, and not the network the apps share; a
-// route to a container that is gone is a warning. Then a network gone under the tenth container fails
+// route to a container that is gone is a warning. Then the tenth container's network gone between the read and the join fails
 // the join with the route, the container and that network named: the nine before it joined, none after.
 func TestReattachOnDocker(t *testing.T) {
 	if os.Getenv("BOKS_DOCKER") != "1" {
@@ -291,10 +298,9 @@ func TestReattachOnDocker(t *testing.T) {
 			docker("network", "create", "--subnet", fmt.Sprintf("10.%d.%d.0/24", 200+set, i), net)
 			t.Cleanup(func() { quiet("rm", "-f", c); quiet("network", "rm", net) })
 			if i == broken {
-				// Created and never started, its network can go from under it; inspect still names it.
+				// Created and never started, so that its network can be removed between the read and the join.
 				docker("create", "--name", c, "--label", "boks.app="+app, "--network", net, image, "sleep", "600")
 				docker("network", "connect", "boks-itshared", c)
-				docker("network", "rm", net)
 			} else {
 				docker("run", "-d", "--name", c, "--label", "boks.app="+app, "--network", net, image, "sleep", "600")
 				docker("network", "connect", "boks-itshared", c)
@@ -337,7 +343,9 @@ func TestReattachOnDocker(t *testing.T) {
 	quiet("network", "rm", "boks-itshared")
 
 	fs = server(2, 10)
-	h = &onHost{}
+	h = &onHost{afterRead: func() {
+		docker("network", "rm", "boks-it10")
+	}}
 	err := reattach(context.Background(), h, io.Discard, fs)
 	if err == nil || !strings.Contains(err.Error(), "the route of it10.example.com cannot reach it10-v1-1: joining network boks-it10:") {
 		t.Fatalf("want the join refused naming boks-it10, got %v", err)
@@ -349,5 +357,5 @@ func TestReattachOnDocker(t *testing.T) {
 			break
 		}
 	}
-	t.Logf("a network gone under the 10th of 20: %v", err)
+	t.Logf("the 10th of 20 networks gone between the read and the join: %v", err)
 }
