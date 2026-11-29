@@ -114,7 +114,7 @@ func Reshape(ctx context.Context, r remote.Runner, log io.Writer, next Policy) e
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(log, "proxy: creating %s again for the egress port and hosts file — 80 and 443 are down until it answers\n", Container)
+	fmt.Fprintf(log, "proxy: creating %s again for the egress port and hosts file\n", Container)
 	return swapProxy(ctx, r, log, image, image, abs, fs, want)
 }
 

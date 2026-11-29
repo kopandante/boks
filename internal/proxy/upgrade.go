@@ -40,6 +40,10 @@ func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, 
 	if err := checkAside(ctx, r); err != nil {
 		return err
 	}
+	// A new container left by a run cut before its stop never served: removed before anything else.
+	if err := dropNext(ctx, r); err != nil {
+		return fmt.Errorf("%w; the proxy was not touched", err)
+	}
 	state, kind, err := State(ctx, r)
 	if err != nil {
 		return err
@@ -144,13 +148,7 @@ func checkIdle(ctx context.Context, r remote.Runner) error {
 // aside, and the new one takes the proxy's name and starts; any failure after the stop puts the old
 // one back.
 func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, s Shape) error {
-	// A new container left by a run cut before its stop never served: removed, as is a failed one.
-	drop := func() error {
-		if _, err := r.Run(context.WithoutCancel(ctx), "docker", "rm", "-f", nextName); err != nil {
-			return fmt.Errorf("removing %s: %w", nextName, err)
-		}
-		return nil
-	}
+	drop := func() error { return dropNext(ctx, r) }
 	if err := drop(); err != nil {
 		return fmt.Errorf("%w; the proxy was not touched", err)
 	}
@@ -207,6 +205,13 @@ func putBack(ctx context.Context, r remote.Runner, current string, cause error) 
 			return err
 		}
 		if aside {
+			// The new one is under its own name, or under the proxy's once a rename whose reply was lost
+			// has gone through. Removed under its own name first: docker then either has renamed it
+			// already, and it is found under the proxy's, or refuses the rename still under way — it can
+			// no longer take the name the old one goes back to.
+			if err := dropNext(ctx, r); err != nil {
+				return err
+			}
 			if made, err := exists(ctx, r, Container); err != nil {
 				return err
 			} else if made {
@@ -235,6 +240,15 @@ func putBack(ctx context.Context, r remote.Runner, current string, cause error) 
 			Container, asideName, Container, Container, asideName)
 	}
 	return fmt.Errorf("%w; %s serves again", cause, current)
+}
+
+// dropNext removes the new proxy an upgrade made and did not start under the proxy's name. It never
+// served: before the rename it holds no port.
+func dropNext(ctx context.Context, r remote.Runner) error {
+	if _, err := r.Run(context.WithoutCancel(ctx), "docker", "rm", "-f", nextName); err != nil {
+		return fmt.Errorf("removing %s: %w", nextName, err)
+	}
+	return nil
 }
 
 // exists says whether a container is named exactly name.
