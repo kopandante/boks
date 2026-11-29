@@ -124,8 +124,8 @@ func checkAside(ctx context.Context, r remote.Runner) error {
 		return err
 	}
 	return fmt.Errorf("%s is left from an upgrade that was cut short: if %s serves, remove it (`docker rm %s`); "+
-		"otherwise put it back (`docker rm -f %s; docker rename %s %s; docker start %s`)",
-		asideName, Container, asideName, Container, asideName, Container, Container)
+		"otherwise put it back (`docker rm -f %s %s; docker rename %s %s; docker start %s`)",
+		asideName, Container, asideName, Container, nextName, asideName, Container, Container)
 }
 
 // checkIdle refuses while a deploy is in progress: a deploy holds its app's lock from start to end,
