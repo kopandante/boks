@@ -115,7 +115,7 @@ func Reshape(ctx context.Context, r remote.Runner, log io.Writer, next Policy) e
 		return err
 	}
 	fmt.Fprintf(log, "proxy: creating %s again for the egress port and hosts file — 80 and 443 are down until it answers\n", Container)
-	return swapProxy(ctx, r, log, image, image, abs, fs, want)
+	return swapProxy(ctx, r, log, image, image, abs, fs, want, "")
 }
 
 // CheckEgress refuses, before anything changes, an egress this server cannot run: a hosts file that is
