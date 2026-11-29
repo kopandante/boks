@@ -898,6 +898,9 @@ func TestATrapBansPastTheFingerprintsRefusal(t *testing.T) {
 	if code := serve(t, h, storm.as(home(60), "/")); code != 403 {
 		t.Fatalf("want the fingerprint banned first: %d", code)
 	}
+	if got := shared.counters(home(60)); len(got) != 0 {
+		t.Errorf("want no rule counting a request the fingerprint refused: %v", got)
+	}
 	if code := serve(t, h, storm.as(home(61), "/config.php")); code != 403 {
 		t.Errorf("the bait with the banned fingerprint: want 403, got %d", code)
 	}
@@ -1009,6 +1012,7 @@ func TestATrapSparesALinkAPersonOpened(t *testing.T) {
 	}
 	for i, hdr := range [][]string{
 		{"Sec-Fetch-Site", "none", "Sec-Fetch-Mode", "cors", "Sec-Fetch-Dest", "empty"},
+		{"Sec-Fetch-Site", "none", "Sec-Fetch-Mode", "no-cors", "Sec-Fetch-Dest", "document"},
 		{"Sec-Fetch-Site", "none", "Sec-Fetch-Mode", "navigate", "Sec-Fetch-Dest", "iframe"},
 		{"Sec-Fetch-Site", "same-origin", "Sec-Fetch-Mode", "navigate", "Sec-Fetch-Dest", "document"},
 	} {

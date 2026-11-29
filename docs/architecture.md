@@ -750,7 +750,7 @@ ban:
   Mediapartners, GoogleOther) и bingbot (BingPreview, msnbot, AdIdxBot) щадятся только с адреса из
   опубликованных диапазонов — `proxy/ban/crawlers/common-crawlers.json` (Google, та же копия, что у гейта) и
   `bingbot.json` (bing.com/toolbox/bingbot.json), файлы в образе, без запросов DNS; назвавшийся ими сканер
-  с другого адреса банится. YandexBot, Yeti (Naver), Daumoa, DuckDuckBot, Applebot, Baiduspider —
+  с другого адреса банится (с образа ban12; ban11 щадит всех роботов по имени). YandexBot, Yeti (Naver), Daumoa, DuckDuckBot, Applebot, Baiduspider —
   по имени: их диапазонов в образе нет, назвавшийся ими сканер уходит от ловушки (не от правил). Строка
   info `trap spared` с `why: search crawler by range` или `by name`. Не считает ловушка и ссылку, которую
   человек открыл сам — из почты или мессенджера: `Sec-Fetch-Site: none`, `Sec-Fetch-Mode: navigate`,
