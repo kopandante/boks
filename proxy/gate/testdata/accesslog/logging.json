@@ -1,0 +1,35 @@
+{
+  "logs": {
+    "default": {
+      "writer": {
+        "output": "stderr"
+      },
+      "encoder": {
+        "format": "filter",
+        "wrap": {
+          "format": "json"
+        },
+        "fields": {
+          "request>headers>Authorization": {
+            "filter": "delete"
+          },
+          "request>headers>Cookie": {
+            "filter": "delete"
+          },
+          "request>headers>Proxy-Authorization": {
+            "filter": "delete"
+          },
+          "request>headers>X-Admin-Key": {
+            "filter": "delete"
+          },
+          "request>headers>X-Api-Token": {
+            "filter": "delete"
+          },
+          "request>headers>X-Cars-Key": {
+            "filter": "delete"
+          }
+        }
+      }
+    }
+  }
+}

@@ -83,7 +83,7 @@ func TestConfigWithoutSpareBearerIsAsBefore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := string(b); strings.Contains(s, `"bearer":[`) || strings.Contains(s, "Authorization") || strings.Contains(s, "path_regexp") {
+	if s := routesOf(t, b); strings.Contains(s, `"bearer":[`) || strings.Contains(s, "Authorization") || strings.Contains(s, "path_regexp") {
 		t.Errorf("want neither the ban's keys nor the blocks' exception:\n%s", s)
 	}
 }
@@ -99,7 +99,7 @@ func TestOnlyAGroupThatChecksTheKeySparesIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := string(b); strings.Contains(s, `"bearer":[`) || strings.Contains(s, "Authorization") {
+	if s := routesOf(t, b); strings.Contains(s, `"bearer":[`) || strings.Contains(s, "Authorization") {
 		t.Errorf("want no key spared:\n%s", s)
 	}
 }
@@ -192,4 +192,12 @@ func TestCheckBanAsksForTheKeysOnlyWithSpareBearer(t *testing.T) {
 			t.Errorf("the probe is not JSON: %s", r.stdin)
 		}
 	}
+}
+
+// routesOf is the apps of config b as text: the routes and handlers, without the access log, which
+// names the key headers it deletes (accessLog).
+func routesOf(t *testing.T, b []byte) string {
+	t.Helper()
+	s, _ := json.Marshal(dig(decoded(t, b), "apps"))
+	return string(s)
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"reflect"
 	"regexp"
@@ -159,6 +160,34 @@ func TestConfigIsTheSameForTheSameRoutes(t *testing.T) {
 	hosts := dig(decoded(t, one), "apps", "http", "servers", "https", "routes").([]any)
 	if first := hosts[0].(map[string]any)["match"].([]any)[0].(map[string]any)["host"].([]any)[0]; first != "m.example.com" {
 		t.Errorf("routes go by host: %v", first)
+	}
+}
+
+// A client's key never reaches the access log (kopandante/todo#471): the log every server writes has
+// the key headers deleted — X-Cars-Key and the rest, and the header of each allow by key — and it is
+// the log proxy/gate's TestAccessLogKeepsNoKey runs Caddy with, so what Caddy does with it is tested
+// there on the bytes assembled here.
+func TestConfigLogsNoKeyHeader(t *testing.T) {
+	out, err := Config(Policy{}, []Fragment{{App: "a", Routes: web}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("../../proxy/gate/testdata/accesslog/logging.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dig(decoded(t, out), "logging"); !reflect.DeepEqual(got, decoded(t, want)) {
+		t.Errorf("logging is not the one proxy/gate tests through Caddy:\n%v\n%v", got, decoded(t, want))
+	}
+	keyed, err := Config(Policy{Allow: []BotAllow{{Host: "api.example.com", Header: "x-partner-key"}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields, _ := dig(decoded(t, keyed), "logging", "logs", "default", "encoder", "fields").(map[string]any)
+	for _, h := range []string{"X-Cars-Key", "X-Admin-Key", "Authorization", "Cookie", "X-Partner-Key"} {
+		if f := dig(fields, "request>headers>"+h, "filter"); f != "delete" {
+			t.Errorf("%s: filter %v, want delete", h, f)
+		}
 	}
 }
 

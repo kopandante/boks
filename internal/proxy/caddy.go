@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"reflect"
 	"slices"
@@ -370,7 +371,7 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		}
 		servers["egress"] = s
 	}
-	c := caddyConfig{Admin: admin{Listen: "localhost:2019"}, Apps: apps{HTTP: httpApp{Servers: servers}}}
+	c := caddyConfig{Admin: admin{Listen: "localhost:2019"}, Logging: accessLog(p), Apps: apps{HTTP: httpApp{Servers: servers}}}
 	if len(files) > 0 {
 		c.Apps.TLS = &tlsApp{Certificates: certificates{LoadFiles: files}}
 	}
@@ -379,6 +380,31 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		return nil, err
 	}
 	return append(b, '\n'), nil
+}
+
+// keyHeaders are the request headers that carry a client's key or session, kept out of the access
+// log: whoever reads `docker logs boks-proxy`, or where it is shipped, would otherwise hold every
+// client's working key (kopandante/todo#471: X-Cars-Key in the clear). Caddy redacts Authorization and
+// Cookie of its own accord; deleting them too keeps that from hanging on its default.
+var keyHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Token", "X-Cars-Key", "X-Admin-Key"}
+
+// accessLog is Caddy's default log, JSON to stderr as without it, with the key headers deleted from
+// every entry — keyHeaders and the header of each allow by key in p, an API sold by key.
+func accessLog(p Policy) *logging {
+	fields := map[string]logFilter{}
+	del := func(h string) { fields["request>headers>"+http.CanonicalHeaderKey(h)] = logFilter{Filter: "delete"} }
+	for _, h := range keyHeaders {
+		del(h)
+	}
+	for _, a := range p.Allow {
+		if a.Header != "" {
+			del(a.Header)
+		}
+	}
+	return &logging{Logs: map[string]logConfig{"default": {
+		Writer:  logWriter{Output: "stderr"},
+		Encoder: logEncoder{Format: "filter", Wrap: &logEncoder{Format: "json"}, Fields: fields},
+	}}}
 }
 
 // policyGate are the handlers of p's gate, none without one.
@@ -450,8 +476,27 @@ func TrustedString(p Policy) string {
 // The shape of Caddy's JSON config, as far as boks writes it.
 type (
 	caddyConfig struct {
-		Admin admin `json:"admin"`
-		Apps  apps  `json:"apps"`
+		Admin   admin    `json:"admin"`
+		Logging *logging `json:"logging,omitempty"`
+		Apps    apps     `json:"apps"`
+	}
+	logging struct {
+		Logs map[string]logConfig `json:"logs"`
+	}
+	logConfig struct {
+		Writer  logWriter  `json:"writer"`
+		Encoder logEncoder `json:"encoder"`
+	}
+	logWriter struct {
+		Output string `json:"output"`
+	}
+	logEncoder struct {
+		Format string               `json:"format"`
+		Wrap   *logEncoder          `json:"wrap,omitempty"`
+		Fields map[string]logFilter `json:"fields,omitempty"`
+	}
+	logFilter struct {
+		Filter string `json:"filter"`
 	}
 	admin struct {
 		Listen string `json:"listen"`
