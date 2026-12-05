@@ -351,7 +351,7 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		if err := policyRoutes(p, hs, fragments, s, name == "https"); err != nil {
 			return nil, err
 		}
-		if r := redactSkipRoute(p.LogRedact); r != nil {
+		if r := redactOddPathRoute(p.LogRedact); r != nil {
 			s.Routes = append([]caddyRoute{*r}, s.Routes...)
 		}
 	}
@@ -418,20 +418,26 @@ func redactLog(prefixes []string) *logging {
 		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": f}}}}}
 }
 
-// redactSkipRoute leaves out of the access log a request routed under a prefix whose URI, as sent,
-// does not show it — /%61uth/<secret>: Caddy routes the decoded, cleaned path, the log writes the URI
-// as it came, and no pattern over the URI tells every spelling of /auth/. First on the server, before
-// a handler can answer. Nil without prefixes.
-func redactSkipRoute(prefixes []string) *caddyRoute {
+// redactOddPathRoute answers 400, and leaves out of the log, a request Caddy would route under a prefix
+// of log_redact whose URI as sent does not start with it — /%61uth/<secret>, //auth/<secret>,
+// /%61uth/<secret>/auth/x: Caddy routes the decoded, cleaned path while the logs write the URI as it
+// came, and no pattern over the URI tells every spelling of the prefix. Answered here, the request never
+// reaches the app, so no 5xx of it writes the URI into Caddy's error log either. No browser sends such
+// a path. First on the server, before any handler. Nil without prefixes.
+func redactOddPathRoute(prefixes []string) *caddyRoute {
 	if len(prefixes) == 0 {
 		return nil
 	}
 	paths := make([]string, len(prefixes))
+	quoted := make([]string, len(prefixes))
 	for i, p := range prefixes {
 		paths[i] = p + "/*"
+		quoted[i] = regexp.QuoteMeta(p)
 	}
+	starts := `(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:` + strings.Join(quoted, "|") + `)/`
 	return &caddyRoute{Match: []match{{Path: paths, Not: []match{{VarsRegexp: map[string]regexpMatch{
-		"{http.request.orig_uri}": {Pattern: redactPattern(prefixes)}}}}}}, Handle: []handler{{Handler: "vars", LogSkip: true}}}
+		"{http.request.orig_uri}": {Pattern: starts}}}}}},
+		Handle: []handler{{Handler: "vars", LogSkip: true}, {Handler: "static_response", StatusCode: 400}}, Terminal: true}
 }
 
 // policyGate are the handlers of p's gate, none without one.

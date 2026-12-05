@@ -80,9 +80,11 @@ func TestLogRedactHidesThePathsSecret(t *testing.T) {
 	}
 }
 
-// A request routed under a prefix whose URI as sent does not show it — /%61uth/<secret> — is left out
-// of the access log, first on 80 and on 443; one that shows it is logged, filtered (boks#196).
-func TestLogRedactSkipsAnUnreadableURI(t *testing.T) {
+// A request routed under a prefix whose URI as sent does not start with it — /%61uth/<secret>,
+// //auth/<secret>, /%61uth/<secret>/auth/x — gets 400 and is left out of the log, first on 80 and on 443,
+// so it neither reaches the app nor is logged; one that starts with it is served and logged, filtered
+// (boks#196).
+func TestLogRedactRefusesAnOddSpelling(t *testing.T) {
 	raw, _ := redactedConfig(t, "/auth")
 	var c struct {
 		Apps struct {
@@ -96,30 +98,33 @@ func TestLogRedactSkipsAnUnreadableURI(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &c); err != nil {
 		t.Fatal(err)
 	}
-	want := *redactSkipRoute([]string{"/auth"})
+	want := *redactOddPathRoute([]string{"/auth"})
+	w, _ := json.Marshal(want)
 	for _, srv := range []string{"http", "https"} {
 		routes := c.Apps.HTTP.Servers[srv].Routes
-		if len(routes) == 0 || len(routes[0].Handle) != 1 || !routes[0].Handle[0].LogSkip || routes[0].Match[0].Path[0] != "/auth/*" {
-			t.Fatalf("%s: first route %+v", srv, routes)
+		if len(routes) == 0 {
+			t.Fatalf("%s: no routes", srv)
 		}
 		got, _ := json.Marshal(routes[0])
-		w, _ := json.Marshal(want)
 		if string(got) != string(w) {
-			t.Errorf("%s: %s, want %s", srv, got, w)
+			t.Errorf("%s: first route %s, want %s", srv, got, w)
 		}
 	}
-	shows := regexp.MustCompile(want.Match[0].Not[0].VarsRegexp["{http.request.orig_uri}"].Pattern)
-	for uri, logged := range map[string]bool{
-		"/auth/9f2c1e7b0a": true, "/AUTH/9f2c": true, "//auth/9f2c": true, "/./auth/9f2c": true, "/x/../auth/9f2c": true,
-		"http://reports-dev.kopanda.win/auth/9f2c": true, "/auth/": true,
-		"/%61uth/9f2c1e7b0a": false, "/au%74h/9f2c": false, "%2Fauth/9f2c": false, "/auth%2F9f2c": false,
+	if len(want.Handle) != 2 || !want.Handle[0].LogSkip || want.Handle[1].StatusCode != 400 || !want.Terminal || want.Match[0].Path[0] != "/auth/*" {
+		t.Errorf("route %s", w)
+	}
+	starts := regexp.MustCompile(want.Match[0].Not[0].VarsRegexp["{http.request.orig_uri}"].Pattern)
+	for uri, served := range map[string]bool{
+		"/auth/9f2c1e7b0a": true, "/AUTH/9f2c": true, "/auth/9f2c?next=/": true, "http://reports-dev.kopanda.win/auth/9f2c": true, "/auth/": true,
+		"/%61uth/9f2c1e7b0a": false, "/au%74h/9f2c": false, "/auth%2F9f2c": false, "//auth/9f2c": false, "/./auth/9f2c": false,
+		"/x/../auth/9f2c": false, "/%61uth/9f2c/auth/x": false, "/%61uth/9f2c/auth/": false,
 	} {
-		if shows.MatchString(uri) != logged {
-			t.Errorf("%q: logged %v, want %v", uri, !logged, logged)
+		if starts.MatchString(uri) != served {
+			t.Errorf("%q: served %v, want %v", uri, !served, served)
 		}
 	}
-	if redactSkipRoute(nil) != nil {
-		t.Error("a skip route without log_redact")
+	if redactOddPathRoute(nil) != nil {
+		t.Error("a route without log_redact")
 	}
 }
 
