@@ -117,15 +117,17 @@ func TestLogRedactRefusesAnOddSpelling(t *testing.T) {
 	if len(want.Handle) != 2 || !want.Handle[0].LogSkip || want.Handle[1].StatusCode != 400 || !want.Terminal || want.Match[0].Path[0] != "*/auth/*" {
 		t.Errorf("route %s", w)
 	}
-	odd := regexp.MustCompile(want.Match[0].VarsRegexp["{http.request.orig_uri}"].Pattern)
+	plain := regexp.MustCompile(want.Match[0].Not[0].VarsRegexp["{http.request.orig_uri}"].Pattern)
 	for uri, refused := range map[string]bool{
 		"/auth/9f2c1e7b0a": false, "/AUTH/9f2c": false, "/auth/9f2c?next=/%2F": false, "http://reports-dev.kopanda.win/auth/9f2c": false,
-		"/reports/auth/9f2c": false, "/auth/": false, "/auth/9f2c?a=//b#c": false,
+		"/reports/auth/9f2c": false, "/auth/": false, "/auth/9f2c?a=//b#c": false, "/auth/#9f2c": false, "/auth/9f2c/..?x": false,
+		"/auth/9f2c%3D%3D": false, "/api/auth/callback/9f2c%40y": false, "/ru/auth/%D0%B2%D1%85": false, "/auth/team%209f2c": false,
+		"/.well-known/x/auth/9f2c": false, "/..x/auth/9f2c": false, "/auth/9f2c/%61uth/x": false,
 		"/%61uth/9f2c1e7b0a": true, "/au%74h/9f2c": true, "/auth%2F9f2c": true, "//auth/9f2c": true, "/./auth/9f2c": true,
-		"/x/../auth/9f2c": true, "/%61uth/9f2c/auth/x": true, "/auth/#9f2c": true, "/auth/#/9f2c": true, "/reports/%61uth/9f2c": true,
-		`/x\..\auth/9f2c`: true, "http://reports-dev.kopanda.win//auth/9f2c": true, "/auth/9f2c/.": true, "/auth/9f2c/..?x": true,
+		"/x/../auth/9f2c": true, "/%61uth/9f2c/auth/x": true, "/reports/%61uth/9f2c": true, "/x%2Fauth/9f2c": true,
+		`/x\..\auth/9f2c`: true, "http://reports-dev.kopanda.win//auth/9f2c": true, "http://reports-dev.kopanda.win/%61uth/9f2c": true,
 	} {
-		if odd.MatchString(uri) != refused {
+		if plain.MatchString(uri) == refused {
 			t.Errorf("%q: refused %v, want %v", uri, !refused, refused)
 		}
 	}

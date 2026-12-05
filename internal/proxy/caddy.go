@@ -421,17 +421,26 @@ func redactLog(prefixes []string) *logging {
 		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": f}}}}}
 }
 
-// oddPath is a request URI whose path is not spelled as Caddy routes it: a percent escape, a #, a
-// backslash, an empty segment or a dot segment, past an absolute form's scheme and host.
-const oddPath = `(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/[^?]*?)?(?:%|#|\\|//|/\.\.?(?:[/?]|$))`
+// plainPrefix is a request URI whose path reaches a prefix spelled as Caddy routes it: past an absolute
+// form's scheme and host, segments without a percent escape, a #, a backslash, and none empty, . or ..,
+// then the prefix and a slash. What comes after it the log's filter hides whatever its spelling.
+func plainPrefix(prefixes []string) string {
+	quoted := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		quoted[i] = regexp.QuoteMeta(p)
+	}
+	seg := `[^/?#%\\.][^/?#%\\]*|\.[^/?#%\\.][^/?#%\\]*|\.\.[^/?#%\\]+`
+	return `(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/(?:` + seg + `))*?(?:` + strings.Join(quoted, "|") + `)/`
+}
 
 // redactOddPathRoute answers 400, and leaves out of the log, a request whose decoded, cleaned path has a
 // prefix of log_redact as a segment anywhere — where Caddy, or an app mounted under a path with
-// strip_path, takes it for the prefix — while its URI as sent is spelled otherwise: /%61uth/<secret>,
-// //auth/<secret>, /reports/%61uth/<secret>, /auth/#<secret>. Caddy routes the decoded path while the
+// strip_path, takes it for the prefix — while its URI as sent does not reach the prefix as plainPrefix:
+// /%61uth/<secret>, //auth/<secret>, /reports/%61uth/<secret>. Caddy routes the decoded path while the
 // logs write the URI as it came, so the log's filter finds the prefix only where it is spelled as
 // routed; no pattern over the URI tells every other spelling. Answered here, the request reaches no
-// app, so no 5xx of it writes the URI into Caddy's error log either. No browser sends such a path.
+// app, so no 5xx of it writes the URI into Caddy's error log either. No browser sends such a path; one
+// with an escape after the prefix — /auth/<token>%3D, /ru/auth/%D0%B2 — is served, its rest hidden.
 // First on the server, before the ban and any handler. Nil without prefixes.
 func redactOddPathRoute(prefixes []string) *caddyRoute {
 	if len(prefixes) == 0 {
@@ -441,7 +450,8 @@ func redactOddPathRoute(prefixes []string) *caddyRoute {
 	for i, p := range prefixes {
 		paths[i] = "*" + p + "/*"
 	}
-	return &caddyRoute{Match: []match{{Path: paths, VarsRegexp: map[string]regexpMatch{"{http.request.orig_uri}": {Pattern: oddPath}}}},
+	return &caddyRoute{Match: []match{{Path: paths, Not: []match{{VarsRegexp: map[string]regexpMatch{
+		"{http.request.orig_uri}": {Pattern: plainPrefix(prefixes)}}}}}},
 		Handle: []handler{{Handler: "vars", LogSkip: true}, {Handler: "static_response", StatusCode: 400}}, Terminal: true}
 }
 
