@@ -417,19 +417,41 @@ func redactLog(prefixes []string) *logging {
 		return nil
 	}
 	f := fieldFilter{Filter: "regexp", Regexp: redactPattern(prefixes) + `[^?]+`, Value: "${1}" + Redacted}
+	// proxy/ban and proxy/gate log the decoded path, which has no query: a ? in it was a %3F of the secret.
+	decoded := fieldFilter{Filter: "regexp", Regexp: redactPattern(prefixes) + `.+`, Value: "${1}" + Redacted}
 	return &logging{Logs: map[string]logSink{"default": {Encoder: logEncoder{Format: "filter", Wrap: &logEncoder{Format: "json"},
-		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": f}}}}}
+		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": decoded}}}}}
 }
 
 // plainPrefix is a request URI whose path reaches a prefix spelled as Caddy routes it: past an absolute
-// form's scheme and host, segments without a percent escape, a #, a backslash, and none empty, . or ..,
-// then the prefix and a slash. What comes after it the log's filter hides whatever its spelling.
+// form's scheme and host, segments — none empty, . or .. — without a #, a backslash or an escape of a
+// byte that could spell a prefix, a slash, a backslash or a dot, then the prefix and a slash. Any other
+// escape — Cyrillic, a space, an @ a browser or an app encodes — leaves the prefix where it was, so the
+// path stays served. What comes after the prefix the log's filter hides whatever its spelling.
 func plainPrefix(prefixes []string) string {
+	spells := map[byte]bool{'/': true, '\\': true, '.': true}
 	quoted := make([]string, len(prefixes))
 	for i, p := range prefixes {
 		quoted[i] = regexp.QuoteMeta(p)
+		for _, c := range []byte(strings.ToLower(p) + strings.ToUpper(p)) {
+			spells[c] = true
+		}
 	}
-	seg := `[^/?#%\\.][^/?#%\\]*|\.[^/?#%\\.][^/?#%\\]*|\.\.[^/?#%\\]+`
+	var esc []string
+	for hi := 0; hi < 16; hi++ {
+		lo := ""
+		for l := 0; l < 16; l++ {
+			if !spells[byte(hi<<4|l)] {
+				lo += fmt.Sprintf("%x", l)
+			}
+		}
+		if lo != "" {
+			esc = append(esc, fmt.Sprintf("%x[%s]", hi, lo))
+		}
+	}
+	unit := `(?:[^/?#%\\]|%(?:` + strings.Join(esc, "|") + `))`
+	first := `(?:[^/?#%\\.]|%(?:` + strings.Join(esc, "|") + `))`
+	seg := first + unit + `*|\.` + first + unit + `*|\.\.` + unit + `+`
 	return `(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/(?:` + seg + `))*?(?:` + strings.Join(quoted, "|") + `)/`
 }
 
@@ -440,7 +462,7 @@ func plainPrefix(prefixes []string) string {
 // logs write the URI as it came, so the log's filter finds the prefix only where it is spelled as
 // routed; no pattern over the URI tells every other spelling. Answered here, the request reaches no
 // app, so no 5xx of it writes the URI into Caddy's error log either. No browser sends such a path; one
-// with an escape after the prefix — /auth/<token>%3D, /ru/auth/%D0%B2 — is served, its rest hidden.
+// with another escape — /ru/%D0%BA/auth/x, /auth/<token>%3D — is served, its rest hidden.
 // First on the server, before the ban and any handler. Nil without prefixes.
 func redactOddPathRoute(prefixes []string) *caddyRoute {
 	if len(prefixes) == 0 {

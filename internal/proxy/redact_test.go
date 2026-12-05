@@ -67,10 +67,20 @@ func TestLogRedactHidesThePathsSecret(t *testing.T) {
 			"/catalog/cars?page=2": "/catalog/cars?page=2",
 			"https://example.com/": "https://example.com/",
 		} {
+			if field == "path" && strings.Contains(in, "?") {
+				// ban and gate log a decoded path: a ? there was the secret's %3F.
+				if !strings.Contains(want, Redacted) {
+					continue
+				}
+				want = want[:strings.Index(want, Redacted)+len(Redacted)]
+			}
 			if got := re.ReplaceAllString(in, f.Value); got != want {
 				t.Errorf("%s: %q became %q, want %q", field, in, got, want)
 			}
 		}
+	}
+	if got := regexp.MustCompile(enc.Fields["path"].Regexp).ReplaceAllString("/auth/part1?part2", enc.Fields["path"].Value); got != "/auth/"+Redacted {
+		t.Errorf("path: a decoded %%3F kept %q", got)
 	}
 	// A prefix is a literal, whatever it holds.
 	_, l = redactedConfig(t, "/a.b")
@@ -123,6 +133,8 @@ func TestLogRedactRefusesAnOddSpelling(t *testing.T) {
 		"/reports/auth/9f2c": false, "/auth/": false, "/auth/9f2c?a=//b#c": false, "/auth/#9f2c": false, "/auth/9f2c/..?x": false,
 		"/auth/9f2c%3D%3D": false, "/api/auth/callback/9f2c%40y": false, "/ru/auth/%D0%B2%D1%85": false, "/auth/team%209f2c": false,
 		"/.well-known/x/auth/9f2c": false, "/..x/auth/9f2c": false, "/auth/9f2c/%61uth/x": false,
+		"/ru/%D0%BA%D0%B0/auth/x": false, "/api/v1/x%20y/auth/login": false, "/users/a%40b.com/auth/reset": false, "/%7Bx%7D/auth/9f2c": false,
+		"/%41UTH/9f2c": true, "/x/%2e%2e/auth/9f2c": true, "/x%5Cauth/9f2c": true, "/a%75th/9f2c": true, "/%2E/auth/9f2c": true,
 		"/%61uth/9f2c1e7b0a": true, "/au%74h/9f2c": true, "/auth%2F9f2c": true, "//auth/9f2c": true, "/./auth/9f2c": true,
 		"/x/../auth/9f2c": true, "/%61uth/9f2c/auth/x": true, "/reports/%61uth/9f2c": true, "/x%2Fauth/9f2c": true,
 		`/x\..\auth/9f2c`: true, "http://reports-dev.kopanda.win//auth/9f2c": true, "http://reports-dev.kopanda.win/%61uth/9f2c": true,
