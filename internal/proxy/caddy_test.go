@@ -132,6 +132,9 @@ func decoded(t *testing.T, b []byte) map[string]any {
 	return m
 }
 
+// dig is the value at keys. A server's routes come without their first, the 400 of an odd Host: the
+// tests of the routes after it count from the policy (TestOddHostIsRefusedFirst has it). Only the first
+// is dropped, so the route anywhere else still shows.
 func dig(m any, keys ...string) any {
 	for _, k := range keys {
 		mm, ok := m.(map[string]any)
@@ -139,6 +142,18 @@ func dig(m any, keys ...string) any {
 			return nil
 		}
 		m = mm[k]
+	}
+	if routes, ok := m.([]any); ok && len(keys) > 0 && keys[len(keys)-1] == "routes" {
+		var v any
+		b, _ := json.Marshal(oddHostRoute())
+		json.Unmarshal(b, &v)
+		odd, _ := json.Marshal(v) // keys sorted, as a decoded route's are
+		if len(routes) > 0 {
+			if b, _ := json.Marshal(routes[0]); string(b) == string(odd) {
+				return routes[1:]
+			}
+		}
+		return routes
 	}
 	return m
 }
@@ -622,7 +637,7 @@ func TestConfigWildcardWithoutTLSLeavesTheTLSHostsItCovers(t *testing.T) {
 	}
 	// No TLS host under it: the match is the host alone, the bytes as before.
 	c, _ := Config(Policy{}, []Fragment{{App: "a", Routes: []Route{{Host: "*.example.com", Dial: "a:80"}}}})
-	if strings.Contains(string(c), `"not"`) {
+	if m := matchFor(dig(decoded(t, c), "apps", "http", "servers", "http", "routes").([]any), "*.example.com"); m == nil || m["not"] != nil {
 		t.Errorf("no negation without a TLS host to leave out:\n%s", c)
 	}
 }

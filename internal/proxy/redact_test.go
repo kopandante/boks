@@ -108,6 +108,11 @@ func TestLogRedactRefusesAnOddSpelling(t *testing.T) {
 		if string(got) != string(w) {
 			t.Errorf("%s: first route %s, want %s", srv, got, w)
 		}
+		// The odd Host's 400 is logged, so it comes second: an odd Host must not log /%61uth/<secret>.
+		host, _ := json.Marshal(oddHostRoute())
+		if second, _ := json.Marshal(routes[1]); string(second) != string(host) {
+			t.Errorf("%s: second route %s, want the odd Host's", srv, second)
+		}
 	}
 	if len(want.Handle) != 2 || !want.Handle[0].LogSkip || want.Handle[1].StatusCode != 400 || !want.Terminal || want.Match[0].Path[0] != "*/auth/*" {
 		t.Errorf("route %s", w)

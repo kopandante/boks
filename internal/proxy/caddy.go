@@ -351,6 +351,8 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		if err := policyRoutes(p, hs, fragments, s, name == "https"); err != nil {
 			return nil, err
 		}
+		s.Routes = append([]caddyRoute{oddHostRoute()}, s.Routes...)
+		// Before the odd Host's 400, which is logged: an odd Host with /%61uth/<secret> must not be.
 		if r := redactOddPathRoute(p.LogRedact); r != nil {
 			s.Routes = append([]caddyRoute{*r}, s.Routes...)
 		}
@@ -449,6 +451,25 @@ func policyGate(p Policy) ([]gateHandler, error) {
 		return nil, nil
 	}
 	return gateHandlers(p)
+}
+
+// canonicalHost is a Host that Caddy routes by the name the app sees too: the bytes Go's own Host check
+// allows (httpguts validHostByte) without a colon or a bracket — by HTTP/2 Go does not check :authority,
+// routes `a/b.shchr.ru` by the wildcard *.shchr.ru and then hands the app an empty Host — or an IPv6 literal — hex digits and colons, or ::ffff: and an IPv4 address: Caddy
+// takes the brackets off before it matches, and `[bad.de]` would be routed as bad.de, `[de:ad.be.ef]`
+// by the wildcard *.be.ef — then a port of digits if any. Caddy routes `host:` and `host:abc` as host,
+// and by HTTP/2 `ſ` as `s` and the Kelvin sign as `k` (strings.EqualFold), while Go rewrites a name
+// that is not ASCII to punycode before the app: an app that decides by Host — a stand's password on
+// its -dev host — took the request for another host's (boks#198). Labels `xn--` stay: a route may name
+// one (chatwoot.xn--80aqxgn.com on hb-sites).
+const canonicalHost = `^(?:\[(?:[0-9A-Fa-f]*:[0-9A-Fa-f:]*|::[Ff]{4}:[0-9]{1,3}(?:\.[0-9]{1,3}){3})\]|[A-Za-z0-9!$%&'()*+,;=._~-]*)(?::[0-9]+)?$`
+
+// oddHostRoute answers 400 to a request whose Host is not canonicalHost, before the policy and the
+// routes: no app gets a request routed by a name other than the one it is handed. A request with no Host
+// at all (HTTP/1.0) gets the 400 too, where it got the 404.
+func oddHostRoute() caddyRoute {
+	return caddyRoute{Match: []match{{Not: []match{{HeaderRegexp: map[string]regexpMatch{"Host": {Pattern: canonicalHost}}}}}},
+		Handle: []handler{{Handler: "static_response", StatusCode: 400}}, Terminal: true}
 }
 
 // policyRoutes put the policy's routes before the apps' routes, the redirect and the 404 of one server:

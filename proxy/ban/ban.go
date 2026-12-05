@@ -279,8 +279,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		}
 		return next.ServeHTTP(w, r)
 	}
-	if by, ok := crawler(r, addr); ok {
-		if t, ok := h.bait(r); ok {
+	if t, ok := h.bait(r); ok {
+		if by, ok := crawler(r, addr); ok {
 			h.logger.Info("trap spared", zap.String("ip", addr.String()), zap.String("host", r.Host), zap.String("rule", t),
 				zap.String("path", r.URL.Path), zap.String("user_agent", sample(r.UserAgent())), zap.String("why", "search crawler by "+by))
 		}
@@ -421,10 +421,14 @@ func (h *Handler) counting(r *http.Request) uint64 {
 		switch {
 		case ru.class == "page" && !page, ru.class == "api" && !api:
 			continue
-		case ru.trap && (crossSite(r) || r.TLS == nil || opened(r) || spared(r)):
+		case ru.trap && (crossSite(r) || r.TLS == nil || opened(r)):
 			continue
 		case len(ru.paths) > 0:
 			if !slices.ContainsFunc(ru.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
+				continue
+			}
+			// After the path, as a robot is checked by DNS only for the bait (crawler).
+			if ru.trap && spared(r) {
 				continue
 			}
 		case asset && ru.class != "api":

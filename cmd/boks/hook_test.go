@@ -81,7 +81,7 @@ func TestDeployHookRefusesAnythingButATag(t *testing.T) {
 // nothing of the hook's own environment.
 func TestDeployHookDeploysFromTheServersFiles(t *testing.T) {
 	var h hooked
-	home := hookHome(t, "v1.2.3_rc-4", &h)
+	home := hookHome(t, "shop-0123abc", &h)
 	local = func(dir string) remote.Runner {
 		if dir != home {
 			t.Errorf("runner from %s, want the home", dir)
@@ -92,7 +92,7 @@ func TestDeployHookDeploysFromTheServersFiles(t *testing.T) {
 	if code := run([]string{"deploy-hook", "shop"}, io.Discard, &errw); code != 0 {
 		t.Fatalf("%d %q", code, errw.String())
 	}
-	if !h.called || h.cfg.App != "shop" || h.tag != "v1.2.3_rc-4" || string(h.o.Env) != "A=1\n" || h.o.Login == nil || h.o.Login.Token != "t0ken" {
+	if !h.called || h.cfg.App != "shop" || h.tag != "shop-0123abc" || string(h.o.Env) != "A=1\n" || h.o.Login == nil || h.o.Login.Token != "t0ken" {
 		t.Errorf("%+v", h)
 	}
 }
@@ -103,7 +103,7 @@ func TestDeployHookDeploysFromTheServersFiles(t *testing.T) {
 func TestDeployHookOutlivesItsClient(t *testing.T) {
 	if done := os.Getenv("BOKS_TEST_HOOK_DONE"); done != "" {
 		var h hooked
-		hookHome(t, "v1", &h)
+		hookHome(t, "shop-0123abc", &h)
 		hookDeploy = func(_ context.Context, _ remote.Runner, out io.Writer, _ *config.Config, _ string, _ deploy.Options) error {
 			for i := range 3 {
 				fmt.Fprintf(out, "step %d\n", i)
@@ -126,6 +126,71 @@ func TestDeployHookOutlivesItsClient(t *testing.T) {
 	w.Close()
 	if b, err := os.ReadFile(done); err != nil || string(b) != "unlocked" {
 		t.Errorf("the deploy did not run to its end: %v (hook: %v)", err, runErr)
+	}
+}
+
+// A key deploys only its app's tags, `<app>-<commit>`, though the registry holds others' (boks#181): an
+// app whose name begins another's takes neither the other's tags nor gives its own, and tag_prefix
+// names the image an app runs when it is another's.
+func TestDeployHookTakesOnlyTheAppsTags(t *testing.T) {
+	for _, c := range []struct {
+		app, prefix, tag string
+		ok               bool
+	}{
+		{"bravo-china", "", "bravo-china-f00c846", true},
+		{"bravo-china", "", "bravo-china-" + strings.Repeat("a", 40), true},
+		{"bravo-china-dev", "", "bravo-china-dev-f00c846", true},
+		{"bravo-china", "", "bravo-china-dev-f00c846", false},
+		{"bravo-china-dev", "", "bravo-china-f00c846", false},
+		{"bravo-china", "", "riman-promo-dc5b239", false},
+		{"bravo-china", "", "f00c846", false},
+		{"bravo-china", "", "bravo-china-f00c84", false},
+		{"bravo-china", "", "bravo-china-" + strings.Repeat("a", 41), false},
+		{"bravo-china", "", "bravo-china-F00C846", false},
+		{"bravo-china", "", "bravo-china-latest", false},
+		{"bravo-china", "", "bravo-china-f00c846-dev", false},
+		{"kiramax-premium", "kiramax", "kiramax-83927ff", true},
+		{"kiramax-premium", "kiramax", "kiramax-premium-83927ff", false},
+		{"kiramax", "", "kiramax-83927ff", true},
+		{"kiramax", "", "kiramax-premium-83927ff", false},
+	} {
+		var h hooked
+		home := hookHome(t, c.tag, &h)
+		local = func(dir string) remote.Runner { return remote.Local{Dir: dir} }
+		dir := filepath.Join(home, ".boks/_server/apps", c.app)
+		yml := "app: " + c.app + "\nimage: ghcr.io/x/shop\nservers: [a]\n"
+		if c.prefix != "" {
+			yml += "tag_prefix: " + c.prefix + "\n"
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{"boks.yml": yml, "env": ""} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var errw strings.Builder
+		code := run([]string{"deploy-hook", c.app}, io.Discard, &errw)
+		if c.ok && (code != 0 || !h.called || h.tag != c.tag) {
+			t.Errorf("%s %s: refused: %d %q", c.app, c.tag, code, errw.String())
+		}
+		if !c.ok && (code != 1 || h.called || !strings.Contains(errw.String(), "deploys only tags")) {
+			t.Errorf("%s %s: deployed: %d %q", c.app, c.tag, code, errw.String())
+		}
+	}
+}
+
+// tag_prefix is a name, as the app's is.
+func TestTagPrefixIsAName(t *testing.T) {
+	for _, p := range []string{"Kiramax", "kiramax-.*", "-x", "kira max", strings.Repeat("k", config.MaxAppLen+1)} {
+		path := filepath.Join(t.TempDir(), "boks.yml")
+		if err := os.WriteFile(path, []byte("app: a\nimage: x\nservers: [s]\ntag_prefix: \""+p+"\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(path); err == nil || !strings.Contains(err.Error(), "tag_prefix") {
+			t.Errorf("%q: %v", p, err)
+		}
 	}
 }
 
