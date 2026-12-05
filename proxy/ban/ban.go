@@ -57,18 +57,22 @@ var private = []netip.Prefix{
 // assetDest are the Sec-Fetch-Dest values of the subresources a page pulls in: a visitor's one page
 // is dozens of them, and they say nothing of a crawler walking pages. A client chooses what it claims,
 // so the rules of class api and those on paths count their requests whatever they claim, and the rules
-// of class all and page count the claim the app answered with a page (rendered).
+// of class all and page count the claim the app did not answer with a file.
 var assetDest = []string{"image", "video", "audio", "font", "style", "script"}
 
-// rendered says whether a response is a page the app rendered — HTML, or the RSC payload Next.js renders
-// a page into — and not the file a subresource is. A forged Sec-Fetch-Dest: image on /ru got the page
-// uncounted, the render and its Convex actions included (kopandante/todo#320). A real subresource answered
-// with a page is a broken image's 404 or a favicon a site serves from a route: 54 of them in 14 days
-// on hb-sites, at most 8 a minute from an address. A 304 carries no Content-Type and stays a file: a
-// visitor's cache revalidates thousands of images a day (Loki, hb-sites, 22.11–05.12.2026).
-func rendered(h http.Header) bool {
+// file says whether a response is the file a subresource is, and not a page the app rendered: a type
+// other than HTML or the RSC payload Next.js renders a page into, or a 304 of the visitor's cache, which
+// carries no type. A forged Sec-Fetch-Dest: image on /ru got the page uncounted, the render and its
+// Convex actions included (kopandante/todo#320); a request cut off before its answer — the client
+// gone, the upstream timed out — is no file either. A real subresource answered with a page is a
+// broken image's 404 or a favicon a site serves from a route: 54 of them in 14 days on hb-sites, at most
+// 8 a minute from an address (Loki, 22.11–05.12.2026).
+func file(status int, h http.Header) bool {
+	if status == http.StatusNotModified {
+		return true
+	}
 	t := strings.ToLower(h.Get("Content-Type"))
-	return strings.HasPrefix(t, "text/html") || strings.HasPrefix(t, "text/x-component")
+	return t != "" && !strings.HasPrefix(t, "text/html") && !strings.HasPrefix(t, "text/x-component")
 }
 
 // maxRules bounds the rules of a handler: a request's rules are a bit each of a uint64.
@@ -312,9 +316,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if claimed == 0 {
 		return next.ServeHTTP(w, r)
 	}
-	err := next.ServeHTTP(w, r)
-	if rendered(w.Header()) {
-		// Counted after it was served: a ban it starts refuses the address's next request.
+	if !h.store.claim(addr, h.rules, claimed, h.MaxTracked) {
+		return refuse(w, tooMany)
+	}
+	rec := caddyhttp.NewResponseRecorder(w, nil, nil)
+	err := next.ServeHTTP(rec, r)
+	h.store.answered(addr, h.rules, claimed)
+	if !file(rec.Status(), rec.Header()) {
+		// Counted once answered: a ban it starts refuses the address's next request.
 		h.count(r, addr, claimed)
 	}
 	return err

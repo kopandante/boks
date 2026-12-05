@@ -75,6 +75,10 @@ type counter struct {
 	rule  string
 	start time.Duration // the window's start, as an offset from the store's epoch
 	count int32
+	// pending are the address's requests claiming to be subresources that the app is still answering:
+	// held against the limit, so a storm of them in parallel passes no more than the limit, but banning
+	// no one — a visitor's page loads its images by the hundred (claim).
+	pending int32
 }
 
 func newStore(now func() time.Time) *store {
@@ -173,6 +177,64 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 		}
 	}
 	return verdict{outcome: passed}
+}
+
+// claim holds a request of a claiming to be a subresource, for the rules of bits, until its answer
+// tells whether it was one (answered, then hit if it was a page). It says false when a rule already
+// holds more than its limit, counted and held together: the request is refused, and neither counted
+// nor banned for — what bans is the pages the claims turn out to be. One claim past the limit is let
+// through, so the pages of a storm of claims take the count past the limit and ban. An address the
+// full store cannot track passes, as with hit.
+func (s *store) claim(a netip.Addr, rules []rule, bits uint64, maxTracked int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[a]
+	if e == nil {
+		if len(s.entries) >= maxTracked {
+			return true
+		}
+		e = &entry{}
+		s.entries[a] = e
+	}
+	at := s.now().Sub(s.epoch)
+	for i, r := range rules {
+		if bits&(1<<i) == 0 {
+			continue
+		}
+		c := e.counter(r)
+		if at-c.start >= r.window {
+			c.start, c.count = at, 0
+		}
+		if int(c.count)+int(c.pending) > r.limit {
+			s.release(e, rules, bits&(1<<i-1))
+			return false
+		}
+		c.pending++
+	}
+	return true
+}
+
+// answered ends the claim of a request of a for the rules of bits.
+func (s *store) answered(a netip.Addr, rules []rule, bits uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[a]; e != nil {
+		s.release(e, rules, bits)
+	}
+}
+
+// release takes a claim of the rules of bits off e; a counter swept meanwhile has none to take.
+func (s *store) release(e *entry, rules []rule, bits uint64) {
+	for i, r := range rules {
+		if bits&(1<<i) == 0 {
+			continue
+		}
+		for j := range e.counters {
+			if c := &e.counters[j]; c.rule == r.name && c.pending > 0 {
+				c.pending--
+			}
+		}
+	}
 }
 
 // counter is e's count for r, a new one when e has none of r's name. A rule of that name whose limit
