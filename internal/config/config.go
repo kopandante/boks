@@ -277,10 +277,15 @@ type Cert struct {
 
 // Config is the parsed boks.yml of one app.
 type Config struct {
-	Cert    *Cert    `yaml:"cert"`
-	App     string   `yaml:"app"`
-	Image   string   `yaml:"image"`
-	Servers []string `yaml:"servers"`
+	Cert  *Cert  `yaml:"cert"`
+	App   string `yaml:"app"`
+	Image string `yaml:"image"`
+	// ImageDigest is the digest boks.yml pins the image to — `image: postgres@sha256:<64 hex>` — split
+	// off Image, which keeps the repository alone as every other use of it expects. With it set a deploy
+	// runs only that image, whatever the tag it is given says (deploy.PinnedTag): a database's volume is
+	// built under its image's glibc, and a tag such as `18` moves on Docker Hub (kopandante/todo#395).
+	ImageDigest string   `yaml:"-"`
+	Servers     []string `yaml:"servers"`
 	// Network is read only to refuse it: every app now has its own network, AppNetwork. A key that
 	// went on being accepted would keep meaning something it no longer does. A node rather than a
 	// string, because only a node tells a key written with no value (`network:`) from no key at all.
@@ -648,6 +653,8 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+var imageDigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
 func (c *Config) validate() error {
 	if !nameRe.MatchString(c.App) {
 		return fmt.Errorf("app: %q must match %s", c.App, nameRe)
@@ -668,6 +675,13 @@ func (c *Config) validate() error {
 	}
 	if c.Image == "" {
 		return fmt.Errorf("image is required")
+	}
+	if repo, digest, pinned := strings.Cut(c.Image, "@"); pinned {
+		// The tag is the argument of `boks deploy`; one written here too would be a second, silent one.
+		if repo == "" || strings.Contains(path.Base(repo), ":") || !imageDigestRe.MatchString(digest) {
+			return fmt.Errorf("image: %q — pin it as <repository>@sha256:<64 hex digits>; the tag is given to `boks deploy`", c.Image)
+		}
+		c.Image, c.ImageDigest = repo, digest
 	}
 	// The prefix stands where an app's name would, so the tag, at most 128 characters with the commit,
 	// has the same room as the app's own.

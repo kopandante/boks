@@ -74,7 +74,27 @@ func lockPath(app string) string {
 	return "/tmp/boks-" + app + ".lock"
 }
 
+// PinnedTag is the tag a deploy runs when boks.yml pins its image by digest: the tag given, with that
+// digest after it, so docker pulls those bytes and no others. A tag naming another digest is refused.
+func PinnedTag(cfg *config.Config, tag string) (string, error) {
+	if cfg.ImageDigest == "" {
+		return tag, nil
+	}
+	if _, digest, ok := strings.Cut(tag, "@"); ok {
+		if digest != cfg.ImageDigest {
+			return "", fmt.Errorf("tag %s names %s, and boks.yml pins %s@%s: deploy that image, or change the pin in boks.yml first",
+				tag, digest, cfg.Image, cfg.ImageDigest)
+		}
+		return tag, nil
+	}
+	return tag + "@" + cfg.ImageDigest, nil
+}
+
 func Run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, tag string, o Options) error {
+	tag, err := PinnedTag(cfg, tag)
+	if err != nil {
+		return err
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
