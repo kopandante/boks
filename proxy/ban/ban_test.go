@@ -628,6 +628,56 @@ func TestAParallelStormOfForgedSubresourcesIsHeldToTheLimit(t *testing.T) {
 	}
 }
 
+// A sweep in the middle of a storm keeps the counters with claims held: the storm's second wave, past
+// the window, finds the first still at the app and reaches it no further than the limit and one past it
+// (review of boks#207 at 65ec1b2: after the sweep, 8 at the app with the limit 3).
+func TestASweepInAStormKeepsItsClaims(t *testing.T) {
+	c := fixture(t)
+	h, _ := provisioned(t, rules) // pages 3/1m, the shortest window a minute
+	const ip = "198.51.100.33"
+	release := make(chan struct{})
+	var reached atomic.Int32
+	slow := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	var wg sync.WaitGroup
+	var refused atomic.Int32
+	wave := func(n int) {
+		for range n {
+			wg.Go(func() {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, request(ip, "/ru", "Sec-Fetch-Dest", "image"), slow)
+				if w.Code == 403 {
+					refused.Add(1)
+				}
+			})
+		}
+	}
+	settled := func(n int32) {
+		for deadline := time.Now().Add(5 * time.Second); refused.Load()+reached.Load() < n; {
+			if time.Now().After(deadline) {
+				t.Fatalf("requests did not settle: %d at the app, %d refused", reached.Load(), refused.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	wave(10)
+	settled(10)
+	c.add(2 * time.Minute)
+	serve(t, h, request("198.51.100.34", "/")) // another address's request sweeps
+	wave(10)
+	settled(20)
+	if n := reached.Load(); n != 4 {
+		t.Errorf("want the limit and one past it at the app through the sweep, got %d", n)
+	}
+	close(release)
+	wg.Wait()
+}
+
 // A request cut off before its answer — no status, no type: the client gone or the upstream timed out —
 // is counted as the page it asked for (review of boks#207: 20 of them reached the app uncounted).
 func TestACutOffClaimCounts(t *testing.T) {

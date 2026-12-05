@@ -270,14 +270,16 @@ func shortest(rules []rule) time.Duration {
 	return d
 }
 
-// sweep removes the counts whose window passed or whose rule rules no longer hold, and the entries
-// left with no count and no ban.
+// sweep removes the counts whose window passed or whose rule rules no longer hold, unless claims are
+// held on them, and the entries left with no count and no ban.
 func (s *store) sweep(now time.Time, rules []rule) {
 	s.swept = now
 	for a, e := range s.entries {
 		kept := e.counters[:0]
 		for _, c := range e.counters {
-			if w, ok := window(rules, c); ok && now.Sub(s.epoch)-c.start < w {
+			// A counter with claims held is kept past its window: its claims are still at the app, and
+			// a new counter would let a storm in parallel past the limit again.
+			if w, ok := window(rules, c); ok && now.Sub(s.epoch)-c.start < w || c.pending > 0 {
 				kept = append(kept, c)
 			}
 		}

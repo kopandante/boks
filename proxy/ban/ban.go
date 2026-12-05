@@ -68,6 +68,14 @@ var assetDest = []string{"image", "video", "audio", "font", "style", "script"}
 // gone, the upstream timed out — is no file either. A real subresource answered with a page is a
 // broken image's 404 or a favicon a site serves from a route: 54 of them in 14 days on hb-sites, at most
 // 8 a minute from an address (Loki, 22.11–05.12.2026).
+func file(status int, h http.Header) bool {
+	if status == http.StatusNotModified {
+		return true
+	}
+	t := strings.ToLower(h.Get("Content-Type"))
+	return t != "" && !strings.HasPrefix(t, "text/html") && !strings.HasPrefix(t, "text/x-component")
+}
+
 // rendered says whether the app may have rendered a page for a claimed subresource: it answered with
 // no file, or was cut off before it answered. An app Caddy could not reach — down, restarting in a
 // deploy — rendered nothing, and the images of a page reloaded meanwhile ban no one.
@@ -78,14 +86,6 @@ func rendered(rec caddyhttp.ResponseRecorder, err error) bool {
 	var dial reverseproxy.DialError
 	var he caddyhttp.HandlerError
 	return !errors.As(err, &dial) && !(errors.As(err, &he) && he.StatusCode == http.StatusServiceUnavailable)
-}
-
-func file(status int, h http.Header) bool {
-	if status == http.StatusNotModified {
-		return true
-	}
-	t := strings.ToLower(h.Get("Content-Type"))
-	return t != "" && !strings.HasPrefix(t, "text/html") && !strings.HasPrefix(t, "text/x-component")
 }
 
 // maxRules bounds the rules of a handler: a request's rules are a bit each of a uint64.
@@ -279,7 +279,7 @@ func (h *Handler) Validate() error {
 // ServeHTTP answers 403 to a denied address and to a banned one, and passes everything else on,
 // counting what counts. A denied address is refused first, whatever it asks for and wherever it is: an
 // exempt range, a private one and the heuristics give way to the deny, and its requests count toward
-// nothing; boks's ban route lets it past the policy's allows too. A request no rule counts for what it asks for — /_next/, a subresource, an exempt path — is still
+// nothing; boks's ban route lets it past the policy's allows too. A request no rule counts for what it asks for — /_next/, a subresource answered with a file, an exempt path — is still
 // refused to a banned address: the ban keeps the address from every app, its images and Next.js's
 // image optimizer included. An address in an exempt range is neither counted nor refused, so adding
 // a banned address's range to exempt_ranges lifts its ban with the next apply — and its fingerprint's
