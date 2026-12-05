@@ -276,3 +276,62 @@ func freePort(t *testing.T) int {
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port
 }
+
+// Through Caddy itself, with the log boks's config gives every server (internal/proxy accessLog,
+// kopandante/todo#471): a request with keys in its headers leaves an entry in the access log that holds
+// none of them, and keeps the headers that carry no key.
+func TestAccessLogKeepsNoKey(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer upstream.Close()
+	var logging map[string]any
+	b, err := os.ReadFile(filepath.Join("testdata", "accesslog", "logging.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(b, &logging); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(t.TempDir(), "access.log")
+	logging["logs"].(map[string]any)["default"].(map[string]any)["writer"] = map[string]any{"output": "file", "filename": logFile}
+	port := freePort(t)
+	cfg, _ := json.Marshal(map[string]any{
+		"admin":   map[string]any{"disabled": true},
+		"logging": logging,
+		"apps": map[string]any{"http": map[string]any{"servers": map[string]any{"s": map[string]any{
+			"listen": []string{fmt.Sprintf("127.0.0.1:%d", port)}, "logs": map[string]any{},
+			"routes": []any{map[string]any{"handle": []any{map[string]any{"handler": "reverse_proxy",
+				"upstreams": []any{map[string]any{"dial": strings.TrimPrefix(upstream.URL, "http://")}}}}}},
+		}}}},
+	})
+	if err := caddy.Load(cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]string{"X-Cars-Key": "cars-key-0451", "x-admin-key": "admin-key-0452", "Authorization": "Bearer bearer-0453",
+		"Cookie": "x-api-token=cookie-0454", "X-Api-Token": "token-0455"}
+	req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/api/cars", port), nil)
+	for k, v := range keys {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("User-Agent", "kept-agent")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if err := caddy.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(log), `"uri":"/api/cars"`) || !strings.Contains(string(log), "kept-agent") {
+		t.Fatalf("no entry of the request with its User-Agent in the access log:\n%s", log)
+	}
+	for k, v := range keys {
+		if i := strings.Index(v, "-04"); strings.Contains(string(log), v[i:]) {
+			t.Errorf("%s is in the access log:\n%s", k, log)
+		}
+	}
+}
