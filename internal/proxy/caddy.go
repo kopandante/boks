@@ -391,16 +391,18 @@ func policyGate(p Policy) ([]gateHandler, error) {
 }
 
 // canonicalHost is a Host that Caddy routes by the name the app sees too: printable ASCII without a
-// colon, or an IPv6 literal, then a port of digits if any. Caddy routes `host:` and `host:abc` as host,
+// colon or a bracket, or an IPv6 literal — a colon inside the brackets, since Caddy takes the brackets off
+// before it matches and `[bad.de]` would be routed as bad.de — then a port of digits if any. Caddy routes `host:` and `host:abc` as host,
 // and by HTTP/2 `ſ` as `s` and the Kelvin sign as `k` (strings.EqualFold), while Go rewrites a name
 // that is not ASCII to punycode before the app: an app that decides by Host — a stand's password on
 // its -dev host — took the request for another host's (boks#198). Labels `xn--` stay: a route may name
 // one (chatwoot.xn--80aqxgn.com on hb-sites).
-const canonicalHost = `^(?:\[[0-9A-Fa-f:.]+\]|[\x21-\x39\x3b-\x5a\x5c\x5e-\x7e]*)(?::[0-9]+)?$`
+const canonicalHost = `^(?:\[[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*\]|[\x21-\x39\x3b-\x5a\x5c\x5e-\x7e]*)(?::[0-9]+)?$`
 
 // oddHostRoute answers 400 to a request whose Host is not canonicalHost, before the policy and the
-// routes: no app gets a request routed by a name other than the one it is handed. In the access log of
-// hb-sites over 14 days to 05.12 it took nothing but the 15 probes of the review that found it.
+// routes: no app gets a request routed by a name other than the one it is handed. In the access logs of
+// every node over 14 days to 05.12 it took nothing but the 15 probes of the review that found it. A
+// request with no Host at all (HTTP/1.0) gets the 400 too, where it got the 404.
 func oddHostRoute() caddyRoute {
 	return caddyRoute{Match: []match{{Not: []match{{HeaderRegexp: map[string]regexpMatch{"Host": {Pattern: canonicalHost}}}}}},
 		Handle: []handler{{Handler: "static_response", StatusCode: 400}}, Terminal: true}

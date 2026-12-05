@@ -132,9 +132,9 @@ func decoded(t *testing.T, b []byte) map[string]any {
 	return m
 }
 
-// dig is the value at keys. A server's routes come without the 400 of an odd Host, which is first in
-// every one of them: the tests of the routes after it count from the policy (TestOddHostIsRefusedFirst
-// has it).
+// dig is the value at keys. A server's routes come without their first, the 400 of an odd Host: the
+// tests of the routes after it count from the policy (TestOddHostIsRefusedFirst has it). Only the first
+// is dropped, so the route anywhere else still shows.
 func dig(m any, keys ...string) any {
 	for _, k := range keys {
 		mm, ok := m.(map[string]any)
@@ -148,13 +148,12 @@ func dig(m any, keys ...string) any {
 		b, _ := json.Marshal(oddHostRoute())
 		json.Unmarshal(b, &v)
 		odd, _ := json.Marshal(v) // keys sorted, as a decoded route's are
-		var kept []any
-		for _, r := range routes {
-			if b, _ := json.Marshal(r); string(b) != string(odd) {
-				kept = append(kept, r)
+		if len(routes) > 0 {
+			if b, _ := json.Marshal(routes[0]); string(b) == string(odd) {
+				return routes[1:]
 			}
 		}
-		return kept
+		return routes
 	}
 	return m
 }

@@ -55,7 +55,7 @@ func TestOddHostIsRefusedFirst(t *testing.T) {
 	}
 	for _, h := range []string{"reports-dev.kopanda.win:", "reports-dev.kopanda.win:abc", "reports-dev.kopanda.win:44a",
 		"reportſ-dev.kopanda.win", "reports-dev.Kopanda.win", "отчёты.рф", "a b", "a\tb", "a:1:2", "[2001:db8::1]:",
-		"[evil]", "a]b", "[::1", "a.b:443/x\n"} {
+		"[evil]", "a]b", "[::1", "a.b:443/x\n", "[bad.de]", "[bad.de]:443", "[152.70.59.137]", "[152.70.59.137]:80", "[cafe]"} {
 		if re.MatchString(h) {
 			t.Errorf("%q passed", h)
 		}
