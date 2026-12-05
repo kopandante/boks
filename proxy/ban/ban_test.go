@@ -3,8 +3,10 @@ package ban
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -680,6 +683,142 @@ func TestManyImagesAtOnceBanNoOne(t *testing.T) {
 	for i := range 3 {
 		if code := serve(t, h, request(ip, "/en/encar/1")); code != 200 {
 			t.Fatalf("page %d after the images: want it served, got %d", i, code)
+		}
+	}
+}
+
+// held are the claims a holds: name → count, the rules with none left out.
+func (s *store) held(a string) map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]int{}
+	if e := s.entries[netip.MustParseAddr(a)]; e != nil {
+		for _, c := range e.counters {
+			if c.pending > 0 {
+				out[c.rule] = int(c.pending)
+			}
+		}
+	}
+	return out
+}
+
+// A download the client cut off makes Caddy panic with http.ErrAbortHandler: the claim is settled all
+// the same, and the address's next images pass (review of boks#207 at e8c42fa: claims held for good).
+func TestACutOffDownloadSettlesItsClaim(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules)
+	const ip = "198.51.100.40"
+	abort := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Content-Type", "image/webp")
+		w.WriteHeader(http.StatusOK)
+		panic(http.ErrAbortHandler)
+	})
+	for i := range 6 {
+		func() {
+			defer func() {
+				if p := recover(); p != http.ErrAbortHandler {
+					t.Errorf("download %d: want it at the app and Caddy's abort through, got %v", i, p)
+				}
+			}()
+			h.ServeHTTP(httptest.NewRecorder(), request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), abort)
+		}()
+	}
+	if got := shared.held(ip); len(got) != 0 {
+		t.Errorf("want no claim held, got %v", got)
+	}
+	if got := shared.counters(ip); len(got) != 0 {
+		t.Errorf("want nothing counted for a file cut off, got %v", got)
+	}
+	if code := serve(t, h, request(ip, "/img/2.webp", "Sec-Fetch-Dest", "image")); code != 200 {
+		t.Errorf("the next image: %d", code)
+	}
+}
+
+// An app Caddy cannot reach — restarting in a deploy, down after an OOM — rendered nothing: the images
+// of pages reloaded meanwhile count for nothing and ban no one (review of boks#207 at e8c42fa: five
+// images at 502 banned). reverse_proxy's transport says so to a closed port; with no upstream up, 503.
+func TestAnAppUnreachableCountsNothing(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules)
+	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
+	t.Cleanup(cancel)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := ln.Addr().String()
+	ln.Close()
+	// reverse_proxy's transport to a closed port, and the 502 reverse_proxy makes of its error.
+	tr := &reverseproxy.HTTPTransport{}
+	if err := tr.Provision(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, dialErr := tr.RoundTrip(httptest.NewRequest(http.MethodGet, "http://"+closed+"/", nil))
+	if !errors.As(dialErr, new(reverseproxy.DialError)) {
+		t.Fatalf("want the transport's DialError, got %T %v", dialErr, dialErr)
+	}
+	proxy := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		return caddyhttp.Error(http.StatusBadGateway, dialErr)
+	})
+	const ip = "198.51.100.41"
+	for range 10 {
+		h.ServeHTTP(httptest.NewRecorder(), request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), proxy)
+	}
+	down := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("no upstreams available"))
+	})
+	for range 10 {
+		h.ServeHTTP(httptest.NewRecorder(), request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), down)
+	}
+	if got := shared.counters(ip); len(got) != 0 {
+		t.Errorf("want nothing counted, got %v", got)
+	}
+	if code := serve(t, h, request(ip, "/en/encar/1")); code != 200 {
+		t.Errorf("a page after the app is back: %d", code)
+	}
+}
+
+// An office behind one address with its pages at the limit still gets its images: claims are a budget
+// of their own, apart from the count (review of boks#207 at e8c42fa).
+func TestImagesPassAnAddressWithPagesAtTheLimit(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules) // pages 3/1m
+	const ip = "198.51.100.42"
+	for i := range 3 {
+		if code := serve(t, h, request(ip, fmt.Sprintf("/en/encar/%d", i))); code != 200 {
+			t.Fatalf("page %d: %d", i, code)
+		}
+	}
+	release := make(chan struct{})
+	var reached atomic.Int32
+	slow := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "image/webp")
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	var wg sync.WaitGroup
+	codes := make(chan int, 3)
+	for range 3 {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), slow)
+			codes <- w.Code
+		})
+	}
+	for deadline := time.Now().Add(5 * time.Second); reached.Load() < 3; {
+		if time.Now().After(deadline) {
+			t.Fatalf("images at the app: %d of 3, refused: %d", reached.Load(), len(codes))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	wg.Wait()
+	close(codes)
+	for c := range codes {
+		if c != 200 {
+			t.Errorf("an image: %d", c)
 		}
 	}
 }

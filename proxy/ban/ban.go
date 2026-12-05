@@ -27,6 +27,7 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
 	"go.uber.org/zap"
 )
 
@@ -67,6 +68,18 @@ var assetDest = []string{"image", "video", "audio", "font", "style", "script"}
 // gone, the upstream timed out — is no file either. A real subresource answered with a page is a
 // broken image's 404 or a favicon a site serves from a route: 54 of them in 14 days on hb-sites, at most
 // 8 a minute from an address (Loki, 22.11–05.12.2026).
+// rendered says whether the app may have rendered a page for a claimed subresource: it answered with
+// no file, or was cut off before it answered. An app Caddy could not reach — down, restarting in a
+// deploy — rendered nothing, and the images of a page reloaded meanwhile ban no one.
+func rendered(rec caddyhttp.ResponseRecorder, err error) bool {
+	if rec.Status() != 0 {
+		return !file(rec.Status(), rec.Header())
+	}
+	var dial reverseproxy.DialError
+	var he caddyhttp.HandlerError
+	return !errors.As(err, &dial) && !(errors.As(err, &he) && he.StatusCode == http.StatusServiceUnavailable)
+}
+
 func file(status int, h http.Header) bool {
 	if status == http.StatusNotModified {
 		return true
@@ -274,7 +287,7 @@ func (h *Handler) Validate() error {
 // flagged, nor refused: its address's other requests are, and its ban still holds for them. With the heuristics on, a request with the strong sign goes to its fingerprint's cluster first,
 // and in mode ban a banned fingerprint's flagged requests get 403 from any address. ACME's challenge
 // never gets here: Caddy answers it before any route, and boks's ban route leaves it out by its matcher.
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) (err error) {
 	addr, ok := clientAddr(r)
 	if !ok {
 		return next.ServeHTTP(w, r)
@@ -320,19 +333,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 		return refuse(w, tooMany)
 	}
 	rec := caddyhttp.NewResponseRecorder(w, nil, nil)
-	err := next.ServeHTTP(rec, r)
-	h.store.answered(addr, h.rules, claimed)
-	if !file(rec.Status(), rec.Header()) {
-		// Counted once answered: a ban it starts refuses the address's next request.
-		h.count(r, addr, claimed)
-	}
-	return err
+	// Deferred: a client that cuts a download off makes Caddy panic with http.ErrAbortHandler, and the
+	// claim is settled all the same.
+	defer func() { h.settle(r, addr, claimed, rendered(rec, err)) }()
+	return next.ServeHTTP(rec, r)
+}
+
+// settle ends a claim, counting the request when it was a page, and writes a ban it starts.
+func (h *Handler) settle(r *http.Request, addr netip.Addr, claimed uint64, page bool) {
+	v := h.store.settle(addr, h.rules, claimed, page, time.Duration(h.Duration), h.MaxTracked)
+	h.journal(r, addr, v)
 }
 
 // count counts r of addr toward the rules of counts, writes what the journal is to have of it, and says
 // whether addr is banned.
 func (h *Handler) count(r *http.Request, addr netip.Addr, counts uint64) bool {
-	switch v := h.store.hit(addr, h.rules, counts, time.Duration(h.Duration), h.MaxTracked); v.outcome {
+	return h.journal(r, addr, h.store.hit(addr, h.rules, counts, time.Duration(h.Duration), h.MaxTracked))
+}
+
+// journal writes what the journal is to have of a hit's verdict, and says whether addr is banned.
+func (h *Handler) journal(r *http.Request, addr netip.Addr, v verdict) bool {
+	switch v.outcome {
 	case banned:
 		return true
 	case newlyBanned:

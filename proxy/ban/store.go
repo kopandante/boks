@@ -105,9 +105,13 @@ type verdict struct {
 
 // hit counts one request of a toward each of rules that counts it — bit i of counts for rules[i] —
 // and says what to do with it. A request no rule counts only asks whether a is banned.
-func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) (v verdict) {
+func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) verdict {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.hitLocked(a, rules, counts, duration, maxTracked)
+}
+
+func (s *store) hitLocked(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) (v verdict) {
 	passed := pass
 	// The traps' warning is owed until a verdict carries it: a rule's ban of the same request would lose it.
 	defer func() {
@@ -180,11 +184,12 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 }
 
 // claim holds a request of a claiming to be a subresource, for the rules of bits, until its answer
-// tells whether it was one (answered, then hit if it was a page). It says false when a rule already
-// holds more than its limit, counted and held together: the request is refused, and neither counted
-// nor banned for — what bans is the pages the claims turn out to be. One claim past the limit is let
-// through, so the pages of a storm of claims take the count past the limit and ban. An address the
-// full store cannot track passes, as with hit.
+// tells whether it was one (settle). It says false when more than a rule's limit of such requests are
+// already held: the request is refused, and neither counted nor banned for. So a storm of them in
+// parallel reaches the app no more than the limit and one past it at a time, and the pages they turn out
+// to be take the count past the limit and ban. The held are their own budget, apart from the count: an
+// office behind one address with its pages near the limit still gets its images. An address the full
+// store cannot track passes, as with hit.
 func (s *store) claim(a netip.Addr, rules []rule, bits uint64, maxTracked int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -196,16 +201,12 @@ func (s *store) claim(a netip.Addr, rules []rule, bits uint64, maxTracked int) b
 		e = &entry{}
 		s.entries[a] = e
 	}
-	at := s.now().Sub(s.epoch)
 	for i, r := range rules {
 		if bits&(1<<i) == 0 {
 			continue
 		}
 		c := e.counter(r)
-		if at-c.start >= r.window {
-			c.start, c.count = at, 0
-		}
-		if int(c.count)+int(c.pending) > r.limit {
+		if int(c.pending) > r.limit {
 			s.release(e, rules, bits&(1<<i-1))
 			return false
 		}
@@ -214,13 +215,18 @@ func (s *store) claim(a netip.Addr, rules []rule, bits uint64, maxTracked int) b
 	return true
 }
 
-// answered ends the claim of a request of a for the rules of bits.
-func (s *store) answered(a netip.Addr, rules []rule, bits uint64) {
+// settle ends the claim of a request of a for the rules of bits and, when it was a page, counts it as
+// hit does — under the one lock, so no claim slips between.
+func (s *store) settle(a netip.Addr, rules []rule, bits uint64, page bool, duration time.Duration, maxTracked int) verdict {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.entries[a]; e != nil {
 		s.release(e, rules, bits)
 	}
+	if !page {
+		return verdict{outcome: pass}
+	}
+	return s.hitLocked(a, rules, bits, duration, maxTracked)
 }
 
 // release takes a claim of the rules of bits off e; a counter swept meanwhile has none to take.
