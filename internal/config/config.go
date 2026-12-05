@@ -669,8 +669,10 @@ func (c *Config) validate() error {
 	if c.Image == "" {
 		return fmt.Errorf("image is required")
 	}
-	if c.TagPrefix != "" && !nameRe.MatchString(c.TagPrefix) {
-		return fmt.Errorf("tag_prefix: %q must match %s", c.TagPrefix, nameRe)
+	// The prefix stands where an app's name would, so the tag, at most 128 characters with the commit,
+	// has the same room as the app's own.
+	if c.TagPrefix != "" && (!nameRe.MatchString(c.TagPrefix) || len(c.TagPrefix) > MaxAppLen) {
+		return fmt.Errorf("tag_prefix: %q must match %s and be at most %d characters, as an app's name", c.TagPrefix, nameRe, MaxAppLen)
 	}
 	if len(c.Servers) == 0 {
 		return fmt.Errorf("servers: at least one is required")

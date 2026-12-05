@@ -183,7 +183,7 @@ func TestDeployHookTakesOnlyTheAppsTags(t *testing.T) {
 
 // tag_prefix is a name, as the app's is.
 func TestTagPrefixIsAName(t *testing.T) {
-	for _, p := range []string{"Kiramax", "kiramax-.*", "-x", "kira max"} {
+	for _, p := range []string{"Kiramax", "kiramax-.*", "-x", "kira max", strings.Repeat("k", config.MaxAppLen+1)} {
 		path := filepath.Join(t.TempDir(), "boks.yml")
 		if err := os.WriteFile(path, []byte("app: a\nimage: x\nservers: [s]\ntag_prefix: \""+p+"\"\n"), 0o600); err != nil {
 			t.Fatal(err)
