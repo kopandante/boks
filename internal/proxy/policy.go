@@ -75,7 +75,7 @@ type Ban struct {
 	// Heuristics are nil when off.
 	Heuristics *BanHeuristics `json:"heuristics,omitempty"`
 	// ExemptPaths are patterns on the cleaned path never counted, beside the handler's own: /_next/ and,
-	// for the rules of class all and page, a page's subresources by Sec-Fetch-Dest. ACME's challenge
+	// for the rules of class all and page, a page's subresources by Sec-Fetch-Dest answered with a file. ACME's challenge
 	// the ban route leaves out by its matcher.
 	ExemptPaths []string `json:"exempt_paths,omitempty"`
 	// ExemptRanges are CIDR ranges never counted, beside loopback and the private networks.

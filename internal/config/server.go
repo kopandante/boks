@@ -200,7 +200,7 @@ func (r RangeSet) RangePrefixes() []string {
 // Window — on all the server's hosts together — gets 403 for Duration. Not counted by any rule:
 // loopback and the private networks, what bots.allow lets through, Next.js's /_next/, ACME's
 // challenge, and ExemptPaths and ExemptRanges; a page's images, media, fonts, styles and scripts by
-// Sec-Fetch-Dest are left out of the rules of class all and page only.
+// Sec-Fetch-Dest are left out of the rules of class all and page only, when the app answers them with a file.
 type Ban struct {
 	// Limit and Window are the ban written before rules: one rule, default, of class all. They go
 	// without Rules; 300 and 1m when neither they nor Rules are given. validate turns them into that
