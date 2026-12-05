@@ -294,6 +294,10 @@ func deployHook(ctx context.Context, app string, out io.Writer) error {
 	if cfg.App != app {
 		return fmt.Errorf("deploy-hook: the boks.yml of %s names the app %s", app, cfg.App)
 	}
+	// The app's key deploys the app's images alone, though the registry holds other apps' too (boks#181).
+	if want := cfg.HookTag(); !want.MatchString(tag) {
+		return fmt.Errorf("deploy-hook: %s deploys only tags %s (tag_prefix of its boks.yml); got %q", app, want, tag)
+	}
 	if len(cfg.Files) > 0 || cfg.Cert != nil {
 		return fmt.Errorf("deploy-hook: files and cert are not kept on the server yet")
 	}

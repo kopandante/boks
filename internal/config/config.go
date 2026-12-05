@@ -348,6 +348,11 @@ type Config struct {
 	// Listen publishes ports of the container on private addresses of the host, for clients on other
 	// servers; none by default, so the proxy's 80 and 443 stay the only ports open on the host.
 	Listen []Listen `yaml:"listen"`
+	// TagPrefix is what the tags the app's deploy key may deploy start with: deploy-hook takes from the
+	// key only `<tag_prefix>-<commit>`, the commit 7 to 40 hex digits (boks#181). Empty means the app's
+	// name. It is set where the app runs another's image — kiramax-premium the image of kiramax — since
+	// sites share one registry, and a key that could send any tag could put any of its images on the app.
+	TagPrefix string `yaml:"tag_prefix"`
 	// Attach overrides Networks with what a recorded release joined; never read from boks.yml.
 	Attach []Network `yaml:"-"`
 	Dir    string    `yaml:"-"`
@@ -663,6 +668,9 @@ func (c *Config) validate() error {
 	}
 	if c.Image == "" {
 		return fmt.Errorf("image is required")
+	}
+	if c.TagPrefix != "" && !nameRe.MatchString(c.TagPrefix) {
+		return fmt.Errorf("tag_prefix: %q must match %s", c.TagPrefix, nameRe)
 	}
 	if len(c.Servers) == 0 {
 		return fmt.Errorf("servers: at least one is required")
@@ -1200,6 +1208,17 @@ func (c *Config) resolve(p string) string {
 		return p
 	}
 	return filepath.Join(c.Dir, p)
+}
+
+// HookTag is the one form of tag the app's deploy key may send deploy-hook: TagPrefix, or the app's
+// name, then a dash and the commit in hex. Hex digits and no dash after the prefix, so that one app's
+// prefix that begins another's name (bravo-china, bravo-china-dev) does not take the other's tags.
+func (c *Config) HookTag() *regexp.Regexp {
+	prefix := c.TagPrefix
+	if prefix == "" {
+		prefix = c.App
+	}
+	return regexp.MustCompile(`^` + regexp.QuoteMeta(prefix) + `-[0-9a-f]{7,40}$`)
 }
 
 // ValidAppName says whether name is one an app may have: what `app:` takes.
