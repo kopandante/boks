@@ -1,9 +1,11 @@
 package ban
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -79,12 +81,12 @@ func TestWhatATrapSpares(t *testing.T) {
 		{"Mediapartners from Google's special ranges", request("108.177.2.2", "/.env", "User-Agent", mediaBot), "search crawler by range", true},
 		{"bingbot from Bing's ranges", request("157.55.39.20", "/.env", "User-Agent", bingbot), "search crawler by range", true},
 		{"two robots' names from Bing's ranges", request("157.55.39.21", "/.env", "User-Agent", "Mozilla/5.0 (compatible; Googlebot/2.1; bingbot/2.0)"), "search crawler by range", true},
-		{"YandexBot by its name", request("198.51.100.1", "/.env", "User-Agent", "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)"), "search crawler by name", true},
-		{"Yeti by its name", request("198.51.100.1", "/.env", "User-Agent", "Mozilla/5.0 (compatible; Yeti/1.1; +https://naver.me/spd)"), "search crawler by name", true},
-		{"Daumoa by its name", request("198.51.100.1", "/.env", "User-Agent", "Mozilla/5.0 (compatible; Daum/4.1) Daumoa"), "search crawler by name", true},
-		{"DuckDuckBot by its name", request("198.51.100.1", "/.env", "User-Agent", "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)"), "search crawler by name", true},
-		{"Applebot by its name", request("198.51.100.1", "/.env", "User-Agent", "Mozilla/5.0 (Macintosh) Applebot/0.1"), "search crawler by name", true},
-		{"Baiduspider by its name", request("198.51.100.1", "/.env", "User-Agent", "Mozilla/5.0 (compatible; Baiduspider/2.0)"), "search crawler by name", true},
+		{"YandexBot by Yandex's DNS", request("192.0.2.10", "/.env", "User-Agent", "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)"), "search crawler by dns", true},
+		{"Yeti by Naver's DNS", request("192.0.2.11", "/.env", "User-Agent", "Mozilla/5.0 (compatible; Yeti/1.1; +https://naver.me/spd)"), "search crawler by dns", true},
+		{"Baiduspider by Baidu's DNS", request("192.0.2.12", "/.env", "User-Agent", "Mozilla/5.0 (compatible; Baiduspider/2.0)"), "search crawler by dns", true},
+		{"Applebot by Apple's DNS", request("192.0.2.13", "/.env", "User-Agent", "Mozilla/5.0 (Macintosh) Applebot/0.1"), "search crawler by dns", true},
+		{"Applebot from Apple's ranges", request("17.241.208.161", "/.env", "User-Agent", "Mozilla/5.0 (Macintosh) Applebot/0.1"), "search crawler by range", true},
+		{"DuckDuckBot from its ranges", request("104.43.54.127", "/.env", "User-Agent", "DuckDuckBot/1.1; (+http://duckduckgo.com/duckduckbot.html)"), "search crawler by range", true},
 		{"an exempt address", request("203.0.113.9", "/.env"), "-", false},
 		{"a private address", request("10.88.0.6", "/.env"), "-", false},
 	}
@@ -149,6 +151,17 @@ func TestWhatATrapBans(t *testing.T) {
 		{"Googlebot from elsewhere over IPv6", request("2001:db8::85", "/.env", "User-Agent", googlebot)},
 		{"bingbot from Google's ranges", request("192.178.4.7", "/.env", "User-Agent", bingbot)},
 		{"AdsBot from Googlebot's ranges", request("192.178.4.8", "/.env", "User-Agent", adsBot)},
+		// 45.45.237.39, 03.12 on hb-sites (boks#195): the names of robots whose owners publish no ranges.
+		{"Baiduspider from elsewhere", request("45.45.237.39", "/.env", "User-Agent", "Mozilla/5.0 (compatible; Baiduspider/2.0)")},
+		{"YandexBot from elsewhere", request("45.45.237.39", "/.env.backup", "User-Agent", "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)")},
+		{"YandexBot named outside Yandex", request("192.0.2.20", "/.env", "User-Agent", "YandexBot/3.0")},
+		{"YandexBot named under Yandex, resolving elsewhere", request("192.0.2.21", "/.env", "User-Agent", "YandexBot/3.0")},
+		{"YandexBot named fakeyandex.com", request("192.0.2.22", "/.env", "User-Agent", "YandexBot/3.0")},
+		{"Yeti from Yandex's robot", request("192.0.2.10", "/.env", "User-Agent", "Yeti/1.1")},
+		{"Daumoa, whose owner publishes nothing", request("198.51.100.1", "/.env", "User-Agent", "Mozilla/5.0 (compatible; Daum/4.1) Daumoa")},
+		{"DuckDuckBot from elsewhere", request("198.51.100.1", "/.env", "User-Agent", "DuckDuckBot/1.1")},
+		{"Applebot from elsewhere", request("198.51.100.1", "/.env", "User-Agent", "Applebot/0.1")},
+		{"Baiduspider, the resolver down", request("192.0.2.30", "/.env", "User-Agent", "Baiduspider/2.0")},
 	}
 	for _, c := range cases {
 		clock := fixture(t)
@@ -400,7 +413,8 @@ func TestValidateRefusesATrapWithoutPathsOrWithALimit(t *testing.T) {
 // Every robot's ranges file reads, holds its owner's list, and no two robots share a file.
 func TestCrawlerRanges(t *testing.T) {
 	ps := crawlerRanges()
-	for f, at := range map[string]string{"common-crawlers.json": "66.249.66.1", "special-crawlers.json": "108.177.2.1", "bingbot.json": "40.77.167.10"} {
+	for f, at := range map[string]string{"common-crawlers.json": "66.249.66.1", "special-crawlers.json": "108.177.2.1", "bingbot.json": "40.77.167.10",
+		"applebot.json": "17.241.208.161", "duckduckbot.json": "104.43.54.127"} {
 		if len(ps[f]) < 10 {
 			t.Errorf("%s: %d ranges", f, len(ps[f]))
 		}
@@ -414,5 +428,88 @@ func TestCrawlerRanges(t *testing.T) {
 			t.Errorf("%s is the file of two robots", c.file)
 		}
 		files[c.file] = true
+	}
+}
+
+// dnsCalls counts the reverse lookups fakeDNS answered.
+var dnsCalls int
+
+// fakeDNS answers the lookups of crawler from a table, and nothing else: no test asks a real resolver.
+// The answers kept from another test are gone.
+func fakeDNS(t *testing.T) {
+	t.Helper()
+	ptr := map[string][]string{
+		"192.0.2.10": {"spider-192-0-2-10.yandex.com."},
+		"192.0.2.11": {"crawl.192-0-2-11.web.naver.com."},
+		"192.0.2.12": {"baiduspider-192-0-2-12.crawl.baidu.com."},
+		"192.0.2.13": {"192-0-2-13.applebot.apple.com."},
+		"192.0.2.20": {"spider.yandex.com.evil.example."},
+		"192.0.2.21": {"spider-21.yandex.ru."},
+		"192.0.2.22": {"fakeyandex.com."},
+	}
+	a := map[string][]string{
+		"spider-192-0-2-10.yandex.com":           {"192.0.2.10"},
+		"crawl.192-0-2-11.web.naver.com":         {"192.0.2.11"},
+		"baiduspider-192-0-2-12.crawl.baidu.com": {"192.0.2.12"},
+		"192-0-2-13.applebot.apple.com":          {"192.0.2.13"},
+		"spider.yandex.com.evil.example":         {"192.0.2.20"},
+		"spider-21.yandex.ru":                    {"192.0.2.99"},
+		"fakeyandex.com":                         {"192.0.2.22"},
+	}
+	wasAddr, wasIP := lookupAddr, lookupIP
+	dnsCalls = 0
+	lookupAddr = func(ctx context.Context, addr string) ([]string, error) {
+		dnsCalls++
+		if addr == "192.0.2.30" {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if n, ok := ptr[addr]; ok {
+			return n, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: addr, IsNotFound: true}
+	}
+	lookupIP = func(_ context.Context, host string) ([]netip.Addr, error) {
+		var out []netip.Addr
+		for _, s := range a[host] {
+			out = append(out, netip.MustParseAddr(s))
+		}
+		if len(out) == 0 {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+		return out, nil
+	}
+	wasTimeout := dnsTimeout
+	dnsTimeout = 50 * time.Millisecond
+	dnsCache.Lock()
+	dnsCache.m = map[string]dnsAnswer{}
+	dnsCache.Unlock()
+	t.Cleanup(func() { lookupAddr, lookupIP, dnsTimeout = wasAddr, wasIP, wasTimeout })
+}
+
+// The DNS is asked only for the bait, and once for an address: a page asked by a robot's name and a
+// second bait from it ask nothing (boks#195).
+func TestCrawlerAsksTheDNSForTheBaitOnce(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, trapPolicy)
+	baidu := "Mozilla/5.0 (compatible; Baiduspider/2.0)"
+	for range 3 {
+		if code := serve(t, h, request("192.0.2.12", "/ru", "User-Agent", baidu)); code != 200 {
+			t.Fatalf("a page: %d", code)
+		}
+	}
+	if dnsCalls != 0 {
+		t.Errorf("a page asked the DNS %d times", dnsCalls)
+	}
+	for range 2 {
+		if code := serve(t, h, request("192.0.2.12", "/.env", "User-Agent", baidu)); code != 200 {
+			t.Errorf("the bait from Baidu's robot: %d", code)
+		}
+	}
+	if dnsCalls != 1 {
+		t.Errorf("two baits from one address asked the DNS %d times, want 1", dnsCalls)
+	}
+	if code := serve(t, h, request("45.45.237.39", "/.env", "User-Agent", baidu)); code != 403 || dnsCalls != 2 {
+		t.Errorf("a scanner by Baidu's name: %d, the DNS asked %d times", code, dnsCalls)
 	}
 }

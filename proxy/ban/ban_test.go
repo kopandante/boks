@@ -59,6 +59,7 @@ func fixture(t *testing.T) *clock {
 	prev := shared
 	shared = newStore(c.now)
 	t.Cleanup(func() { shared = prev })
+	fakeDNS(t)
 	return c
 }
 
