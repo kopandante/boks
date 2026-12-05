@@ -750,9 +750,21 @@ ban:
   Mediapartners, GoogleOther) и bingbot (BingPreview, msnbot, AdIdxBot) щадятся только с адреса из
   опубликованных диапазонов — `proxy/ban/crawlers/common-crawlers.json` (Googlebot и родня, та же копия, что у
   гейта), `special-crawlers.json` (AdsBot и Mediapartners — у Google свой список) и `bingbot.json` (bing.com/toolbox/bingbot.json), файлы в образе, без запросов DNS; назвавшийся ими сканер
-  с другого адреса банится (с образа ban12; ban11 щадит всех роботов по имени). YandexBot, Yeti (Naver), Daumoa, DuckDuckBot, Applebot, Baiduspider —
-  по имени: их диапазонов в образе нет, назвавшийся ими сканер уходит от ловушки (не от правил). Строка
-  info `trap spared` с `why: search crawler by range` или `by name`. Не считает ловушка и ссылку, которую
+  с другого адреса банится (с образа ban12; ban11 щадит всех роботов по имени). С образа ban14 (boks#195)
+  по одному имени не щадится никто: 03.12 сканер 45.45.237.39 назвался Baiduspider и YandexBot и ушёл от
+  ловушки. Applebot и DuckDuckBot тоже проверяются по опубликованным диапазонам: `applebot.json` и
+  `duckduckbot.json` лежат в образе. YandexBot (`yandex.ru/net/com`), Yeti (`naver.com`), Baiduspider
+  (`baidu.com/jp`) и Applebot вне диапазонов (`applebot.apple.com`) проверяются обратным DNS с прямым
+  подтверждением, как велят их владельцы: имя адреса лежит под доменом владельца и само разрешается в
+  тот же адрес. Как устроена проверка:
+  - DNS спрашивается только для запроса, который ловушка посчитала бы (путь-приманка), и только для
+    имени робота вне диапазонов;
+  - оба запроса укладываются в 2 с;
+  - ответ хранится на адрес: да — сутки, нет или сбой — час;
+  - упавший резолвер никого не щадит.
+
+  Daumoa проверить нечем, Daum ничего не публикует, поэтому он больше не щадится. Строка info
+  `trap spared` пишется с `why: search crawler by range` или `by dns`. Не считает ловушка и ссылку, которую
   человек открыл сам — из почты или мессенджера: `Sec-Fetch-Site: none`, `Sec-Fetch-Mode: navigate`,
   `Sec-Fetch-Dest: document`. Щадится только навигация верхнего уровня, а не любой запрос с Fetch Metadata:
   сканер на настоящем браузере, загружающий приманку как fetch, картинку или фрейм, по-прежнему банится;
