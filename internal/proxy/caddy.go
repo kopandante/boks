@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/hostname"
 	"github.com/kopandante/boks/internal/remote"
 )
@@ -856,7 +857,12 @@ func routeHandle(r Route) []handler {
 	if req.Set == nil {
 		req.Set = map[string][]string{}
 	}
-	req.Set["X-Forwarded-For"] = []string{"{http.vars.client_ip}"}
+	// X-Real-IP, CF-Connecting-IP and True-Client-IP are other names for the client that apps read
+	// before X-Forwarded-For, and Caddy passes the visitor's as written (#139). They get the same
+	// address; an app's port may not set them either (config).
+	for _, h := range config.ClientHeaders {
+		req.Set[h] = []string{"{http.vars.client_ip}"}
+	}
 	rp := handler{Handler: "reverse_proxy", Upstreams: []upstream{{Dial: r.Dial}}, StreamCloseDelay: streamCloseDelay,
 		Transport: &transport{Protocol: "http", ResponseHeaderTimeout: responseHeaderTimeout},
 		Headers:   &proxyHeaders{Request: req}}
