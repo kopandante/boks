@@ -1,0 +1,110 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+// redactedConfig is the config of demo's routes under a policy hiding prefixes, read back as Caddy
+// would take its logging.
+func redactedConfig(t *testing.T, prefixes ...string) (raw string, l *logging) {
+	t.Helper()
+	b, err := Config(Policy{Revision: 1, LogRedact: prefixes}, []Fragment{{App: "demo", Routes: web}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c struct {
+		Logging *logging `json:"logging"`
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		t.Fatal(err)
+	}
+	return string(b), c.Logging
+}
+
+// The access log hides the rest of a path under a prefix of log_redact — in the URI, the Referer and
+// a redirect's Location — and nothing else (boks#196): bravo-reports' sign-in link /auth/<token> left
+// the token in the log on every sign-in.
+func TestLogRedactHidesThePathsSecret(t *testing.T) {
+	_, l := redactedConfig(t, "/auth", "/share")
+	if l == nil {
+		t.Fatal("no logging in the config")
+	}
+	enc := l.Logs["default"].Encoder
+	if enc.Format != "filter" || enc.Wrap == nil || enc.Wrap.Format != "json" {
+		t.Fatalf("encoder %+v", enc)
+	}
+	for _, field := range []string{"request>uri", "request>headers>Referer", "resp_headers>Location"} {
+		f, ok := enc.Fields[field]
+		if !ok || f.Filter != "regexp" {
+			t.Fatalf("%s: %+v", field, f)
+		}
+		re := regexp.MustCompile(f.Regexp)
+		for in, want := range map[string]string{
+			"/auth/9f2c1e7b0a":        "/auth/" + Redacted,
+			"/auth/9f2c1e7b0a?next=/": "/auth/" + Redacted + "?next=/",
+			"/auth/9f2c/more":         "/auth/" + Redacted,
+			"/AUTH/9f2c1e7b0a":        "/AUTH/" + Redacted,
+			"/share/abc":              "/share/" + Redacted,
+			"https://reports-dev.kopanda.win/auth/9f2c1e7b0a": "https://reports-dev.kopanda.win/auth/" + Redacted,
+			"/auth":                "/auth",
+			"/auth/":               "/auth/",
+			"/auth?t=1":            "/auth?t=1",
+			"/authors/9f2c1e7b0a":  "/authors/9f2c1e7b0a",
+			"/r/x/auth/9f2c1e7b0a": "/r/x/auth/9f2c1e7b0a",
+			"/catalog/cars?page=2": "/catalog/cars?page=2",
+			"https://example.com/": "https://example.com/",
+		} {
+			if got := re.ReplaceAllString(in, f.Value); got != want {
+				t.Errorf("%s: %q became %q, want %q", field, in, got, want)
+			}
+		}
+	}
+	// A prefix is a literal, whatever it holds.
+	_, l = redactedConfig(t, "/a.b")
+	re := regexp.MustCompile(l.Logs["default"].Encoder.Fields["request>uri"].Regexp)
+	if re.MatchString("/axb/secret") || !re.MatchString("/a.b/secret") {
+		t.Errorf("the prefix is not taken literally: %s", re)
+	}
+}
+
+// Without log_redact the config has no logging of boks's: Caddy's default log, as before.
+func TestNoLogRedactLeavesCaddysLog(t *testing.T) {
+	raw, l := redactedConfig(t)
+	if l != nil || strings.Contains(raw, `"logging"`) {
+		t.Errorf("logging without log_redact: %s", raw)
+	}
+}
+
+// A policy with log_redact needs format 14 — a boks of format 13 would assemble the config without the
+// filter, and the next deploy from it would put the secrets back in the log — and the boks that writes
+// it reads it.
+func TestLogRedactMarksFormat14(t *testing.T) {
+	p := Policy{Revision: 1, LogRedact: []string{"/auth"}}
+	if got := policyFormat(p); got != RedactFormat || RedactFormat != 14 {
+		t.Errorf("format %d, want %d", got, RedactFormat)
+	}
+	if got := policyFormat(Policy{Revision: 1}); got != FragmentFormat {
+		t.Errorf("without log_redact: format %d, want %d", got, FragmentFormat)
+	}
+	d := newDisk()
+	if _, err := SetRoutes(context.Background(), d, io.Discard, "demo", web); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetPolicy(context.Background(), d, io.Discard, p); err != nil {
+		t.Fatal(err)
+	}
+	if marker := d.files[Dir+"/routes/_server.json"]; marker != "14\n" {
+		t.Errorf("marker %q", marker)
+	}
+	if _, err := Fragments(context.Background(), d); err != nil {
+		t.Errorf("this boks refuses its own format: %v", err)
+	}
+	if !strings.Contains(d.caddy, `"logging"`) || !strings.Contains(d.caddy, Redacted) {
+		t.Errorf("the config Caddy took has no filter: %s", d.caddy)
+	}
+}

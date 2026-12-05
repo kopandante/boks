@@ -593,3 +593,20 @@ func TestParseServerBanTrap(t *testing.T) {
 		t.Errorf("rules: %+v", s.Ban.Rules)
 	}
 }
+
+// log_redact takes path prefixes as a route's path is written, and is a policy: it needs a revision
+// (boks#196).
+func TestParseServerLogRedact(t *testing.T) {
+	s, err := ParseServer([]byte("servers: [hb-sites]\nrevision: 3\nlog_redact: [/auth, /share/link]\n"))
+	if err != nil || len(s.LogRedact) != 2 || s.LogRedact[0] != "/auth" {
+		t.Fatalf("%v %+v", err, s)
+	}
+	for _, bad := range []string{"/auth/", "auth", "/", "''", "/a b", "'/a?b'"} {
+		if _, err := ParseServer([]byte("servers: [hb-sites]\nrevision: 3\nlog_redact: [" + bad + "]\n")); err == nil || !strings.Contains(err.Error(), "log_redact") {
+			t.Errorf("%s: %v", bad, err)
+		}
+	}
+	if _, err := ParseServer([]byte("servers: [hb-sites]\nlog_redact: [/auth]\n")); err == nil || !strings.Contains(err.Error(), "revision") {
+		t.Errorf("without a revision: %v", err)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"io"
 	"path"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -160,11 +161,17 @@ const KeyFormat = 10
 const OriginPullFormat = 12
 
 // TrapFormat is the format of a server whose policy has a trap — a ban rule whose first request bans
-// and which leaves out a browser's request from another site's page — and the newest this boks reads.
+// and which leaves out a browser's request from another site's page.
 // A boks of format 12 would read the rule without the trap: a limit of 0 its proxy refuses, or, put
 // back by hand, a rule that bans the visitors of any page embedding the path. Like 8 to 12, it is
 // written only in the marker, by `boks server apply` of a policy that has one.
 const TrapFormat = 13
+
+// RedactFormat is the format of a server whose policy hides paths in the access log (log_redact,
+// boks#196), and the newest this boks reads. A boks of format 13 would assemble the config without the
+// filter, and the next deploy from it would write the secrets into the log again without a word. Like
+// 8 to 13, it is written only in the marker, by `boks server apply` of a policy that has it.
+const RedactFormat = 14
 
 func fragmentPath(app string) string { return path.Join(Dir, "routes", app+".json") }
 
@@ -370,7 +377,7 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		}
 		servers["egress"] = s
 	}
-	c := caddyConfig{Admin: admin{Listen: "localhost:2019"}, Apps: apps{HTTP: httpApp{Servers: servers}}}
+	c := caddyConfig{Admin: admin{Listen: "localhost:2019"}, Logging: redactLog(p.LogRedact), Apps: apps{HTTP: httpApp{Servers: servers}}}
 	if len(files) > 0 {
 		c.Apps.TLS = &tlsApp{Certificates: certificates{LoadFiles: files}}
 	}
@@ -379,6 +386,27 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		return nil, err
 	}
 	return append(b, '\n'), nil
+}
+
+// Redacted is what the access log writes in place of the rest of a path under a prefix of log_redact.
+const Redacted = "[скрыто]"
+
+// redactLog is the default log with the rest of a path under one of prefixes hidden (boks#196), nil
+// without any. Caddy's own encoder when there is no terminal, JSON, is wrapped, so a line keeps its
+// shape. The path is hidden where the access log writes it: the request's URI, the Referer the visitor
+// sent from such a page, and the Location of a redirect; the query and fragment stay. Letters of any
+// case, as an app may route /Auth/ as /auth/.
+func redactLog(prefixes []string) *logging {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	quoted := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		quoted[i] = regexp.QuoteMeta(p)
+	}
+	f := fieldFilter{Filter: "regexp", Regexp: `(?i)^((?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:` + strings.Join(quoted, "|") + `)/)[^?#]+`, Value: "${1}" + Redacted}
+	return &logging{Logs: map[string]logSink{"default": {Encoder: logEncoder{Format: "filter", Wrap: &logEncoder{Format: "json"},
+		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f}}}}}
 }
 
 // policyGate are the handlers of p's gate, none without one.
@@ -450,8 +478,27 @@ func TrustedString(p Policy) string {
 // The shape of Caddy's JSON config, as far as boks writes it.
 type (
 	caddyConfig struct {
-		Admin admin `json:"admin"`
-		Apps  apps  `json:"apps"`
+		Admin   admin    `json:"admin"`
+		Logging *logging `json:"logging,omitempty"`
+		Apps    apps     `json:"apps"`
+	}
+	// logging is Caddy's default log with an encoder, the one thing boks changes of it: where it writes
+	// and at what level stay Caddy's.
+	logging struct {
+		Logs map[string]logSink `json:"logs"`
+	}
+	logSink struct {
+		Encoder logEncoder `json:"encoder"`
+	}
+	logEncoder struct {
+		Format string                 `json:"format"`
+		Wrap   *logEncoder            `json:"wrap,omitempty"`
+		Fields map[string]fieldFilter `json:"fields,omitempty"`
+	}
+	fieldFilter struct {
+		Filter string `json:"filter"`
+		Regexp string `json:"regexp"`
+		Value  string `json:"value"`
 	}
 	admin struct {
 		Listen string `json:"listen"`
@@ -842,9 +889,9 @@ func Fragments(ctx context.Context, r remote.Runner) ([]Fragment, error) {
 		// The format a fragment opens with; one written before it was introduced has none.
 		var format int
 		if json.Unmarshal(v, &format) == nil {
-			if format > TrapFormat {
+			if format > RedactFormat {
 				return nil, fmt.Errorf("reading the proxy's routes: a route file has format %d, newer than this boks (%d) knows; "+
-					"update boks before changing this server", format, TrapFormat)
+					"update boks before changing this server", format, RedactFormat)
 			}
 			continue
 		}

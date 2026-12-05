@@ -47,7 +47,10 @@ type Policy struct {
 	// chain to — Cloudflare's Authenticated Origin Pulls (originPull). A policy with them needs
 	// OriginPullFormat.
 	TrustedProxiesCA [][]byte `json:"trusted_proxies_ca,omitempty"`
-	Ban              *Ban     `json:"ban,omitempty"`
+	// LogRedact are the path prefixes whose rest the access log hides (config.Server.LogRedact). A
+	// policy with them needs RedactFormat.
+	LogRedact []string `json:"log_redact,omitempty"`
+	Ban       *Ban     `json:"ban,omitempty"`
 	// Gate is the gate as server.yml writes it, the proxy's check of the sites' API token (gate.go).
 	Gate json.RawMessage `json:"gate,omitempty"`
 	// SpareBearer, set by the apply of a boks that knows it whenever a group of the gate that is not off
@@ -216,9 +219,13 @@ func CheckCATerm(p Policy, now time.Time) error {
 	return fmt.Errorf("trusted_proxies_ca: %s; the proxies in front would be refused at the handshake", strings.Join(out, ", "))
 }
 
-// policyFormat is the format a policy needs boks to know: the origin pull's with a CA of the trusted
+// policyFormat is the format a policy needs boks to know: the redaction's with log_redact, the trap's
+// with a trap, the origin pull's with a CA of the trusted
 // proxies, the keys' with a key, the deny's with a deny, the gate's with a gate, the fragments' with none.
 func policyFormat(p Policy) int {
+	if len(p.LogRedact) > 0 {
+		return RedactFormat
+	}
 	if p.Ban != nil && slices.ContainsFunc(p.Ban.Rules, func(r BanRule) bool { return r.Trap }) {
 		return TrapFormat
 	}

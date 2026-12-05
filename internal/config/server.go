@@ -43,6 +43,13 @@ type Server struct {
 	// app gets that one address as X-Forwarded-For (#136). Without any, boks trusts no one, and every
 	// app sees the address of the connection (#48).
 	TrustedProxies []string `yaml:"trusted_proxies"`
+	// LogRedact are path prefixes whose rest the proxy's access log writes as [скрыто] (boks#196): an
+	// app that takes a secret in its path — bravo-reports' sign-in link /auth/<token> — would otherwise
+	// leave it in `docker logs boks-proxy` and in whatever ships them on. It is the server's, not an
+	// app's: Caddy routes a host whatever its letters' case but picks a host's logger by its exact name,
+	// so a logger of the app's hosts would let /auth/ by `Reports-Dev.…` through as it was. Every host
+	// of the server has the prefixes hidden.
+	LogRedact []string `yaml:"log_redact"`
 	// TrustedProxiesCA, when given, is the PEM of the CA certificates a trusted proxy's client
 	// certificate must chain to — Cloudflare's Authenticated Origin Pulls. A TLS connection from a
 	// trusted proxy without such a certificate is refused at the handshake; plain HTTP, which can carry
@@ -669,7 +676,7 @@ func (s *Server) validate() error {
 	}
 	// A file of servers alone — what `boks server install` reads — has no policy to number. One with a
 	// policy needs its revision, and `boks server apply` asks for one either way.
-	if s.Revision < 1 && (s.Revision != 0 || len(s.Bots.Block) > 0 || len(s.Bots.Allow) > 0 || s.Egress != nil || len(s.TrustedProxies) > 0 || s.TrustedProxiesCA != "" || len(s.RangeSets) > 0 || s.Ban != nil || s.Gate != nil) {
+	if s.Revision < 1 && (s.Revision != 0 || len(s.Bots.Block) > 0 || len(s.Bots.Allow) > 0 || s.Egress != nil || len(s.TrustedProxies) > 0 || s.TrustedProxiesCA != "" || len(s.RangeSets) > 0 || s.Ban != nil || s.Gate != nil || len(s.LogRedact) > 0) {
 		return errors.New("revision: required, a whole number from 1 that grows by one with every edit")
 	}
 	if s.Boks != nil {
@@ -703,6 +710,11 @@ func (s *Server) validate() error {
 			return fmt.Errorf("deploy_keys: %s and %s have the same key; each app needs a key of its own", other, app)
 		}
 		keyOf[k] = app
+	}
+	for _, p := range s.LogRedact {
+		if !pathRe.MatchString(p) {
+			return fmt.Errorf("log_redact: %q must be an absolute path prefix without a trailing slash, such as /auth", p)
+		}
 	}
 	if s.Egress != nil {
 		if err := s.Egress.validate(); err != nil {
