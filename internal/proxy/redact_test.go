@@ -26,9 +26,10 @@ func redactedConfig(t *testing.T, prefixes ...string) (raw string, l *logging) {
 	return string(b), c.Logging
 }
 
-// The access log hides the rest of a path under a prefix of log_redact — in the URI, the Referer and
-// a redirect's Location — and nothing else (boks#196): bravo-reports' sign-in link /auth/<token> left
-// the token in the log on every sign-in.
+// The log hides the rest of a path under a prefix of log_redact — in the URI, the Referer, a redirect's
+// Location and the path proxy/ban and proxy/gate log — in any segment and spelling of the path that
+// reaches the prefix's route, and nothing else (boks#196): bravo-reports' sign-in link /auth/<token>
+// left the token in the log on every sign-in.
 func TestLogRedactHidesThePathsSecret(t *testing.T) {
 	_, l := redactedConfig(t, "/auth", "/share")
 	if l == nil {
@@ -38,7 +39,7 @@ func TestLogRedactHidesThePathsSecret(t *testing.T) {
 	if enc.Format != "filter" || enc.Wrap == nil || enc.Wrap.Format != "json" {
 		t.Fatalf("encoder %+v", enc)
 	}
-	for _, field := range []string{"request>uri", "request>headers>Referer", "resp_headers>Location"} {
+	for _, field := range []string{"request>uri", "request>headers>Referer", "resp_headers>Location", "path"} {
 		f, ok := enc.Fields[field]
 		if !ok || f.Filter != "regexp" {
 			t.Fatalf("%s: %+v", field, f)
@@ -51,11 +52,18 @@ func TestLogRedactHidesThePathsSecret(t *testing.T) {
 			"/AUTH/9f2c1e7b0a":        "/AUTH/" + Redacted,
 			"/share/abc":              "/share/" + Redacted,
 			"https://reports-dev.kopanda.win/auth/9f2c1e7b0a": "https://reports-dev.kopanda.win/auth/" + Redacted,
-			"/auth":                "/auth",
-			"/auth/":               "/auth/",
-			"/auth?t=1":            "/auth?t=1",
-			"/authors/9f2c1e7b0a":  "/authors/9f2c1e7b0a",
-			"/r/x/auth/9f2c1e7b0a": "/r/x/auth/9f2c1e7b0a",
+			"/auth":                 "/auth",
+			"/auth/":                "/auth/",
+			"/auth?t=1":             "/auth?t=1",
+			"/authors/9f2c1e7b0a":   "/authors/9f2c1e7b0a",
+			"/r/x/auth/9f2c1e7b0a":  "/r/x/auth/" + Redacted,
+			"//auth/9f2c1e7b0a":     "//auth/" + Redacted,
+			"/./auth/9f2c1e7b0a":    "/./auth/" + Redacted,
+			"/x/../auth/9f2c1e7b0a": "/x/../auth/" + Redacted,
+			"//reports-dev.kopanda.win/auth/9f2c1e7b0a": "//reports-dev.kopanda.win/auth/" + Redacted,
+			"auth/9f2c1e7b0a":      "auth/" + Redacted,
+			"/oauth/9f2c1e7b0a":    "/oauth/9f2c1e7b0a",
+			"/auth/a/auth/b":       "/auth/" + Redacted,
 			"/catalog/cars?page=2": "/catalog/cars?page=2",
 			"https://example.com/": "https://example.com/",
 		} {
@@ -69,6 +77,49 @@ func TestLogRedactHidesThePathsSecret(t *testing.T) {
 	re := regexp.MustCompile(l.Logs["default"].Encoder.Fields["request>uri"].Regexp)
 	if re.MatchString("/axb/secret") || !re.MatchString("/a.b/secret") {
 		t.Errorf("the prefix is not taken literally: %s", re)
+	}
+}
+
+// A request routed under a prefix whose URI as sent does not show it — /%61uth/<secret> — is left out
+// of the access log, first on 80 and on 443; one that shows it is logged, filtered (boks#196).
+func TestLogRedactSkipsAnUnreadableURI(t *testing.T) {
+	raw, _ := redactedConfig(t, "/auth")
+	var c struct {
+		Apps struct {
+			HTTP struct {
+				Servers map[string]struct {
+					Routes []caddyRoute `json:"routes"`
+				} `json:"servers"`
+			} `json:"http"`
+		} `json:"apps"`
+	}
+	if err := json.Unmarshal([]byte(raw), &c); err != nil {
+		t.Fatal(err)
+	}
+	want := *redactSkipRoute([]string{"/auth"})
+	for _, srv := range []string{"http", "https"} {
+		routes := c.Apps.HTTP.Servers[srv].Routes
+		if len(routes) == 0 || len(routes[0].Handle) != 1 || !routes[0].Handle[0].LogSkip || routes[0].Match[0].Path[0] != "/auth/*" {
+			t.Fatalf("%s: first route %+v", srv, routes)
+		}
+		got, _ := json.Marshal(routes[0])
+		w, _ := json.Marshal(want)
+		if string(got) != string(w) {
+			t.Errorf("%s: %s, want %s", srv, got, w)
+		}
+	}
+	shows := regexp.MustCompile(want.Match[0].Not[0].VarsRegexp["{http.request.orig_uri}"].Pattern)
+	for uri, logged := range map[string]bool{
+		"/auth/9f2c1e7b0a": true, "/AUTH/9f2c": true, "//auth/9f2c": true, "/./auth/9f2c": true, "/x/../auth/9f2c": true,
+		"http://reports-dev.kopanda.win/auth/9f2c": true, "/auth/": true,
+		"/%61uth/9f2c1e7b0a": false, "/au%74h/9f2c": false, "%2Fauth/9f2c": false, "/auth%2F9f2c": false,
+	} {
+		if shows.MatchString(uri) != logged {
+			t.Errorf("%q: logged %v, want %v", uri, !logged, logged)
+		}
+	}
+	if redactSkipRoute(nil) != nil {
+		t.Error("a skip route without log_redact")
 	}
 }
 

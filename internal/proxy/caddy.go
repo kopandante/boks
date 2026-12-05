@@ -351,6 +351,9 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		if err := policyRoutes(p, hs, fragments, s, name == "https"); err != nil {
 			return nil, err
 		}
+		if r := redactSkipRoute(p.LogRedact); r != nil {
+			s.Routes = append([]caddyRoute{*r}, s.Routes...)
+		}
 	}
 	// A host no route names gets 404, as it did from kamal-proxy: Caddy alone answers it with an
 	// empty 200, which reads as a working site that lost its content.
@@ -388,25 +391,47 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// Redacted is what the access log writes in place of the rest of a path under a prefix of log_redact.
+// Redacted is what the log writes in place of the rest of a path under a prefix of log_redact.
 const Redacted = "[скрыто]"
 
-// redactLog is the default log with the rest of a path under one of prefixes hidden (boks#196), nil
-// without any. Caddy's own encoder when there is no terminal, JSON, is wrapped, so a line keeps its
-// shape. The path is hidden where the access log writes it: the request's URI, the Referer the visitor
-// sent from such a page, and the Location of a redirect; the query and fragment stay. Letters of any
-// case, as an app may route /Auth/ as /auth/.
+// redactPattern finds a prefix of log_redact in any segment of a path, a URL or a relative reference,
+// in letters of any case: a path that is not clean (//auth/, /./auth/, /x/../auth/) reaches the route of
+// /auth/ too. ${1} is all before the secret.
+func redactPattern(prefixes []string) string {
+	quoted := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		quoted[i] = regexp.QuoteMeta(strings.TrimPrefix(p, "/"))
+	}
+	return `(?i)^((?:[^?#]*?/)?(?:` + strings.Join(quoted, "|") + `)/)`
+}
+
+// redactLog is the default log with the rest of a path under a prefix hidden (boks#196), nil without
+// any. It wraps Caddy's encoder without a terminal, JSON, so a line keeps its shape. The fields are
+// the access log's that carry a path — the URI as sent, the Referer from such a page, a redirect's
+// Location — and the path that proxy/ban and proxy/gate log. The query and fragment stay.
 func redactLog(prefixes []string) *logging {
 	if len(prefixes) == 0 {
 		return nil
 	}
-	quoted := make([]string, len(prefixes))
-	for i, p := range prefixes {
-		quoted[i] = regexp.QuoteMeta(p)
-	}
-	f := fieldFilter{Filter: "regexp", Regexp: `(?i)^((?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:` + strings.Join(quoted, "|") + `)/)[^?#]+`, Value: "${1}" + Redacted}
+	f := fieldFilter{Filter: "regexp", Regexp: redactPattern(prefixes) + `[^?#]+`, Value: "${1}" + Redacted}
 	return &logging{Logs: map[string]logSink{"default": {Encoder: logEncoder{Format: "filter", Wrap: &logEncoder{Format: "json"},
-		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f}}}}}
+		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": f}}}}}
+}
+
+// redactSkipRoute leaves out of the access log a request routed under a prefix whose URI, as sent,
+// does not show it — /%61uth/<secret>: Caddy routes the decoded, cleaned path, the log writes the URI
+// as it came, and no pattern over the URI tells every spelling of /auth/. First on the server, before
+// a handler can answer. Nil without prefixes.
+func redactSkipRoute(prefixes []string) *caddyRoute {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	paths := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		paths[i] = p + "/*"
+	}
+	return &caddyRoute{Match: []match{{Path: paths, Not: []match{{VarsRegexp: map[string]regexpMatch{
+		"{http.request.orig_uri}": {Pattern: redactPattern(prefixes)}}}}}}, Handle: []handler{{Handler: "vars", LogSkip: true}}}
 }
 
 // policyGate are the handlers of p's gate, none without one.
@@ -597,6 +622,8 @@ type (
 	}
 	handler struct {
 		Handler string `json:"handler"`
+		// vars: the access log leaves the request out
+		LogSkip bool `json:"log_skip,omitempty"`
 		// reverse_proxy
 		Upstreams        []upstream `json:"upstreams,omitempty"`
 		StreamCloseDelay string     `json:"stream_close_delay,omitempty"`
