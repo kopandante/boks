@@ -513,6 +513,69 @@ func TestClassesCountTheirOwn(t *testing.T) {
 	}
 }
 
+// A subresource is what the app answers with, not what the request claims: a forged Sec-Fetch-Dest on a
+// page the app renders counts toward all and page after it is served, and the request past the limit
+// bans the address (kopandante/todo#320). An image, a script, a 304 of the visitor's cache stay uncounted.
+func TestAForgedSubresourceCountsAsThePage(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules)
+	answer := func(ct string, code int) caddyhttp.Handler {
+		return caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			w.WriteHeader(code)
+			return nil
+		})
+	}
+	serveBy := func(r *http.Request, next caddyhttp.Handler) int {
+		w := httptest.NewRecorder()
+		if err := h.ServeHTTP(w, r, next); err != nil {
+			t.Fatal(err)
+		}
+		return w.Code
+	}
+	for _, c := range []struct {
+		r    *http.Request
+		next caddyhttp.Handler
+		want map[string]int
+	}{
+		{request("198.51.100.1", "/ru", "Sec-Fetch-Dest", "image"), answer("text/html; charset=utf-8", 200), map[string]int{"all-1m": 1, "all-10m": 1, "pages": 1}},
+		{request("198.51.100.2", "/ru", "Sec-Fetch-Dest", "script", "RSC", "1"), answer("text/x-component", 200), map[string]int{"all-1m": 1, "all-10m": 1, "pages": 1}},
+		{request("198.51.100.3", "/missing.png", "Sec-Fetch-Dest", "image"), answer("text/html", 404), map[string]int{"all-1m": 1, "all-10m": 1, "pages": 1}},
+		{request("198.51.100.4", "/api/encar/info/1", "Sec-Fetch-Dest", "image"), answer("text/html", 200), map[string]int{"all-1m": 1, "all-10m": 1, "api": 1}},
+		{request("198.51.100.9", "/api/encar/info/1", "Sec-Fetch-Dest", "image"), answer("application/json", 200), map[string]int{"api": 1}},
+		{request("198.51.100.5", "/en/logo.png", "Sec-Fetch-Dest", "image"), answer("image/png", 200), map[string]int{}},
+		{request("198.51.100.6", "/en/x.js", "Sec-Fetch-Dest", "script"), answer("text/javascript", 200), map[string]int{}},
+		{request("198.51.100.7", "/en/logo.png", "Sec-Fetch-Dest", "image"), answer("", 304), map[string]int{}},
+		{request("198.51.100.8", "/_next/static/a.js", "Sec-Fetch-Dest", "script"), answer("text/html", 200), map[string]int{}},
+	} {
+		if code := serveBy(c.r, c.next); code >= 400 && code != 404 {
+			t.Fatalf("%s: %d", c.r.URL.Path, code)
+		}
+		ip, _ := clientAddr(c.r)
+		if got := shared.counters(ip.String()); !maps.Equal(got, c.want) {
+			t.Errorf("%s %v: want %v, got %v", c.r.URL.Path, c.r.Header, c.want, got)
+		}
+	}
+	// The storm of 24.10 with a forged Dest: pages 3/1m — the fourth render is past it and bans, served
+	// as it was counted after, and the fifth reaches no app.
+	page := answer("text/html", 200)
+	const ip = "198.51.100.20"
+	for i := 1; i <= 4; i++ {
+		if code := serveBy(request(ip, "/ru", "Sec-Fetch-Dest", "image"), page); code != 200 {
+			t.Fatalf("render %d: %d", i, code)
+		}
+	}
+	reached := false
+	if code := serveBy(request(ip, "/ru", "Sec-Fetch-Dest", "image"), caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached = true
+		return nil
+	})); code != 403 || reached {
+		t.Errorf("past the limit: want 403 before the app, got %d (app reached: %v)", code, reached)
+	}
+}
+
 // A reload with other rules: a rule kept as it was keeps its count, and so does one whose limit or
 // window changed — judged by the new ones, as v1's one count was; one removed is dropped at the next
 // sweep. A ban outlives any of it, rules

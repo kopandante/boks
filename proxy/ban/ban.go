@@ -56,8 +56,20 @@ var private = []netip.Prefix{
 
 // assetDest are the Sec-Fetch-Dest values of the subresources a page pulls in: a visitor's one page
 // is dozens of them, and they say nothing of a crawler walking pages. A client chooses what it claims,
-// so the rules of class api and those on paths count their requests whatever they claim.
+// so the rules of class api and those on paths count their requests whatever they claim, and the rules
+// of class all and page count the claim the app answered with a page (rendered).
 var assetDest = []string{"image", "video", "audio", "font", "style", "script"}
+
+// rendered says whether a response is a page the app rendered — HTML, or the RSC payload Next.js renders
+// a page into — and not the file a subresource is. A forged Sec-Fetch-Dest: image on /ru got the page
+// uncounted, the render and its Convex actions included (kopandante/todo#320). A real subresource answered
+// with a page is a broken image's 404 or a favicon a site serves from a route: 54 of them in 14 days
+// on hb-sites, at most 8 a minute from an address. A 304 carries no Content-Type and stays a file: a
+// visitor's cache revalidates thousands of images a day (Loki, hb-sites, 22.11–05.12.2026).
+func rendered(h http.Header) bool {
+	t := strings.ToLower(h.Get("Content-Type"))
+	return strings.HasPrefix(t, "text/html") || strings.HasPrefix(t, "text/x-component")
+}
 
 // maxRules bounds the rules of a handler: a request's rules are a bit each of a uint64.
 const maxRules = 64
@@ -288,15 +300,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if h.Heuristics.on() && forged(r.Header) && h.flag(r, addr) {
 		// The bait still bans the address: the fingerprint's refusal alone would let its next request
 		// without the forged headers through. The rules' counts are left as they were before traps.
-		if t := h.counting(r) & h.traps; t != 0 {
-			h.count(r, addr, t)
+		if t, _ := h.counting(r); t&h.traps != 0 {
+			h.count(r, addr, t&h.traps)
 		}
 		return refuse(w, "Forbidden\n")
 	}
-	if h.count(r, addr, h.counting(r)) {
+	counts, claimed := h.counting(r)
+	if h.count(r, addr, counts) {
 		return refuse(w, tooMany)
 	}
-	return next.ServeHTTP(w, r)
+	if claimed == 0 {
+		return next.ServeHTTP(w, r)
+	}
+	err := next.ServeHTTP(w, r)
+	if rendered(w.Header()) {
+		// Counted after it was served: a ban it starts refuses the address's next request.
+		h.count(r, addr, claimed)
+	}
+	return err
 }
 
 // count counts r of addr toward the rules of counts, writes what the journal is to have of it, and says
@@ -401,22 +422,22 @@ func (h *Handler) exemptAddr(a netip.Addr) bool {
 // counting are the rules that count r, a bit each by their place. The path is judged cleaned, as
 // Caddy's path matcher and the apps judge it: /_next/../en/encar/1 is the page it names, not a file
 // of Next.js. Next.js's own files and the exempt paths no rule counts; a page's subresources by
-// Sec-Fetch-Dest the rules of class all and page leave out — a page is dozens of them — while a rule
-// of class api or on paths counts its endpoint whatever the request claims to be.
-func (h *Handler) counting(r *http.Request) uint64 {
+// Sec-Fetch-Dest the rules of class all and page leave for claimed — a page is dozens of them, and
+// whether the claim held is told by the response — while a rule of class api or on paths counts its
+// endpoint whatever the request claims to be.
+func (h *Handler) counting(r *http.Request) (counts, claimed uint64) {
 	p := path.Clean(r.URL.Path)
 	if strings.HasPrefix(p, "/_next/") {
-		return 0
+		return 0, 0
 	}
 	for _, re := range h.paths {
 		if re.MatchString(p) {
-			return 0
+			return 0, 0
 		}
 	}
 	asset := slices.Contains(assetDest, strings.ToLower(r.Header.Get("Sec-Fetch-Dest")))
 	api := p == "/api" || strings.HasPrefix(p, "/api/")
 	page := r.Method == http.MethodGet && !api && r.Header.Get("Next-Router-Prefetch") == ""
-	var bits uint64
 	for i, ru := range h.rules {
 		switch {
 		case ru.class == "page" && !page, ru.class == "api" && !api:
@@ -432,11 +453,12 @@ func (h *Handler) counting(r *http.Request) uint64 {
 				continue
 			}
 		case asset && ru.class != "api":
+			claimed |= 1 << i
 			continue
 		}
-		bits |= 1 << i
+		counts |= 1 << i
 	}
-	return bits
+	return counts, claimed
 }
 
 // bait is the name of the first trap whose class and paths r matches, whoever sent it.
@@ -482,7 +504,7 @@ func crossSite(r *http.Request) bool {
 // trapped is the name of the first trap rule counting r, if any: what a request of an address no rule
 // counts would have tripped.
 func (h *Handler) trapped(r *http.Request) (string, bool) {
-	bits := h.counting(r)
+	bits, _ := h.counting(r) // a trap has paths: no claim holds it back
 	for i, ru := range h.rules {
 		if ru.trap && bits&(1<<i) != 0 {
 			return ru.name, true
