@@ -3,7 +3,16 @@
     "Forwarded"
   ],
   "set": {
+    "CF-Connecting-IP": [
+      "{http.vars.client_ip}"
+    ],
+    "True-Client-IP": [
+      "{http.vars.client_ip}"
+    ],
     "X-Forwarded-For": [
+      "{http.vars.client_ip}"
+    ],
+    "X-Real-IP": [
       "{http.vars.client_ip}"
     ]
   }

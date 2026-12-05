@@ -1023,8 +1023,8 @@ func (p Port) validate() error {
 				if strings.ContainsFunc(value, func(r rune) bool { return r < 0x20 && r != '\t' || r == 0x7f }) {
 					return fmt.Errorf("ports[%s]: headers.%s.%s holds a control character, such as the line break a YAML block scalar ends with (use |- or >-)", p.Name, side, name)
 				}
-				// The proxy owns these (#48): a port that set them would hand the app what the visitor claims.
-				if l := strings.ToLower(name); strings.HasPrefix(l, "x-forwarded-") || l == "forwarded" {
+				// The proxy owns these (#48, #139): a port that set them would hand the app what the visitor claims.
+				if l := strings.ToLower(name); strings.HasPrefix(l, "x-forwarded-") || l == "forwarded" || slices.ContainsFunc(ClientHeaders, func(h string) bool { return strings.EqualFold(h, name) }) {
 					return fmt.Errorf("ports[%s]: headers.%s: %s is set by the proxy from the connection and cannot be changed", p.Name, side, name)
 				}
 			}
@@ -1032,6 +1032,10 @@ func (p Port) validate() error {
 	}
 	return nil
 }
+
+// ClientHeaders are the request headers that name the client: every route sets each to the one address
+// the proxy decided the client is (proxy, #136, #139), and a port may not set them.
+var ClientHeaders = []string{"X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP"}
 
 func validateVolume(v string) error {
 	name, path, ok := strings.Cut(v, ":")
