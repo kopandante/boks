@@ -307,3 +307,55 @@ func TestInstallBoksWaitsForTheLock(t *testing.T) {
 		t.Errorf("the link names %q", got)
 	}
 }
+
+// A build that does not read the server's policy — one older than a field it has — is refused before
+// the link names it: once linked, it would refuse every site's deploy (#164). It is asked with the routes
+// the server has, as a deploy would ask it, and the boks that ran stays named.
+func TestInstallBoksAsksTheBuildOfThePolicy(t *testing.T) {
+	h := newHome(t)
+	ctx := context.Background()
+	var fetched []string
+	a := build(commitA)
+	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched)); err != nil {
+		t.Fatal(err)
+	}
+	for f, body := range map[string]string{
+		".boks/_server/policy.json":     `{"newer":true}`,
+		".boks/_proxy/routes/site.json": `{"app":"site","routes":[]}`,
+	} {
+		p := filepath.Join(h.dir, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A build that reads the policy as strictly as boks does, knowing no field "newer".
+	b := []byte("#!/bin/sh\ncase \"$1\" in\nversion) echo " + commitB + ";;\n" +
+		"proxy-config) cat > .seen-routes; if grep -q newer .boks/_server/policy.json; then echo 'reading policy: unknown field \"newer\"' >&2; exit 1; fi;;\nesac\n")
+	sb := &config.ServerBoks{Commit: commitB, SHA256: map[string]string{"amd64": sum(b)}}
+	err := InstallBoks(ctx, h, &strings.Builder{}, sb, served(b, &fetched))
+	if err == nil || !strings.Contains(err.Error(), `does not assemble the proxy's config`) || !strings.Contains(err.Error(), `unknown field "newer"`) {
+		t.Errorf("err %v", err)
+	}
+	if got := h.link(t); got != "../_server/bin/boks-"+commitA {
+		t.Errorf("the link names %q", got)
+	}
+	if left, _ := filepath.Glob(filepath.Join(h.dir, binDir, "boks-"+commitB+"*")); len(left) > 0 {
+		t.Error("the refused build is left on the server")
+	}
+	if seen, _ := os.ReadFile(filepath.Join(h.dir, ".seen-routes")); !strings.Contains(string(seen), `"app":"site"`) {
+		t.Errorf("the build was asked with the routes %q", seen)
+	}
+	// The policy it reads, and the same build is installed.
+	if err := os.WriteFile(filepath.Join(h.dir, ".boks/_server/policy.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallBoks(ctx, h, &strings.Builder{}, sb, served(b, &fetched)); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.link(t); got != "../_server/bin/boks-"+commitB {
+		t.Errorf("the link names %q", got)
+	}
+}
