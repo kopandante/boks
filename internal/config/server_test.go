@@ -601,7 +601,7 @@ func TestParseServerLogRedact(t *testing.T) {
 	if err != nil || len(s.LogRedact) != 2 || s.LogRedact[0] != "/auth" {
 		t.Fatalf("%v %+v", err, s)
 	}
-	for _, bad := range []string{"/auth/", "auth", "/", "''", "/a b", "'/a?b'"} {
+	for _, bad := range []string{"/auth/", "auth", "/", "''", "/a b", "'/a?b'", "/%61uth", "/a/./b", "/a/..", "/.."} {
 		if _, err := ParseServer([]byte("servers: [hb-sites]\nrevision: 3\nlog_redact: [" + bad + "]\n")); err == nil || !strings.Contains(err.Error(), "log_redact") {
 			t.Errorf("%s: %v", bad, err)
 		}

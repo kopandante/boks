@@ -80,10 +80,9 @@ func TestLogRedactHidesThePathsSecret(t *testing.T) {
 	}
 }
 
-// A request routed under a prefix whose URI as sent does not start with it — /%61uth/<secret>,
-// //auth/<secret>, /%61uth/<secret>/auth/x — gets 400 and is left out of the log, first on 80 and on 443,
-// so it neither reaches the app nor is logged; one that starts with it is served and logged, filtered
-// (boks#196).
+// A request whose decoded path has the prefix as a segment anywhere but whose URI as sent spells it
+// otherwise gets 400 and is left out of the log, first on 80 and on 443; one spelled as routed is
+// served and logged, filtered (boks#196).
 func TestLogRedactRefusesAnOddSpelling(t *testing.T) {
 	raw, _ := redactedConfig(t, "/auth")
 	var c struct {
@@ -110,17 +109,19 @@ func TestLogRedactRefusesAnOddSpelling(t *testing.T) {
 			t.Errorf("%s: first route %s, want %s", srv, got, w)
 		}
 	}
-	if len(want.Handle) != 2 || !want.Handle[0].LogSkip || want.Handle[1].StatusCode != 400 || !want.Terminal || want.Match[0].Path[0] != "/auth/*" {
+	if len(want.Handle) != 2 || !want.Handle[0].LogSkip || want.Handle[1].StatusCode != 400 || !want.Terminal || want.Match[0].Path[0] != "*/auth/*" {
 		t.Errorf("route %s", w)
 	}
-	starts := regexp.MustCompile(want.Match[0].Not[0].VarsRegexp["{http.request.orig_uri}"].Pattern)
-	for uri, served := range map[string]bool{
-		"/auth/9f2c1e7b0a": true, "/AUTH/9f2c": true, "/auth/9f2c?next=/": true, "http://reports-dev.kopanda.win/auth/9f2c": true, "/auth/": true,
-		"/%61uth/9f2c1e7b0a": false, "/au%74h/9f2c": false, "/auth%2F9f2c": false, "//auth/9f2c": false, "/./auth/9f2c": false,
-		"/x/../auth/9f2c": false, "/%61uth/9f2c/auth/x": false, "/%61uth/9f2c/auth/": false,
+	odd := regexp.MustCompile(want.Match[0].VarsRegexp["{http.request.orig_uri}"].Pattern)
+	for uri, refused := range map[string]bool{
+		"/auth/9f2c1e7b0a": false, "/AUTH/9f2c": false, "/auth/9f2c?next=/%2F": false, "http://reports-dev.kopanda.win/auth/9f2c": false,
+		"/reports/auth/9f2c": false, "/auth/": false, "/auth/9f2c?a=//b#c": false,
+		"/%61uth/9f2c1e7b0a": true, "/au%74h/9f2c": true, "/auth%2F9f2c": true, "//auth/9f2c": true, "/./auth/9f2c": true,
+		"/x/../auth/9f2c": true, "/%61uth/9f2c/auth/x": true, "/auth/#9f2c": true, "/auth/#/9f2c": true, "/reports/%61uth/9f2c": true,
+		`/x\..\auth/9f2c`: true, "http://reports-dev.kopanda.win//auth/9f2c": true, "/auth/9f2c/.": true, "/auth/9f2c/..?x": true,
 	} {
-		if starts.MatchString(uri) != served {
-			t.Errorf("%q: served %v, want %v", uri, !served, served)
+		if odd.MatchString(uri) != refused {
+			t.Errorf("%q: refused %v, want %v", uri, !refused, refused)
 		}
 	}
 	if redactOddPathRoute(nil) != nil {

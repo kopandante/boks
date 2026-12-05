@@ -712,8 +712,9 @@ func (s *Server) validate() error {
 		keyOf[k] = app
 	}
 	for _, p := range s.LogRedact {
-		if !pathRe.MatchString(p) {
-			return fmt.Errorf("log_redact: %q must be an absolute path prefix without a trailing slash, such as /auth", p)
+		// A %, a . or .. segment never matches the decoded, cleaned path Caddy routes by.
+		if !pathRe.MatchString(p) || strings.Contains(p, "%") || strings.Contains(p+"/", "/./") || strings.Contains(p+"/", "/../") {
+			return fmt.Errorf("log_redact: %q must be an absolute path prefix without a trailing slash, %%, . or .. segments, such as /auth", p)
 		}
 	}
 	if s.Egress != nil {
