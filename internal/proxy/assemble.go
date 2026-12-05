@@ -43,6 +43,43 @@ type candidate struct {
 	GateSecrets    map[string][]string `json:"gate_secrets,omitempty"`
 }
 
+// candidateOf is what `boks proxy-config check` reads for p — its secrets loaded — and fs.
+func candidateOf(p Policy, fs []Fragment) ([]byte, error) {
+	c := candidate{Policy: marshal(p), Fragments: fs, GateSecrets: p.GateSecrets}
+	if p.Egress != nil {
+		c.EgressPassword = p.Egress.Password
+	}
+	return json.Marshal(c)
+}
+
+// Question is what a build about to be the server's boks is asked before the link names it (#164): the
+// arguments after the build and its stdin.
+type Question struct {
+	Args []string
+	In   []byte
+}
+
+// QuestionOf is the question for the policy the build will assemble with once linked: with next nil,
+// the one the server has, as every deploy asks it (`server install`); with next, that policy — the one
+// `server apply` writes right after the install, so a build that reads next and not the policy it
+// replaces (a rollback dropping a field) is not refused. The routes are the server's either way.
+func QuestionOf(ctx context.Context, r remote.Runner, next *Policy) (Question, error) {
+	fs, err := Fragments(ctx, r)
+	if err != nil {
+		return Question{}, err
+	}
+	if next == nil {
+		in, err := json.Marshal(fs)
+		return Question{Args: []string{AssembleCommand}, In: in}, err
+	}
+	p := *next
+	if err := loadSecrets(ctx, r, &p); err != nil {
+		return Question{}, err
+	}
+	in, err := candidateOf(p, fs)
+	return Question{Args: []string{AssembleCommand, CheckArg}, In: in}, err
+}
+
 // assembleOf is the config p — its secrets loaded — and fs make as this server's proxy would be given
 // it: by the server's own boks if it has one. What a check before any change validates is then the
 // config the reload will load, not one this boks would assemble instead.
@@ -54,11 +91,7 @@ func assembleOf(ctx context.Context, r remote.Runner, p Policy, fs []Fragment) (
 	if !own {
 		return Config(p, fs)
 	}
-	c := candidate{Policy: marshal(p), Fragments: fs, GateSecrets: p.GateSecrets}
-	if p.Egress != nil {
-		c.EgressPassword = p.Egress.Password
-	}
-	in, err := json.Marshal(c)
+	in, err := candidateOf(p, fs)
 	if err != nil {
 		return nil, err
 	}

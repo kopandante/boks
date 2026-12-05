@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/kopandante/boks/internal/config"
+	"github.com/kopandante/boks/internal/proxy"
 )
 
 // home runs commands with sh in a directory standing for the server's home, as ssh would: the install's
@@ -96,7 +97,7 @@ func TestInstallBoks(t *testing.T) {
 	for i, c := range []string{commitA, commitB, commitB, commitC} {
 		b := build(c)
 		var log strings.Builder
-		if err := InstallBoks(ctx, h, &log, &config.ServerBoks{Commit: c, SHA256: map[string]string{"amd64": sum(b)}}, served(b, &fetched)); err != nil {
+		if err := InstallBoks(ctx, h, &log, &config.ServerBoks{Commit: c, SHA256: map[string]string{"amd64": sum(b)}}, served(b, &fetched), nil); err != nil {
 			t.Fatalf("%d %s: %v", i, c[:4], err)
 		}
 		if got := h.link(t); got != "../_server/bin/boks-"+c {
@@ -132,7 +133,7 @@ func TestInstallBoksRefuses(t *testing.T) {
 	ctx := context.Background()
 	var fetched []string
 	good := build(commitA)
-	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(good)}}, served(good, &fetched)); err != nil {
+	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(good)}}, served(good, &fetched), nil); err != nil {
 		t.Fatal(err)
 	}
 	liar := build(commitC)
@@ -145,7 +146,7 @@ func TestInstallBoksRefuses(t *testing.T) {
 		"another commit":  {&config.ServerBoks{Commit: commitB, SHA256: map[string]string{"amd64": sum(liar)}}, liar, "says it is " + commitC},
 		"no sum for arch": {&config.ServerBoks{Commit: commitB, SHA256: map[string]string{"arm64": sum(liar)}}, liar, "no sha256 for amd64"},
 	} {
-		err := InstallBoks(ctx, h, &strings.Builder{}, c.b, served(c.body, &fetched))
+		err := InstallBoks(ctx, h, &strings.Builder{}, c.b, served(c.body, &fetched), nil)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -165,7 +166,7 @@ func TestInstallBoksLinkNotSwitched(t *testing.T) {
 	ctx := context.Background()
 	var fetched []string
 	a, b := build(commitA), build(commitB)
-	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched)); err != nil {
+	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched), nil); err != nil {
 		t.Fatal(err)
 	}
 	// A directory where the new link is made: ln puts the link inside it, and mv cannot put a directory
@@ -174,7 +175,7 @@ func TestInstallBoksLinkNotSwitched(t *testing.T) {
 		t.Fatal(err)
 	}
 	var log strings.Builder
-	err := InstallBoks(ctx, h, &log, &config.ServerBoks{Commit: commitB, SHA256: map[string]string{"amd64": sum(b)}}, served(b, &fetched))
+	err := InstallBoks(ctx, h, &log, &config.ServerBoks{Commit: commitB, SHA256: map[string]string{"amd64": sum(b)}}, served(b, &fetched), nil)
 	if err == nil || !strings.Contains(err.Error(), "not switched") {
 		t.Errorf("err %v, log %s", err, log.String())
 	}
@@ -205,10 +206,10 @@ func TestInstallBoksChecksTheSumOnTheServer(t *testing.T) {
 	ctx := context.Background()
 	var fetched []string
 	a, b := build(commitA), build(commitB)
-	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched)); err != nil {
+	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched), nil); err != nil {
 		t.Fatal(err)
 	}
-	err := InstallBoks(ctx, corrupting{h}, &strings.Builder{}, &config.ServerBoks{Commit: commitB, SHA256: map[string]string{"amd64": sum(b)}}, served(b, &fetched))
+	err := InstallBoks(ctx, corrupting{h}, &strings.Builder{}, &config.ServerBoks{Commit: commitB, SHA256: map[string]string{"amd64": sum(b)}}, served(b, &fetched), nil)
 	if err == nil || !strings.Contains(err.Error(), "differs from the one fetched") {
 		t.Errorf("err %v", err)
 	}
@@ -247,7 +248,7 @@ func TestCheckBoks(t *testing.T) {
 	if err := CheckBoks(ctx, h, &strings.Builder{}, ok, fetch); err != nil {
 		t.Fatal(err)
 	}
-	if err := InstallBoks(ctx, h, &strings.Builder{}, ok, fetch); err != nil {
+	if err := InstallBoks(ctx, h, &strings.Builder{}, ok, fetch, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := CheckBoks(ctx, h, &strings.Builder{}, ok, served(a, &fetched)); err != nil {
@@ -266,14 +267,14 @@ func TestInstallBoksOverItsOwnCommitRefused(t *testing.T) {
 	var fetched []string
 	a := build(commitA)
 	ok := &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}
-	if err := InstallBoks(ctx, h, &strings.Builder{}, ok, served(a, &fetched)); err != nil {
+	if err := InstallBoks(ctx, h, &strings.Builder{}, ok, served(a, &fetched), nil); err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(h.dir, binDir, "boks-"+commitA)
 	if err := os.WriteFile(file, append(build(commitA), '#'), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := InstallBoks(ctx, corrupting{h}, &strings.Builder{}, ok, served(a, &fetched)); err == nil || !strings.Contains(err.Error(), "differs") {
+	if err := InstallBoks(ctx, corrupting{h}, &strings.Builder{}, ok, served(a, &fetched), nil); err == nil || !strings.Contains(err.Error(), "differs") {
 		t.Errorf("err %v", err)
 	}
 	if got := h.link(t); got != "../_server/bin/boks-"+commitA {
@@ -282,7 +283,7 @@ func TestInstallBoksOverItsOwnCommitRefused(t *testing.T) {
 	if _, err := os.Stat(file); err != nil {
 		t.Errorf("the build the link names is gone: %v", err)
 	}
-	if err := InstallBoks(ctx, h, &strings.Builder{}, ok, served(a, &fetched)); err != nil {
+	if err := InstallBoks(ctx, h, &strings.Builder{}, ok, served(a, &fetched), nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(file); string(got) != string(a) {
@@ -299,7 +300,7 @@ func TestInstallBoksWaitsForTheLock(t *testing.T) {
 	}
 	var fetched []string
 	a := build(commitA)
-	err := InstallBoks(context.Background(), h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched))
+	err := InstallBoks(context.Background(), h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched), nil)
 	if err == nil || !strings.Contains(err.Error(), "another install holds the lock") {
 		t.Errorf("err %v", err)
 	}
@@ -308,19 +309,21 @@ func TestInstallBoksWaitsForTheLock(t *testing.T) {
 	}
 }
 
-// A build that does not read the server's policy — one older than a field it has — is refused before
-// the link names it: once linked, it would refuse every site's deploy (#164). It is asked with the routes
-// the server has, as a deploy would ask it, and the boks that ran stays named.
+// A build that does not read the policy it will assemble with — one older than a field it has — is
+// refused before the link names it: once linked, it would refuse every site's deploy (#164). Without a
+// policy (server install) it is asked of the server's, as a deploy asks it; with one (server apply) of
+// that one, which the apply writes next — so a rollback that drops the field installs. The routes are the
+// server's either way, and a refusal leaves the boks that ran named.
 func TestInstallBoksAsksTheBuildOfThePolicy(t *testing.T) {
 	h := newHome(t)
 	ctx := context.Background()
 	var fetched []string
 	a := build(commitA)
-	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched)); err != nil {
+	if err := InstallBoks(ctx, h, &strings.Builder{}, &config.ServerBoks{Commit: commitA, SHA256: map[string]string{"amd64": sum(a)}}, served(a, &fetched), nil); err != nil {
 		t.Fatal(err)
 	}
 	for f, body := range map[string]string{
-		".boks/_server/policy.json":     `{"newer":true}`,
+		".boks/_server/policy.json":     `{"revision":1,"floor":0,"trusted_proxies":["10.0.0.0/8"]}`,
 		".boks/_proxy/routes/site.json": `{"app":"site","routes":[]}`,
 	} {
 		p := filepath.Join(h.dir, f)
@@ -331,31 +334,41 @@ func TestInstallBoksAsksTheBuildOfThePolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A build that reads the policy as strictly as boks does, knowing no field "newer".
-	b := []byte("#!/bin/sh\ncase \"$1\" in\nversion) echo " + commitB + ";;\n" +
-		"proxy-config) cat > .seen-routes; if grep -q newer .boks/_server/policy.json; then echo 'reading policy: unknown field \"newer\"' >&2; exit 1; fi;;\nesac\n")
+	// A build older than trusted_proxies: it refuses the field in the policy it reads — the server's for
+	// `proxy-config`, the one on stdin for `proxy-config check` — and keeps what it was asked.
+	b := []byte("#!/bin/sh\ncase \"$1 $2\" in\n\"version \") echo " + commitB + ";;\n" +
+		"\"proxy-config \") cat > .asked; grep -q trusted_proxies .boks/_server/policy.json && { echo 'unknown field \"trusted_proxies\"' >&2; exit 1; }; true;;\n" +
+		"\"proxy-config check\") cat > .asked; grep -q trusted_proxies .asked && { echo 'unknown field \"trusted_proxies\"' >&2; exit 1; }; true;;\n" +
+		"*) exit 2;;\nesac\n")
 	sb := &config.ServerBoks{Commit: commitB, SHA256: map[string]string{"amd64": sum(b)}}
-	err := InstallBoks(ctx, h, &strings.Builder{}, sb, served(b, &fetched))
-	if err == nil || !strings.Contains(err.Error(), `does not assemble the proxy's config`) || !strings.Contains(err.Error(), `unknown field "newer"`) {
-		t.Errorf("err %v", err)
+	asked := func() string { s, _ := os.ReadFile(filepath.Join(h.dir, ".asked")); return string(s) }
+	for name, policy := range map[string]*proxy.Policy{
+		"install":                 nil,
+		"apply keeping the field": {Revision: 2, TrustedProxies: []string{"10.0.0.0/8"}},
+	} {
+		err := InstallBoks(ctx, h, &strings.Builder{}, sb, served(b, &fetched), policy)
+		if err == nil || !strings.Contains(err.Error(), "refused the proxy's config") || !strings.Contains(err.Error(), `unknown field "trusted_proxies"`) {
+			t.Errorf("%s: err %v", name, err)
+		}
+		if got := h.link(t); got != "../_server/bin/boks-"+commitA {
+			t.Errorf("%s: the link names %q", name, got)
+		}
+		if left, _ := filepath.Glob(filepath.Join(h.dir, binDir, "boks-"+commitB+"*")); len(left) > 0 {
+			t.Errorf("%s: the refused build is left on the server", name)
+		}
+		if !strings.Contains(asked(), `"app":"site"`) {
+			t.Errorf("%s: the build was asked %q, without the server's routes", name, asked())
+		}
 	}
-	if got := h.link(t); got != "../_server/bin/boks-"+commitA {
-		t.Errorf("the link names %q", got)
-	}
-	if left, _ := filepath.Glob(filepath.Join(h.dir, binDir, "boks-"+commitB+"*")); len(left) > 0 {
-		t.Error("the refused build is left on the server")
-	}
-	if seen, _ := os.ReadFile(filepath.Join(h.dir, ".seen-routes")); !strings.Contains(string(seen), `"app":"site"`) {
-		t.Errorf("the build was asked with the routes %q", seen)
-	}
-	// The policy it reads, and the same build is installed.
-	if err := os.WriteFile(filepath.Join(h.dir, ".boks/_server/policy.json"), []byte(`{}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := InstallBoks(ctx, h, &strings.Builder{}, sb, served(b, &fetched)); err != nil {
+	// The apply that rolls back to it drops the field: the build reads that policy, and is installed
+	// though the server's still has the field.
+	if err := InstallBoks(ctx, h, &strings.Builder{}, sb, served(b, &fetched), &proxy.Policy{Revision: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if got := h.link(t); got != "../_server/bin/boks-"+commitB {
 		t.Errorf("the link names %q", got)
+	}
+	if !strings.Contains(asked(), `"revision":2`) {
+		t.Errorf("the build was asked %q, not of the policy to apply", asked())
 	}
 }

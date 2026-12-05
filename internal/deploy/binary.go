@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -125,11 +124,12 @@ func CheckBoks(ctx context.Context, r remote.Runner, log io.Writer, b *config.Se
 
 // InstallBoks makes b the server's boks: the build for the server's architecture is fetched here, checked
 // against the sha256 server.yml writes, written beside the others, checked again there — the sum, what
-// the build says its commit is, and that it assembles the proxy's config of the policy and routes the
-// server has (#164) — and only then named by the link, in one rename. Anything that fails
+// the build says its commit is, and that it assembles the proxy's config it will be asked for once
+// linked (#164; proxy.QuestionOf: policy, or with nil the server's) — and only then named by the link,
+// in one rename. Anything that fails
 // leaves the boks that ran. A server whose link names b's build, of the right sum, is left alone. Builds
 // other than the new one and the one it replaced are removed.
-func InstallBoks(ctx context.Context, r remote.Runner, log io.Writer, b *config.ServerBoks, fetch Fetch) error {
+func InstallBoks(ctx context.Context, r remote.Runner, log io.Writer, b *config.ServerBoks, fetch Fetch, policy *proxy.Policy) error {
 	p, err := planBoks(ctx, r, b)
 	if err != nil {
 		return err
@@ -142,16 +142,9 @@ func InstallBoks(ctx context.Context, r remote.Runner, log io.Writer, b *config.
 	if err != nil {
 		return err
 	}
-	// The routes as a deploy hands them to the server's boks: once linked, the new build assembles every
-	// deploy's config from these and policy.json, strictly, and a build that cannot read them — older
-	// than a field the policy has — would refuse every site's deploy until another install.
-	fs, err := proxy.Fragments(ctx, r)
+	ask, err := proxy.QuestionOf(ctx, r, policy)
 	if err != nil {
 		return fmt.Errorf("boks: %w; nothing was changed", err)
-	}
-	routes, err := json.Marshal(fs)
-	if err != nil {
-		return err
 	}
 	// Written beside the build it may replace — the link may name a build of the same commit whose file
 	// is not of the sum — and put in its place only once checked, so a refusal removes the new file alone.
@@ -168,15 +161,16 @@ func InstallBoks(ctx context.Context, r remote.Runner, log io.Writer, b *config.
 			"chmod 700 " + n + " && " +
 			"[ \"$(sha256sum " + n + " | cut -d' ' -f1)\" = " + remote.Quote(p.want) + " ] || { rm -f " + n + "; echo 'boks: the build written differs from the one fetched' >&2; exit 1; }\n" +
 			"v=$(" + n + " version 2>&1) && [ \"$v\" = " + remote.Quote(b.Commit) + " ] || { rm -f " + n + "; echo \"boks: the build says it is $v, not " + b.Commit + "\" >&2; exit 1; }\n" +
-			// stdin is the routes; nothing above reads it.
-			"e=$(" + n + " " + proxy.AssembleCommand + " 2>&1 >/dev/null) || { rm -f " + n + "; echo \"boks: the build " + short(b.Commit) +
-			" does not assemble the proxy's config of this server's policy and routes: $e\" >&2; exit 1; }\n" +
+			// stdin is the question's; nothing above reads it.
+			"e=$(" + n + " " + strings.Join(ask.Args, " ") + " 2>&1 >/dev/null) || { rm -f " + n + "; echo \"boks: the build " + short(b.Commit) +
+			" refused the proxy's config it will assemble once linked (a build older than the policy or the routes, " +
+			"or the server lacking what they need): $e\" >&2; exit 1; }\n" +
 			"mv -f " + n + " " + q + " || { rm -f " + n + "; exit 1; }\n" +
 			"prev=" + prev + "\n" +
 			"mkdir -p .boks/bin && ln -sfn " + remote.Quote(p.rel) + " " + binLink + ".new && mv -f " + binLink + ".new " + binLink + " || { echo 'boks: the link was not switched' >&2; exit 1; }\n" +
 			// Kept: the new build and the one it replaced, to go back to by hand.
 			"for f in " + binDir + "/boks-*; do case \"../_server/bin/${f##*/}\" in " + remote.Quote(p.rel) + "|\"$prev\") ;; *) rm -f \"$f\";; esac; done; true"
-	if _, err := r.Pipe(ctx, routes, "sh", "-c", script); err != nil {
+	if _, err := r.Pipe(ctx, ask.In, "sh", "-c", script); err != nil {
 		return fmt.Errorf("boks: %w; the boks that ran is left", err)
 	}
 	fmt.Fprintf(log, "boks: runs %s\n", short(b.Commit))
