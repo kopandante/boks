@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -18,7 +18,6 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -678,21 +677,6 @@ func TestASweepInAStormKeepsItsClaims(t *testing.T) {
 	wg.Wait()
 }
 
-// A request cut off before its answer — no status, no type: the client gone or the upstream timed out —
-// is counted as the page it asked for (review of boks#207: 20 of them reached the app uncounted).
-func TestACutOffClaimCounts(t *testing.T) {
-	fixture(t)
-	h, _ := provisioned(t, rules)
-	cut := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error { return context.Canceled })
-	const ip = "198.51.100.31"
-	for range 3 {
-		h.ServeHTTP(httptest.NewRecorder(), request(ip, "/ru", "Sec-Fetch-Dest", "image"), cut)
-	}
-	if got := shared.counters(ip); got["pages"] != 3 {
-		t.Errorf("want three pages counted, got %v", got)
-	}
-}
-
 // A visitor's page loading its images by the hundred at once: past the limit in flight some are refused,
 // none is counted, and the address is not banned.
 func TestManyImagesAtOnceBanNoOne(t *testing.T) {
@@ -784,47 +768,39 @@ func TestACutOffDownloadSettlesItsClaim(t *testing.T) {
 	}
 }
 
-// An app Caddy cannot reach — restarting in a deploy, down after an OOM — rendered nothing: the images
-// of pages reloaded meanwhile count for nothing and ban no one (review of boks#207 at e8c42fa: five
-// images at 502 banned). reverse_proxy's transport says so to a closed port; with no upstream up, 503.
-func TestAnAppUnreachableCountsNothing(t *testing.T) {
+// A claim the app left with no answer counts for nothing: the visitor gone off the page (499), the app
+// hung (504), fallen mid-answer (502) or unreachable (502, 503), Caddy's panic before the headers. The
+// images of pages reloaded meanwhile ban no one (review of boks#207 at 2dc9b53: banned on the fourth).
+func TestAClaimLeftUnansweredCountsNothing(t *testing.T) {
 	fixture(t)
-	h, _ := provisioned(t, rules)
-	ctx, cancel := caddy.NewContext(caddy.Context{Context: context.Background()})
-	t.Cleanup(cancel)
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	h, _ := provisioned(t, rules) // pages 3/1m
+	failing := func(code int, err error) caddyhttp.Handler {
+		return caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error { return caddyhttp.Error(code, err) })
 	}
-	closed := ln.Addr().String()
-	ln.Close()
-	// reverse_proxy's transport to a closed port, and the 502 reverse_proxy makes of its error.
-	tr := &reverseproxy.HTTPTransport{}
-	if err := tr.Provision(ctx); err != nil {
-		t.Fatal(err)
-	}
-	_, dialErr := tr.RoundTrip(httptest.NewRequest(http.MethodGet, "http://"+closed+"/", nil))
-	if !errors.As(dialErr, new(reverseproxy.DialError)) {
-		t.Fatalf("want the transport's DialError, got %T %v", dialErr, dialErr)
-	}
-	proxy := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-		return caddyhttp.Error(http.StatusBadGateway, dialErr)
-	})
-	const ip = "198.51.100.41"
-	for range 10 {
-		h.ServeHTTP(httptest.NewRecorder(), request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), proxy)
-	}
-	down := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
-		return caddyhttp.Error(http.StatusServiceUnavailable, errors.New("no upstreams available"))
-	})
-	for range 10 {
-		h.ServeHTTP(httptest.NewRecorder(), request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), down)
-	}
-	if got := shared.counters(ip); len(got) != 0 {
-		t.Errorf("want nothing counted, got %v", got)
-	}
-	if code := serve(t, h, request(ip, "/en/encar/1")); code != 200 {
-		t.Errorf("a page after the app is back: %d", code)
+	for i, next := range []caddyhttp.Handler{
+		failing(499, context.Canceled),
+		failing(http.StatusGatewayTimeout, context.DeadlineExceeded),
+		failing(http.StatusBadGateway, io.ErrUnexpectedEOF),
+		failing(http.StatusBadGateway, errors.New("dial tcp 10.240.0.5:3000: connect: connection refused")),
+		failing(http.StatusServiceUnavailable, errors.New("no upstreams available")),
+		caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error { panic(http.ErrAbortHandler) }),
+	} {
+		ip := fmt.Sprintf("198.51.100.%d", 50+i)
+		for range 10 {
+			func() {
+				defer func() { _ = recover() }()
+				h.ServeHTTP(httptest.NewRecorder(), request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), next)
+			}()
+		}
+		if got := shared.counters(ip); len(got) != 0 {
+			t.Errorf("answer %d: want nothing counted, got %v", i, got)
+		}
+		if got := shared.held(ip); len(got) != 0 {
+			t.Errorf("answer %d: want no claim held, got %v", i, got)
+		}
+		if code := serve(t, h, request(ip, "/en/encar/1")); code != 200 {
+			t.Errorf("answer %d: a page after: %d", i, code)
+		}
 	}
 }
 

@@ -27,7 +27,6 @@ import (
 
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
-	"github.com/caddyserver/caddy/v2/modules/caddyhttp/reverseproxy"
 	"go.uber.org/zap"
 )
 
@@ -64,8 +63,7 @@ var assetDest = []string{"image", "video", "audio", "font", "style", "script"}
 // file says whether a response is the file a subresource is, and not a page the app rendered: a type
 // other than HTML or the RSC payload Next.js renders a page into, or a 304 of the visitor's cache, which
 // carries no type. A forged Sec-Fetch-Dest: image on /ru got the page uncounted, the render and its
-// Convex actions included (kopandante/todo#320); a request cut off before its answer — the client
-// gone, the upstream timed out — is no file either. A real subresource answered with a page is a
+// Convex actions included (kopandante/todo#320). A real subresource answered with a page is a
 // broken image's 404 or a favicon a site serves from a route: 54 of them in 14 days on hb-sites, at most
 // 8 a minute from an address (Loki, 22.11–05.12.2026).
 func file(status int, h http.Header) bool {
@@ -76,16 +74,13 @@ func file(status int, h http.Header) bool {
 	return t != "" && !strings.HasPrefix(t, "text/html") && !strings.HasPrefix(t, "text/x-component")
 }
 
-// rendered says whether the app may have rendered a page for a claimed subresource: it answered with
-// no file, or was cut off before it answered. An app Caddy could not reach — down, restarting in a
-// deploy — rendered nothing, and the images of a page reloaded meanwhile ban no one.
-func rendered(rec caddyhttp.ResponseRecorder, err error) bool {
-	if rec.Status() != 0 {
-		return !file(rec.Status(), rec.Header())
-	}
-	var dial reverseproxy.DialError
-	var he caddyhttp.HandlerError
-	return !errors.As(err, &dial) && !(errors.As(err, &he) && he.StatusCode == http.StatusServiceUnavailable)
+// rendered says whether the app answered a claimed subresource with a page. A claim left with no answer
+// — the visitor gone off the page, the app hung (504) or fallen mid-answer (502), Caddy unable to reach
+// it — counts for nothing: a page's images meanwhile would ban its visitor, an office behind one address
+// with it (review of boks#207 at 2dc9b53). What a client cutting off each forged request before its answer
+// still gets is the claims' budget: no more than a rule's limit and one past it at the app at a time.
+func rendered(rec caddyhttp.ResponseRecorder) bool {
+	return rec.Status() != 0 && !file(rec.Status(), rec.Header())
 }
 
 // maxRules bounds the rules of a handler: a request's rules are a bit each of a uint64.
@@ -287,7 +282,7 @@ func (h *Handler) Validate() error {
 // flagged, nor refused: its address's other requests are, and its ban still holds for them. With the heuristics on, a request with the strong sign goes to its fingerprint's cluster first,
 // and in mode ban a banned fingerprint's flagged requests get 403 from any address. ACME's challenge
 // never gets here: Caddy answers it before any route, and boks's ban route leaves it out by its matcher.
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) (err error) {
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyhttp.Handler) error {
 	addr, ok := clientAddr(r)
 	if !ok {
 		return next.ServeHTTP(w, r)
@@ -335,7 +330,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	rec := caddyhttp.NewResponseRecorder(w, nil, nil)
 	// Deferred: a client that cuts a download off makes Caddy panic with http.ErrAbortHandler, and the
 	// claim is settled all the same.
-	defer func() { h.settle(r, addr, claimed, rendered(rec, err)) }()
+	defer func() { h.settle(r, addr, claimed, rendered(rec)) }()
 	return next.ServeHTTP(rec, r)
 }
 
