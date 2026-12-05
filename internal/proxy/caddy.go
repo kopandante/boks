@@ -344,6 +344,7 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		if err := policyRoutes(p, hs, fragments, s, name == "https"); err != nil {
 			return nil, err
 		}
+		s.Routes = append([]caddyRoute{oddHostRoute()}, s.Routes...)
 	}
 	// A host no route names gets 404, as it did from kamal-proxy: Caddy alone answers it with an
 	// empty 200, which reads as a working site that lost its content.
@@ -387,6 +388,22 @@ func policyGate(p Policy) ([]gateHandler, error) {
 		return nil, nil
 	}
 	return gateHandlers(p)
+}
+
+// canonicalHost is a Host that Caddy routes by the name the app sees too: printable ASCII without a
+// colon, or an IPv6 literal, then a port of digits if any. Caddy routes `host:` and `host:abc` as host,
+// and by HTTP/2 `ſ` as `s` and the Kelvin sign as `k` (strings.EqualFold), while Go rewrites a name
+// that is not ASCII to punycode before the app: an app that decides by Host — a stand's password on
+// its -dev host — took the request for another host's (boks#198). Labels `xn--` stay: a route may name
+// one (chatwoot.xn--80aqxgn.com on hb-sites).
+const canonicalHost = `^(?:\[[0-9A-Fa-f:.]+\]|[\x21-\x39\x3b-\x5a\x5c\x5e-\x7e]*)(?::[0-9]+)?$`
+
+// oddHostRoute answers 400 to a request whose Host is not canonicalHost, before the policy and the
+// routes: no app gets a request routed by a name other than the one it is handed. In the access log of
+// hb-sites over 14 days to 05.12 it took nothing but the 15 probes of the review that found it.
+func oddHostRoute() caddyRoute {
+	return caddyRoute{Match: []match{{Not: []match{{HeaderRegexp: map[string]regexpMatch{"Host": {Pattern: canonicalHost}}}}}},
+		Handle: []handler{{Handler: "static_response", StatusCode: 400}}, Terminal: true}
 }
 
 // policyRoutes put the policy's routes before the apps' routes, the redirect and the 404 of one server:
