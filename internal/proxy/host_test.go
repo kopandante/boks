@@ -48,14 +48,14 @@ func TestOddHostIsRefusedFirst(t *testing.T) {
 	}
 	re := regexp.MustCompile(canonicalHost)
 	for _, h := range []string{"reports-dev.kopanda.win", "reports-dev.kopanda.win:443", "152.70.59.137:80",
-		"chatwoot.xn--80aqxgn.com", "Reports-Dev.Kopanda.Win", "[2001:db8::1]", "[2001:db8::1]:8443", "localhost", ""} {
+		"chatwoot.xn--80aqxgn.com", "Reports-Dev.Kopanda.Win", "[2001:db8::1]", "[2001:db8::1]:8443", "[::ffff:1.2.3.4]", "[::1]", "localhost", ""} {
 		if !re.MatchString(h) {
 			t.Errorf("%q refused", h)
 		}
 	}
 	for _, h := range []string{"reports-dev.kopanda.win:", "reports-dev.kopanda.win:abc", "reports-dev.kopanda.win:44a",
 		"reportſ-dev.kopanda.win", "reports-dev.Kopanda.win", "отчёты.рф", "a b", "a\tb", "a:1:2", "[2001:db8::1]:",
-		"[evil]", "a]b", "[::1", "a.b:443/x\n", "[bad.de]", "[bad.de]:443", "[152.70.59.137]", "[152.70.59.137]:80", "[cafe]"} {
+		"[evil]", "a]b", "[::1", "a.b:443/x\n", "[bad.de]", "[bad.de]:443", "[152.70.59.137]", "[152.70.59.137]:80", "[cafe]", "[de:ad.be.ef]", "[0:0.cafe.de]:443", "[de:1.2.3.4]", "[::ffff:bad.de]"} {
 		if re.MatchString(h) {
 			t.Errorf("%q passed", h)
 		}
