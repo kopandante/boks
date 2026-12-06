@@ -727,7 +727,7 @@ func (c *Config) validate() error {
 	if c.StopSignal != "" && !signalRe.MatchString(c.StopSignal) {
 		return fmt.Errorf("stop_signal: %q must be a signal name such as SIGINT or SIGQUIT", c.StopSignal)
 	}
-	if err := c.validateStopTimeout(); err != nil {
+	if err := c.ValidateStopTimeout(); err != nil {
 		return err
 	}
 	if err := c.Cert.validate(); err != nil {
@@ -1252,11 +1252,13 @@ func (c *Config) HookTag() *regexp.Regexp {
 // ValidAppName says whether name is one an app may have: what `app:` takes.
 func ValidAppName(name string) bool { return nameRe.MatchString(name) && name != "bin" }
 
-// maxStopTimeout bounds stop_timeout: boks waits out each stop in a deploy, and a stop that may take
-// longer than a deploy's own budget is a typo, not a drain.
-const maxStopTimeout = 5 * time.Minute
+// maxStopTimeout bounds stop_timeout. A stop-first deploy stops the old copies while it holds the server's
+// admission lock, which other deploys on the server wait for at most five minutes (deploy.defaultAdmitWait):
+// a stop as long as that would fail every other deploy there. Two minutes is far above any drain.
+const maxStopTimeout = 2 * time.Minute
 
-func (c *Config) validateStopTimeout() error {
+// ValidateStopTimeout checks stop_timeout as a deploy and a rollback take it.
+func (c *Config) ValidateStopTimeout() error {
 	if c.StopTimeout == "" {
 		return nil
 	}

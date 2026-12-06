@@ -1773,7 +1773,7 @@ func TestDeployRecordsWhatItRan(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := parse(t, onePort)
-	if snap.Version != release.FormatVersion || snap.ID != "demo-v2-1700000000" || snap.App != "demo" ||
+	if snap.Version != release.WrittenVersion(snap) || snap.ID != "demo-v2-1700000000" || snap.App != "demo" ||
 		snap.Image != "ghcr.io/x/y" || snap.Digest != "sha256:abc" || snap.Tag != "v2" ||
 		!reflect.DeepEqual(snap.Ports, cfg.Ports) || !reflect.DeepEqual(snap.Volumes, cfg.Volumes) ||
 		!reflect.DeepEqual(snap.Networks, []config.Network{{Name: "boks-demo", Aliases: []string{"demo"}}}) || snap.Network != "" || !snap.TLS || !snap.CreatedAt.Equal(time.Unix(1700000000, 0)) ||

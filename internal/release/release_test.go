@@ -312,8 +312,14 @@ func TestSaveWritesTheFormatVersion(t *testing.T) {
 	if err := Save(context.Background(), f, Snapshot{ID: "demo-v1-1", App: "demo"}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(f.writes[".boks/demo/releases/demo-v1-1.json"], fmt.Sprintf(`"version": %d`, FormatVersion)) {
-		t.Errorf("a snapshot must say which format it is: %s", f.writes[".boks/demo/releases/demo-v1-1.json"])
+	if !strings.Contains(f.writes[".boks/demo/releases/demo-v1-1.json"], `"version": 12`) {
+		t.Errorf("a snapshot without a stop timeout is written for the previous boks: %s", f.writes[".boks/demo/releases/demo-v1-1.json"])
+	}
+	if err := Save(context.Background(), f, Snapshot{ID: "demo-v2-2", App: "demo", StopTimeout: "30s"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(f.writes[".boks/demo/releases/demo-v2-2.json"], fmt.Sprintf(`"version": %d`, FormatVersion)) {
+		t.Errorf("a snapshot with a stop timeout must say the format that carries it: %s", f.writes[".boks/demo/releases/demo-v2-2.json"])
 	}
 }
 

@@ -236,6 +236,10 @@ func reproducible(ctx context.Context, r remote.Runner, cfg *config.Config, id s
 	if err := restored(cfg, snapshot).CheckListen(); err != nil {
 		return "", nil, fmt.Errorf("release %s cannot be reproduced: %w", id, err)
 	}
+	// So is the stop timeout: a damaged one (-1s, a bare 30) would reach `docker run` unchecked.
+	if err := restored(cfg, snapshot).ValidateStopTimeout(); err != nil {
+		return "", nil, fmt.Errorf("release %s cannot be reproduced: %w", id, err)
+	}
 	// The reservation and the limit are checked together as a deploy checks them: docker refuses a
 	// reservation above the limit only at `docker run`, after a stop-first rollback stopped the running
 	// copy. A snapshot without a reservation is left as it ran.

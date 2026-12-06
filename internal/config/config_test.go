@@ -855,7 +855,7 @@ func TestParseStopTimeout(t *testing.T) {
 	if cfg, err = Parse([]byte(bot)); err != nil || cfg.StopSeconds() != "" {
 		t.Errorf("unset leaves docker's own: %q %v", cfg.StopSeconds(), err)
 	}
-	for _, v := range []string{"0s", "-5s", "1500ms", "30", "6m", "x"} {
+	for _, v := range []string{"0s", "-5s", "1500ms", "30", "3m", "x"} {
 		if _, err := Parse([]byte(bot + "stop_timeout: " + v + "\n")); err == nil || !strings.Contains(err.Error(), "stop_timeout") {
 			t.Errorf("stop_timeout %s: want a refusal, got %v", v, err)
 		}

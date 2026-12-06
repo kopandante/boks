@@ -654,3 +654,20 @@ func TestStopTimeoutIsPassedRecordedAndRestored(t *testing.T) {
 		t.Errorf("want the warning: %s", log.String())
 	}
 }
+
+// A damaged stop timeout in a snapshot is refused before anything stops, as a deploy refuses it.
+func TestRollbackRefusesADamagedStopTimeout(t *testing.T) {
+	for _, v := range []string{"-1s", "30", "10m"} {
+		g := botReleases("healthy")
+		g.out["cat .boks/bot/releases/bot-v1-1.json"] = `{"version":13,"id":"bot-v1-1","app":"bot","image":"ghcr.io/x/bot","tag":"v1",
+		"digest":"sha256:old","ports":[],"networks":[{"name":"boks-bot","aliases":["bot"]}],"env_path":".boks/bot/bot-v1-1.env",
+		"stop_timeout":"` + v + `"}`
+		err := Rollback(context.Background(), g, io.Discard, parse(t, noPorts), "", quick())
+		if err == nil || !strings.Contains(err.Error(), "stop_timeout") {
+			t.Errorf("stop_timeout %s: want a refusal, got %v", v, err)
+		}
+		if g.callAt("docker stop") >= 0 || g.callAt("docker run") >= 0 {
+			t.Errorf("stop_timeout %s: nothing may change before the refusal: %v", v, g.calls)
+		}
+	}
+}
