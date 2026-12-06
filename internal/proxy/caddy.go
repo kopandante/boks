@@ -417,8 +417,9 @@ func redactLog(prefixes []string) *logging {
 		return nil
 	}
 	f := fieldFilter{Filter: "regexp", Regexp: redactPattern(prefixes) + `[^?]+`, Value: "${1}" + Redacted}
-	// proxy/ban and proxy/gate log the decoded path, which has no query: a ? in it was a %3F of the secret.
-	decoded := fieldFilter{Filter: "regexp", Regexp: redactPattern(prefixes) + `.+`, Value: "${1}" + Redacted}
+	// proxy/ban and proxy/gate log the decoded path, which has no query: a ? or a newline in it, before the
+	// prefix or after, was a %3F or a %0A of the request.
+	decoded := fieldFilter{Filter: "regexp", Regexp: strings.Replace(redactPattern(prefixes), `(?i)^((?:[^?]*?/)?`, `(?is)^((?:.*?/)?`, 1) + `.+`, Value: "${1}" + Redacted}
 	return &logging{Logs: map[string]logSink{"default": {Encoder: logEncoder{Format: "filter", Wrap: &logEncoder{Format: "json"},
 		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": decoded}}}}}
 }

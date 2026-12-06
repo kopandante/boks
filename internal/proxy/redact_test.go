@@ -79,8 +79,11 @@ func TestLogRedactHidesThePathsSecret(t *testing.T) {
 			}
 		}
 	}
-	if got := regexp.MustCompile(enc.Fields["path"].Regexp).ReplaceAllString("/auth/part1?part2", enc.Fields["path"].Value); got != "/auth/"+Redacted {
-		t.Errorf("path: a decoded %%3F kept %q", got)
+	for in, want := range map[string]string{"/auth/part1?part2": "/auth/" + Redacted, "/x?/auth/9f2c1e7b0a": "/x?/auth/" + Redacted,
+		"/auth/abc\ndef": "/auth/" + Redacted, "/x\n/auth/9f2c": "/x\n/auth/" + Redacted} {
+		if got := regexp.MustCompile(enc.Fields["path"].Regexp).ReplaceAllString(in, enc.Fields["path"].Value); got != want {
+			t.Errorf("path: a decoded %%3F or %%0A: %q became %q, want %q", in, got, want)
+		}
 	}
 	// A prefix is a literal, whatever it holds.
 	_, l = redactedConfig(t, "/a.b")
