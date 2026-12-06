@@ -616,3 +616,58 @@ func TestRollbackRestoresTheSchedulesOfTheRelease(t *testing.T) {
 		t.Errorf("the running copy must be left alone: %v", g.calls)
 	}
 }
+
+// The stop timeout is the release's: a deploy passes it to docker and records it, a rollback runs the
+// recorded one, and a release recorded without it stops after docker's own 10s.
+func TestStopTimeoutIsPassedRecordedAndRestored(t *testing.T) {
+	f := routelessFake("healthy")
+	if err := Run(context.Background(), f, io.Discard, parse(t, noPorts+"stop_timeout: 30s\n"), "v2", quick()); err != nil {
+		t.Fatal(err)
+	}
+	if run := f.calls[f.callAt("docker run")]; !strings.Contains(run, " --stop-timeout 30 ") {
+		t.Errorf("want the timeout among the options: %s", run)
+	}
+	if snap := f.uploads[".boks/bot/releases/bot-v2-1700000000.json"]; !strings.Contains(snap, `"stop_timeout": "30s"`) {
+		t.Errorf("the release must record the timeout: %s", snap)
+	}
+
+	g := botReleases("healthy")
+	g.out["cat .boks/bot/releases/bot-v1-1.json"] = `{"version":13,"id":"bot-v1-1","app":"bot","image":"ghcr.io/x/bot","tag":"v1",
+		"digest":"sha256:old","ports":[],"networks":[{"name":"boks-bot","aliases":["bot"]}],"env_path":".boks/bot/bot-v1-1.env",
+		"stop_timeout":"25s"}`
+	if err := Rollback(context.Background(), g, io.Discard, parse(t, noPorts), "", quick()); err != nil {
+		t.Fatal(err)
+	}
+	if run := g.calls[g.callAt("docker run")]; !strings.Contains(run, " --stop-timeout 25 ") {
+		t.Errorf("the restored copy must stop with the recorded timeout: %s", run)
+	}
+
+	h := botReleases("healthy")
+	var log strings.Builder
+	if err := Rollback(context.Background(), h, &log, parse(t, noPorts+"stop_timeout: 30s\n"), "", quick()); err != nil {
+		t.Fatal(err)
+	}
+	if run := h.calls[h.callAt("docker run")]; strings.Contains(run, "--stop-timeout") {
+		t.Errorf("a release recorded without it runs with docker's own: %s", run)
+	}
+	if !strings.Contains(log.String(), "recorded without a stop_timeout") {
+		t.Errorf("want the warning: %s", log.String())
+	}
+}
+
+// A damaged stop timeout in a snapshot is refused before anything stops, as a deploy refuses it.
+func TestRollbackRefusesADamagedStopTimeout(t *testing.T) {
+	for _, v := range []string{"-1s", "30", "10m"} {
+		g := botReleases("healthy")
+		g.out["cat .boks/bot/releases/bot-v1-1.json"] = `{"version":13,"id":"bot-v1-1","app":"bot","image":"ghcr.io/x/bot","tag":"v1",
+		"digest":"sha256:old","ports":[],"networks":[{"name":"boks-bot","aliases":["bot"]}],"env_path":".boks/bot/bot-v1-1.env",
+		"stop_timeout":"` + v + `"}`
+		err := Rollback(context.Background(), g, io.Discard, parse(t, noPorts), "", quick())
+		if err == nil || !strings.Contains(err.Error(), "stop_timeout") {
+			t.Errorf("stop_timeout %s: want a refusal, got %v", v, err)
+		}
+		if g.callAt("docker stop") >= 0 || g.callAt("docker run") >= 0 {
+			t.Errorf("stop_timeout %s: nothing may change before the refusal: %v", v, g.calls)
+		}
+	}
+}

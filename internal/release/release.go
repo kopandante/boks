@@ -48,8 +48,11 @@ import (
 // as if it could still grow to its whole limit, and the release would run without its soft limit.
 // Version 12 added the CPU and pids limits: a boks that drops them would bring a release back with
 // no CPU cap and the default pids limit, whatever it ran with. An older snapshot reads as no CPU cap,
-// and its pids limit is today's config's: it ran with none boks set.
-const FormatVersion = 12
+// and its pids limit is today's config's: it ran with none boks set. Version 13 added the stop timeout:
+// a boks that drops it would stop a rolled-back release after docker's 10s, killing its drain. A snapshot
+// without one is still written as 12 (Save): a boks of the previous version reads it, so an app that never
+// sets stop_timeout keeps working with a pinned older boks (CI) beside a newer one.
+const FormatVersion = 13
 
 // Snapshot is what a release ran: the image and the digest actually pulled, its ports with their
 // routes (hosts, TLS, the certificate's domains), volumes, network and environment file — enough
@@ -103,6 +106,9 @@ type Snapshot struct {
 	// empty when the release ran with the image's own, and before version 7.
 	Command    []string `json:"command,omitempty"`
 	StopSignal string   `json:"stop_signal,omitempty"`
+	// StopTimeout is how long `docker stop` waited before the kill; empty when the release ran with
+	// docker's own, and before version 13.
+	StopTimeout string `json:"stop_timeout,omitempty"`
 	// Schedules are the jobs cron runs in the serving copy; their commands are kept under JobsDir of
 	// this release. Empty when it had none, and before version 8.
 	Schedules []config.Schedule `json:"schedules,omitempty"`
@@ -168,10 +174,19 @@ func SetServing(ctx context.Context, r remote.Runner, app, id, container string)
 func currentPath(app string) string { return path.Join(Dir(app), "current") }
 func journalPath(app string) string { return path.Join(Dir(app), "journal.jsonl") }
 
+// WrittenVersion is the format Save writes s in: FormatVersion, or 12 when s has nothing of 13 (no stop
+// timeout), so that a boks of the previous version still reads it.
+func WrittenVersion(s Snapshot) int {
+	if s.StopTimeout == "" {
+		return 12
+	}
+	return FormatVersion
+}
+
 // Save writes a snapshot. The write is atomic because a half-written snapshot is worse than a
 // missing one: rollback would run something that never existed.
 func Save(ctx context.Context, r remote.Runner, s Snapshot) error {
-	s.Version = FormatVersion
+	s.Version = WrittenVersion(s)
 	body, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err

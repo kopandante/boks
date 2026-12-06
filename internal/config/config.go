@@ -333,6 +333,11 @@ type Config struct {
 	// StopSignal is what `docker stop` sends in place of the image's STOPSIGNAL (SIGTERM unless the
 	// image says otherwise): self-hosted Convex shuts down cleanly on SIGINT.
 	StopSignal string `yaml:"stop_signal"`
+	// StopTimeout is how long `docker stop` waits after the stop signal before it kills the container,
+	// a whole number of seconds such as 30s; empty leaves docker's own 10s. An app that drains its work
+	// on the signal (finishes requests in flight, flushes what it holds in memory) needs longer than that,
+	// or the kill cuts the drain.
+	StopTimeout string `yaml:"stop_timeout"`
 	// Schedules are commands cron runs inside the serving copy of the app.
 	Schedules []Schedule `yaml:"schedules"`
 	// Files are files of the app's repository the container reads, each `local:/container/path`,
@@ -721,6 +726,9 @@ func (c *Config) validate() error {
 	}
 	if c.StopSignal != "" && !signalRe.MatchString(c.StopSignal) {
 		return fmt.Errorf("stop_signal: %q must be a signal name such as SIGINT or SIGQUIT", c.StopSignal)
+	}
+	if err := c.ValidateStopTimeout(); err != nil {
+		return err
 	}
 	if err := c.Cert.validate(); err != nil {
 		return err
@@ -1243,3 +1251,31 @@ func (c *Config) HookTag() *regexp.Regexp {
 
 // ValidAppName says whether name is one an app may have: what `app:` takes.
 func ValidAppName(name string) bool { return nameRe.MatchString(name) && name != "bin" }
+
+// maxStopTimeout bounds stop_timeout. A stop-first deploy stops the old copies under the server's admission
+// lock, which other deploys there wait for at most five minutes (deploy.defaultAdmitWait), so every second
+// over docker's 10s is a second they may wait too. 30s covers the drain it exists for (edge kocars: 22s)
+// and adds at most 20s per stopped copy. The lock's other waits (deploy_timeout per port) are not bounded
+// by boks at all; that is older than this field.
+const maxStopTimeout = 30 * time.Second
+
+// ValidateStopTimeout checks stop_timeout as a deploy and a rollback take it.
+func (c *Config) ValidateStopTimeout() error {
+	if c.StopTimeout == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(c.StopTimeout)
+	if err != nil || d <= 0 || d > maxStopTimeout || d%time.Second != 0 {
+		return fmt.Errorf("stop_timeout: %q must be a whole number of seconds between 1s and %s, such as 30s", c.StopTimeout, maxStopTimeout)
+	}
+	return nil
+}
+
+// StopSeconds is StopTimeout in the whole seconds `docker run --stop-timeout` takes; empty when unset.
+func (c *Config) StopSeconds() string {
+	d, err := time.ParseDuration(c.StopTimeout)
+	if c.StopTimeout == "" || err != nil {
+		return ""
+	}
+	return strconv.Itoa(int(d / time.Second))
+}

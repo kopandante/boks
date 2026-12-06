@@ -64,6 +64,9 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	if cfg.StopSignal != "" && target.StopSignal == "" {
 		fmt.Fprintf(log, "warning: release %s was recorded without a stop_signal, so it stops with the image's STOPSIGNAL, not %s\n", id, cfg.StopSignal)
 	}
+	if cfg.StopTimeout != "" && target.StopTimeout == "" {
+		fmt.Fprintf(log, "warning: release %s was recorded without a stop_timeout, so docker kills it 10s after the stop signal, not %s\n", id, cfg.StopTimeout)
+	}
 	if len(cfg.Listen) > 0 && len(target.Listen) == 0 {
 		fmt.Fprintf(log, "warning: release %s was recorded without listen, so it publishes no port on the host, "+
 			"and clients on other servers cannot reach it\n", id)
@@ -124,6 +127,7 @@ func restored(cfg *config.Config, snapshot *release.Snapshot) *config.Config {
 	// And the command and stop signal: one the release did not record ran with the image's own.
 	target.Command = snapshot.Command
 	target.StopSignal = snapshot.StopSignal
+	target.StopTimeout = snapshot.StopTimeout
 	// And its schedules: cron follows the release that serves.
 	target.Schedules = snapshot.Schedules
 	// And the ports it published on the host: a release recorded without them published none.
@@ -230,6 +234,10 @@ func reproducible(ctx context.Context, r remote.Runner, cfg *config.Config, id s
 	// they are checked as a deploy would check them, so a snapshot that names a public address —
 	// damaged, or edited by hand — is not published past the firewall.
 	if err := restored(cfg, snapshot).CheckListen(); err != nil {
+		return "", nil, fmt.Errorf("release %s cannot be reproduced: %w", id, err)
+	}
+	// So is the stop timeout: a damaged one (-1s, a bare 30) would reach `docker run` unchecked.
+	if err := restored(cfg, snapshot).ValidateStopTimeout(); err != nil {
 		return "", nil, fmt.Errorf("release %s cannot be reproduced: %w", id, err)
 	}
 	// The reservation and the limit are checked together as a deploy checks them: docker refuses a

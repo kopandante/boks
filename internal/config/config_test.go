@@ -845,3 +845,19 @@ func TestParseImageDigest(t *testing.T) {
 		t.Errorf("registry with a port: %+v, %v", cfg, err)
 	}
 }
+
+func TestParseStopTimeout(t *testing.T) {
+	const bot = "app: cache\nimage: redis\nservers: [a]\nhealthcheck: {cmd: redis-cli ping}\n"
+	cfg, err := Parse([]byte(bot + "stop_timeout: 30s\n"))
+	if err != nil || cfg.StopSeconds() != "30" {
+		t.Fatalf("want 30 seconds, got %q %v", cfg.StopSeconds(), err)
+	}
+	if cfg, err = Parse([]byte(bot)); err != nil || cfg.StopSeconds() != "" {
+		t.Errorf("unset leaves docker's own: %q %v", cfg.StopSeconds(), err)
+	}
+	for _, v := range []string{"0s", "-5s", "1500ms", "30", "31s", "x"} {
+		if _, err := Parse([]byte(bot + "stop_timeout: " + v + "\n")); err == nil || !strings.Contains(err.Error(), "stop_timeout") {
+			t.Errorf("stop_timeout %s: want a refusal, got %v", v, err)
+		}
+	}
+}
