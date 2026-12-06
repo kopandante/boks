@@ -48,8 +48,9 @@ import (
 // as if it could still grow to its whole limit, and the release would run without its soft limit.
 // Version 12 added the CPU and pids limits: a boks that drops them would bring a release back with
 // no CPU cap and the default pids limit, whatever it ran with. An older snapshot reads as no CPU cap,
-// and its pids limit is today's config's: it ran with none boks set.
-const FormatVersion = 12
+// and its pids limit is today's config's: it ran with none boks set. Version 13 added the stop timeout:
+// a boks that drops it would stop a rolled-back release after docker's 10s, killing its drain.
+const FormatVersion = 13
 
 // Snapshot is what a release ran: the image and the digest actually pulled, its ports with their
 // routes (hosts, TLS, the certificate's domains), volumes, network and environment file — enough
@@ -103,6 +104,9 @@ type Snapshot struct {
 	// empty when the release ran with the image's own, and before version 7.
 	Command    []string `json:"command,omitempty"`
 	StopSignal string   `json:"stop_signal,omitempty"`
+	// StopTimeout is how long `docker stop` waited before the kill; empty when the release ran with
+	// docker's own, and before version 13.
+	StopTimeout string `json:"stop_timeout,omitempty"`
 	// Schedules are the jobs cron runs in the serving copy; their commands are kept under JobsDir of
 	// this release. Empty when it had none, and before version 8.
 	Schedules []config.Schedule `json:"schedules,omitempty"`

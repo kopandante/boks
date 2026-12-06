@@ -765,7 +765,7 @@ func record(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 		ID: name, App: cfg.App, Image: cfg.Image, Tag: tag, Digest: digest,
 		Ports: cfg.Ports, Volumes: cfg.Volumes, TLS: cfg.TLS, Networks: cfg.Networks(), Uses: cfg.Uses,
 		EnvPath: envFile(cfg.App, name, env), Memory: cfg.Memory, MemoryReservation: cfg.MemoryReservation, CPUs: cfg.CPUs, PidsLimit: cfg.PidsLimit, Replace: cfg.ReplaceMode(),
-		Healthcheck: cfg.Healthcheck, Files: files, Command: cfg.Command, StopSignal: cfg.StopSignal,
+		Healthcheck: cfg.Healthcheck, Files: files, Command: cfg.Command, StopSignal: cfg.StopSignal, StopTimeout: cfg.StopTimeout,
 		Previous: op.from, CreatedAt: now,
 	}
 	if cfg.Cert != nil {
@@ -1220,6 +1220,9 @@ func runOptions(cfg *config.Config, name, tag, ref, envPath string, binds []stri
 	}
 	if cfg.StopSignal != "" {
 		a = append(a, "--stop-signal", cfg.StopSignal)
+	}
+	if s := cfg.StopSeconds(); s != "" {
+		a = append(a, "--stop-timeout", s)
 	}
 	if envPath != "" {
 		a = append(a, "--env-file", envPath)
