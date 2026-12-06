@@ -1252,10 +1252,14 @@ func (c *Config) HookTag() *regexp.Regexp {
 // ValidAppName says whether name is one an app may have: what `app:` takes.
 func ValidAppName(name string) bool { return nameRe.MatchString(name) && name != "bin" }
 
-// maxStopTimeout bounds stop_timeout. A stop-first deploy stops the old copies while it holds the server's
-// admission lock, which other deploys on the server wait for at most five minutes (deploy.defaultAdmitWait):
-// a stop as long as that would fail every other deploy there. Two minutes is far above any drain.
-const maxStopTimeout = 2 * time.Minute
+// maxStopTimeout bounds stop_timeout: a minute is far above any drain (edge kocars needs 22s).
+const maxStopTimeout = time.Minute
+
+// stopFirstLockBudget bounds what a stop-first deploy may spend under the server's admission lock, which
+// other deploys on the server wait for at most five minutes (deploy.defaultAdmitWait): the old copy's
+// stop (stop_timeout) and the new copy's health wait (deploy_timeout). A failed new copy is stopped in
+// 2s (deploy.discardStopWait), and the rest — pull is done before the lock — fits in the minute left.
+const stopFirstLockBudget = 4 * time.Minute
 
 // ValidateStopTimeout checks stop_timeout as a deploy and a rollback take it.
 func (c *Config) ValidateStopTimeout() error {
@@ -1265,6 +1269,11 @@ func (c *Config) ValidateStopTimeout() error {
 	d, err := time.ParseDuration(c.StopTimeout)
 	if err != nil || d <= 0 || d > maxStopTimeout || d%time.Second != 0 {
 		return fmt.Errorf("stop_timeout: %q must be a whole number of seconds between 1s and %s, such as 30s", c.StopTimeout, maxStopTimeout)
+	}
+	if c.ReplaceMode() == ReplaceStopFirst {
+		if wait, err := time.ParseDuration(c.DeployTimeout); err == nil && d+wait > stopFirstLockBudget {
+			return fmt.Errorf("stop_timeout %s + deploy_timeout %s is over %s: a stop-first deploy holds the server's admission lock that long, and other deploys there give up at 5m", c.StopTimeout, c.DeployTimeout, stopFirstLockBudget)
+		}
 	}
 	return nil
 }

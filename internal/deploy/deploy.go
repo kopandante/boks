@@ -461,6 +461,9 @@ func keptOld(err error, again string, old []container) error {
 // The name is this run's, but container names are not unique across apps (`a` with tag `b-v1` and
 // `a-b` with tag `v1` share one), so a container under it that another app labelled is that app's:
 // this run's `docker run` lost the name to it and created nothing, and it is left alone.
+// discardStopWait is docker stop's -t, in seconds, for a copy of this run that is being thrown away.
+const discardStopWait = "2"
+
 func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name string) bool {
 	owner, there, err := nameOwner(ctx, r, name)
 	if err != nil {
@@ -473,7 +476,9 @@ func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name stri
 		return true
 	}
 	fmt.Fprintf(log, "remove %s\n", name)
-	best(ctx, r, log, "docker", "stop", name)
+	// This run's copy failed before it took over: its stop_timeout is for draining a copy that served,
+	// and waiting it out here would keep the app down (stop-first) and the admission lock held for nothing.
+	best(ctx, r, log, "docker", "stop", "-t", discardStopWait, name)
 	// -v takes the copy's anonymous volumes (an image's VOLUME with no named volume over it) along:
 	// nothing reuses them — a rollback starts a new container from the snapshot — and left behind
 	// they pile up with every deploy. Named volumes stay.

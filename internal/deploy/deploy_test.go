@@ -613,7 +613,7 @@ func TestRoutelessBringsTheOldCopyBackWhenTheNewOneIsUnhealthy(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unhealthy") {
 		t.Fatalf("want an unhealthy error, got %v", err)
 	}
-	if !f.has("docker stop bot-v2-1700000000") || !f.has("docker rm -f -v bot-v2-1700000000") {
+	if !f.has("docker stop -t 2 bot-v2-1700000000") || !f.has("docker rm -f -v bot-v2-1700000000") {
 		t.Errorf("the unhealthy new copy must be stopped and removed: %v", f.calls)
 	}
 	if !f.has("docker start bot-v1-1") {

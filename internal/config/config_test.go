@@ -855,9 +855,20 @@ func TestParseStopTimeout(t *testing.T) {
 	if cfg, err = Parse([]byte(bot)); err != nil || cfg.StopSeconds() != "" {
 		t.Errorf("unset leaves docker's own: %q %v", cfg.StopSeconds(), err)
 	}
-	for _, v := range []string{"0s", "-5s", "1500ms", "30", "3m", "x"} {
+	for _, v := range []string{"0s", "-5s", "1500ms", "30", "61s", "x"} {
 		if _, err := Parse([]byte(bot + "stop_timeout: " + v + "\n")); err == nil || !strings.Contains(err.Error(), "stop_timeout") {
 			t.Errorf("stop_timeout %s: want a refusal, got %v", v, err)
 		}
+	}
+}
+
+// A stop-first app's stop and health wait together stay under the server's admission budget.
+func TestStopTimeoutFitsTheStopFirstLock(t *testing.T) {
+	const bot = "app: cache\nimage: redis\nservers: [a]\nhealthcheck: {cmd: redis-cli ping}\nreplace: stop-first\n"
+	if _, err := Parse([]byte(bot + "stop_timeout: 60s\ndeploy_timeout: 3m\n")); err != nil {
+		t.Errorf("60s + 3m fits 4m: %v", err)
+	}
+	if _, err := Parse([]byte(bot + "stop_timeout: 60s\ndeploy_timeout: 3m1s\n")); err == nil || !strings.Contains(err.Error(), "admission lock") {
+		t.Errorf("60s + 3m1s must be refused, got %v", err)
 	}
 }

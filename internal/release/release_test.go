@@ -482,3 +482,11 @@ func TestSnapshotKeepsTheLimits(t *testing.T) {
 		t.Errorf("limits lost: %+v", got)
 	}
 }
+
+// WrittenVersion knows only format 13's field: a new format must teach it its own, or a snapshot with the
+// new field but no stop timeout would be written as 12 and lose the field in an older boks.
+func TestWrittenVersionKnowsTheCurrentFormat(t *testing.T) {
+	if FormatVersion != 13 {
+		t.Fatalf("format %d: teach WrittenVersion which fields need it, then update this test", FormatVersion)
+	}
+}
