@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"path"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -162,11 +163,17 @@ const KeyFormat = 10
 const OriginPullFormat = 12
 
 // TrapFormat is the format of a server whose policy has a trap — a ban rule whose first request bans
-// and which leaves out a browser's request from another site's page — and the newest this boks reads.
+// and which leaves out a browser's request from another site's page.
 // A boks of format 12 would read the rule without the trap: a limit of 0 its proxy refuses, or, put
 // back by hand, a rule that bans the visitors of any page embedding the path. Like 8 to 12, it is
 // written only in the marker, by `boks server apply` of a policy that has one.
 const TrapFormat = 13
+
+// RedactFormat is the format of a server whose policy hides paths in the access log (log_redact,
+// boks#196), and the newest this boks reads. A boks of format 13 would assemble the config without the
+// filter, and the next deploy from it would write the secrets into the log again without a word. Like
+// 8 to 13, it is written only in the marker, by `boks server apply` of a policy that has it.
+const RedactFormat = 14
 
 func fragmentPath(app string) string { return path.Join(Dir, "routes", app+".json") }
 
@@ -347,6 +354,10 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 			return nil, err
 		}
 		s.Routes = append([]caddyRoute{oddHostRoute()}, s.Routes...)
+		// Before the odd Host's 400, which is logged: an odd Host with /%61uth/<secret> must not be.
+		if r := redactOddPathRoute(p.LogRedact); r != nil {
+			s.Routes = append([]caddyRoute{*r}, s.Routes...)
+		}
 	}
 	// A host no route names gets 404, as it did from kamal-proxy: Caddy alone answers it with an
 	// empty 200, which reads as a working site that lost its content.
@@ -391,7 +402,8 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 var keyHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Token", "X-Cars-Key", "X-Admin-Key"}
 
 // accessLog is Caddy's default log, JSON to stderr as without it, with the key headers deleted from
-// every entry — keyHeaders and the header of each allow by key in p, an API sold by key.
+// every entry — keyHeaders and the header of each allow by key in p, an API sold by key — and the rest
+// of a path under a prefix of p's log_redact hidden.
 func accessLog(p Policy) *logging {
 	fields := map[string]logFilter{}
 	del := func(h string) { fields["request>headers>"+http.CanonicalHeaderKey(h)] = logFilter{Filter: "delete"} }
@@ -403,10 +415,97 @@ func accessLog(p Policy) *logging {
 			del(a.Header)
 		}
 	}
+	for k, f := range redactFields(p.LogRedact) {
+		fields[k] = f
+	}
 	return &logging{Logs: map[string]logConfig{"default": {
 		Writer:  logWriter{Output: "stderr"},
 		Encoder: logEncoder{Format: "filter", Wrap: &logEncoder{Format: "json"}, Fields: fields},
 	}}}
+}
+
+// Redacted is what the log writes in place of the rest of a path under a prefix of log_redact.
+const Redacted = "[скрыто]"
+
+// redactPattern finds a prefix of log_redact in any segment of a path, a URL or a relative reference,
+// in letters of any case: a path that is not clean (//auth/, /./auth/, /x/../auth/) reaches the route of
+// /auth/ too. ${1} is all before the secret.
+func redactPattern(prefixes []string) string {
+	quoted := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		quoted[i] = regexp.QuoteMeta(strings.TrimPrefix(p, "/"))
+	}
+	return `(?i)^((?:[^?]*?/)?(?:` + strings.Join(quoted, "|") + `)/)`
+}
+
+// redactFields are the access log's filters that hide the rest of a path under a prefix of log_redact
+// (boks#196), none without any. The fields are the access log's that carry a path — the URI as sent,
+// the Referer from such a page, a redirect's Location — and the path that proxy/ban and proxy/gate log.
+// The query stays; a fragment is hidden too, as Go keeps a # in the path of a request and Caddy routes
+// /auth/#<secret> under /auth/.
+func redactFields(prefixes []string) map[string]logFilter {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	f := logFilter{Filter: "regexp", Regexp: redactPattern(prefixes) + `[^?]+`, Value: "${1}" + Redacted}
+	// proxy/ban and proxy/gate log the decoded path, which has no query: a ? or a newline in it, before the
+	// prefix or after, was a %3F or a %0A of the request.
+	decoded := logFilter{Filter: "regexp", Regexp: strings.Replace(redactPattern(prefixes), `(?i)^((?:[^?]*?/)?`, `(?is)^((?:.*?/)?`, 1) + `.+`, Value: "${1}" + Redacted}
+	return map[string]logFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": decoded}
+}
+
+// plainPrefix is a request URI whose path reaches a prefix spelled as Caddy routes it: past an absolute
+// form's scheme and host, segments — none empty, . or .. — without a #, a backslash or an escape of a
+// byte that could spell a prefix, a slash, a backslash or a dot, then the prefix and a slash. Any other
+// escape — Cyrillic, a space, an @ a browser or an app encodes — leaves the prefix where it was, so the
+// path stays served. What comes after the prefix the log's filter hides whatever its spelling.
+func plainPrefix(prefixes []string) string {
+	spells := map[byte]bool{'/': true, '\\': true, '.': true}
+	quoted := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		quoted[i] = regexp.QuoteMeta(p)
+		for _, c := range []byte(strings.ToLower(p) + strings.ToUpper(p)) {
+			spells[c] = true
+		}
+	}
+	var esc []string
+	for hi := 0; hi < 16; hi++ {
+		lo := ""
+		for l := 0; l < 16; l++ {
+			if !spells[byte(hi<<4|l)] {
+				lo += fmt.Sprintf("%x", l)
+			}
+		}
+		if lo != "" {
+			esc = append(esc, fmt.Sprintf("%x[%s]", hi, lo))
+		}
+	}
+	unit := `(?:[^/?#%\\]|%(?:` + strings.Join(esc, "|") + `))`
+	first := `(?:[^/?#%\\.]|%(?:` + strings.Join(esc, "|") + `))`
+	seg := first + unit + `*|\.` + first + unit + `*|\.\.` + unit + `+`
+	return `(?i)^(?:[a-z][a-z0-9+.-]*://[^/?#]*)?(?:/(?:` + seg + `))*?(?:` + strings.Join(quoted, "|") + `)/`
+}
+
+// redactOddPathRoute answers 400, and leaves out of the log, a request whose decoded, cleaned path has a
+// prefix of log_redact as a segment anywhere — where Caddy, or an app mounted under a path with
+// strip_path, takes it for the prefix — while its URI as sent does not reach the prefix as plainPrefix:
+// /%61uth/<secret>, //auth/<secret>, /reports/%61uth/<secret>. Caddy routes the decoded path while the
+// logs write the URI as it came, so the log's filter finds the prefix only where it is spelled as
+// routed; no pattern over the URI tells every other spelling. Answered here, the request reaches no
+// app, so no 5xx of it writes the URI into Caddy's error log either. No browser sends such a path; one
+// with another escape — /ru/%D0%BA/auth/x, /auth/<token>%3D — is served, its rest hidden.
+// First on the server, before the ban and any handler. Nil without prefixes.
+func redactOddPathRoute(prefixes []string) *caddyRoute {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	paths := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		paths[i] = "*" + p + "/*"
+	}
+	return &caddyRoute{Match: []match{{Path: paths, Not: []match{{VarsRegexp: map[string]regexpMatch{
+		"{http.request.orig_uri}": {Pattern: plainPrefix(prefixes)}}}}}},
+		Handle: []handler{{Handler: "vars", LogSkip: true}, {Handler: "static_response", StatusCode: 400}}, Terminal: true}
 }
 
 // policyGate are the handlers of p's gate, none without one.
@@ -518,6 +617,8 @@ type (
 	}
 	logFilter struct {
 		Filter string `json:"filter"`
+		Regexp string `json:"regexp,omitempty"`
+		Value  string `json:"value,omitempty"`
 	}
 	admin struct {
 		Listen string `json:"listen"`
@@ -616,6 +717,8 @@ type (
 	}
 	handler struct {
 		Handler string `json:"handler"`
+		// vars: the access log leaves the request out
+		LogSkip bool `json:"log_skip,omitempty"`
 		// reverse_proxy
 		Upstreams        []upstream `json:"upstreams,omitempty"`
 		StreamCloseDelay string     `json:"stream_close_delay,omitempty"`
@@ -913,9 +1016,9 @@ func Fragments(ctx context.Context, r remote.Runner) ([]Fragment, error) {
 		// The format a fragment opens with; one written before it was introduced has none.
 		var format int
 		if json.Unmarshal(v, &format) == nil {
-			if format > TrapFormat {
+			if format > RedactFormat {
 				return nil, fmt.Errorf("reading the proxy's routes: a route file has format %d, newer than this boks (%d) knows; "+
-					"update boks before changing this server", format, TrapFormat)
+					"update boks before changing this server", format, RedactFormat)
 			}
 			continue
 		}

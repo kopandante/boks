@@ -1038,19 +1038,19 @@ func TestFragmentsCarryTheirFormat(t *testing.T) {
 		t.Fatalf("want both fragments, with and without a format: %+v %v", fs, err)
 	}
 	// The gate's, the deny's, the keys', the origin pull's — 11, the CA's first, and 12 — and the trap's
-	// formats, which only the marker holds, are ones this boks reads; 14 is not.
-	if OriginPullFormat != 12 || TrapFormat != 13 {
-		t.Fatalf("OriginPullFormat is %d, TrapFormat %d; this test names 11 to 13 as read and 14 as newer", OriginPullFormat, TrapFormat)
+	// and the redaction's formats, which only the marker holds, are ones this boks reads; 15 is not.
+	if OriginPullFormat != 12 || TrapFormat != 13 || RedactFormat != 14 {
+		t.Fatalf("OriginPullFormat is %d, TrapFormat %d, RedactFormat %d; this test names 11 to 14 as read and 15 as newer", OriginPullFormat, TrapFormat, RedactFormat)
 	}
-	for _, f := range []int{GateFormat, DenyFormat, KeyFormat, 11, 12, TrapFormat} {
+	for _, f := range []int{GateFormat, DenyFormat, KeyFormat, 11, 12, TrapFormat, RedactFormat} {
 		d.files[Dir+"/routes/_server.json"] = fmt.Sprintf("%d\n", f)
 		if _, err := Fragments(context.Background(), d); err != nil {
 			t.Errorf("want format %d read: %v", f, err)
 		}
 	}
-	d.files[Dir+"/routes/new.json"] = "14\n{\"app\": \"new\", \"routes\": []}\n"
+	d.files[Dir+"/routes/new.json"] = "15\n{\"app\": \"new\", \"routes\": []}\n"
 	if _, err := Fragments(context.Background(), d); err == nil || !strings.Contains(err.Error(), "newer than this boks") {
-		t.Errorf("want format 14 refused, got %v", err)
+		t.Errorf("want format 15 refused, got %v", err)
 	}
 }
 

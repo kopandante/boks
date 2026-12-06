@@ -872,6 +872,7 @@ func policyOf(sc *config.Server) proxy.Policy {
 		p.TrustedProxies = append(p.TrustedProxies, pr.String())
 	}
 	p.TrustedProxiesCA = sc.TrustedProxiesCerts()
+	p.LogRedact = sc.LogRedact
 	if b := sc.Ban; b != nil {
 		p.Ban = &proxy.Ban{Duration: b.Duration, ExemptPaths: b.ExemptPaths}
 		for _, r := range b.Rules {
