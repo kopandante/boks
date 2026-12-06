@@ -656,6 +656,9 @@ func TestParsePortRouting(t *testing.T) {
 		port("headers: {request: {x-forwarded-proto: x}}"):                                              "set by the proxy",
 		port("headers: {request: {forwarded: ''}}"):                                                     "set by the proxy",
 		port("headers: {response: {X-Forwarded-For: x}}"):                                               "set by the proxy",
+		port("headers: {request: {X-Real-IP: x}}"):                                                      "set by the proxy",
+		port("headers: {request: {cf-connecting-ip: x}}"):                                               "set by the proxy",
+		port("headers: {request: {True-Client-IP: ''}}"):                                                "set by the proxy",
 		port("headers: {request: {X-Gw: \"images\\n\"}}"):                                               "control character",
 		app + "ports: [{name: p, port: 1, host: ПРИМЕР.РФ}]\n":                                          "capitals outside ASCII",
 		port("headers: {response: {X-A: \"a\\rb\"}}"):                                                   "control character",
@@ -814,5 +817,31 @@ func TestProxyImageNamedTellsChosenFromDefault(t *testing.T) {
 		if cfg.ProxyImage == "" {
 			t.Errorf("%s: the built-in image must still fill ProxyImage for boot and deploy", c.name)
 		}
+	}
+}
+
+// A database's image is pinned in boks.yml by digest (kopandante/todo#395): the digest is split off
+// image, which stays the repository, and a tag or a short digest written into image is refused.
+func TestParseImageDigest(t *testing.T) {
+	const pin = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	cfg, err := Parse([]byte(strings.Replace(minimal, "image: ghcr.io/x/y", "image: ghcr.io/x/y@"+pin, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Image != "ghcr.io/x/y" || cfg.ImageDigest != pin {
+		t.Errorf("image %q digest %q, want ghcr.io/x/y and %s", cfg.Image, cfg.ImageDigest, pin)
+	}
+	if cfg, err := Parse([]byte(minimal)); err != nil || cfg.ImageDigest != "" {
+		t.Errorf("unpinned image: digest %q, err %v", cfg.ImageDigest, err)
+	}
+	for _, img := range []string{"ghcr.io/x/y:18@" + pin, "ghcr.io/x/y@sha256:abc", "ghcr.io/x/y@md5:" + pin[7:], "@" + pin,
+		"ghcr.io/x/y@" + strings.ToUpper(pin)} {
+		_, err := Parse([]byte(strings.Replace(minimal, "image: ghcr.io/x/y", "image: '"+img+"'", 1)))
+		if err == nil || !strings.Contains(err.Error(), "<repository>@sha256:") {
+			t.Errorf("%s: want a refusal, got %v", img, err)
+		}
+	}
+	if cfg, err := Parse([]byte(strings.Replace(minimal, "image: ghcr.io/x/y", "image: registry.local:5000/y@"+pin, 1))); err != nil || cfg.Image != "registry.local:5000/y" {
+		t.Errorf("registry with a port: %+v, %v", cfg, err)
 	}
 }

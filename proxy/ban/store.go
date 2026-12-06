@@ -75,6 +75,10 @@ type counter struct {
 	rule  string
 	start time.Duration // the window's start, as an offset from the store's epoch
 	count int32
+	// pending are the address's requests claiming to be subresources that the app is still answering:
+	// held against the limit, so a storm of them in parallel passes no more than the limit, but banning
+	// no one — a visitor's page loads its images by the hundred (claim).
+	pending int32
 }
 
 func newStore(now func() time.Time) *store {
@@ -101,9 +105,13 @@ type verdict struct {
 
 // hit counts one request of a toward each of rules that counts it — bit i of counts for rules[i] —
 // and says what to do with it. A request no rule counts only asks whether a is banned.
-func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) (v verdict) {
+func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) verdict {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.hitLocked(a, rules, counts, duration, maxTracked)
+}
+
+func (s *store) hitLocked(a netip.Addr, rules []rule, counts uint64, duration time.Duration, maxTracked int) (v verdict) {
 	passed := pass
 	// The traps' warning is owed until a verdict carries it: a rule's ban of the same request would lose it.
 	defer func() {
@@ -175,6 +183,66 @@ func (s *store) hit(a netip.Addr, rules []rule, counts uint64, duration time.Dur
 	return verdict{outcome: passed}
 }
 
+// claim holds a request of a claiming to be a subresource, for the rules of bits, until its answer
+// tells whether it was one (settle). It says false when more than a rule's limit of such requests are
+// already held: the request is refused, and neither counted nor banned for. So a storm of them in
+// parallel reaches the app no more than the limit and one past it at a time, and the pages they turn out
+// to be take the count past the limit and ban. The held are their own budget, apart from the count: an
+// office behind one address with its pages near the limit still gets its images. An address the full
+// store cannot track passes, as with hit.
+func (s *store) claim(a netip.Addr, rules []rule, bits uint64, maxTracked int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.entries[a]
+	if e == nil {
+		if len(s.entries) >= maxTracked {
+			return true
+		}
+		e = &entry{}
+		s.entries[a] = e
+	}
+	for i, r := range rules {
+		if bits&(1<<i) == 0 {
+			continue
+		}
+		c := e.counter(r)
+		if int(c.pending) > r.limit {
+			s.release(e, rules, bits&(1<<i-1))
+			return false
+		}
+		c.pending++
+	}
+	return true
+}
+
+// settle ends the claim of a request of a for the rules of bits and, when it was a page, counts it as
+// hit does — under the one lock, so no claim slips between.
+func (s *store) settle(a netip.Addr, rules []rule, bits uint64, page bool, duration time.Duration, maxTracked int) verdict {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e := s.entries[a]; e != nil {
+		s.release(e, rules, bits)
+	}
+	if !page {
+		return verdict{outcome: pass}
+	}
+	return s.hitLocked(a, rules, bits, duration, maxTracked)
+}
+
+// release takes a claim of the rules of bits off e; a counter swept meanwhile has none to take.
+func (s *store) release(e *entry, rules []rule, bits uint64) {
+	for i, r := range rules {
+		if bits&(1<<i) == 0 {
+			continue
+		}
+		for j := range e.counters {
+			if c := &e.counters[j]; c.rule == r.name && c.pending > 0 {
+				c.pending--
+			}
+		}
+	}
+}
+
 // counter is e's count for r, a new one when e has none of r's name. A rule of that name whose limit
 // or window changed keeps its count and start: the hit judges them by the limit and window it is
 // handed, and the sweep by the rule's current window.
@@ -202,14 +270,16 @@ func shortest(rules []rule) time.Duration {
 	return d
 }
 
-// sweep removes the counts whose window passed or whose rule rules no longer hold, and the entries
-// left with no count and no ban.
+// sweep removes the counts whose window passed or whose rule rules no longer hold, unless claims are
+// held on them, and the entries left with no count and no ban.
 func (s *store) sweep(now time.Time, rules []rule) {
 	s.swept = now
 	for a, e := range s.entries {
 		kept := e.counters[:0]
 		for _, c := range e.counters {
-			if w, ok := window(rules, c); ok && now.Sub(s.epoch)-c.start < w {
+			// A counter with claims held is kept past its window: its claims are still at the app, and
+			// a new counter would let a storm in parallel past the limit again.
+			if w, ok := window(rules, c); ok && now.Sub(s.epoch)-c.start < w || c.pending > 0 {
 				kept = append(kept, c)
 			}
 		}

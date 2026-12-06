@@ -3,13 +3,16 @@ package ban
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,14 +42,17 @@ func (s *store) len() int {
 	return len(s.entries)
 }
 
-// counters are the rules a has a count for, with the count: name → count.
+// counters are the rules a has a count for, with the count: name → count. A counter only a claim made,
+// with nothing counted, is left out.
 func (s *store) counters(a string) map[string]int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := map[string]int{}
 	if e := s.entries[netip.MustParseAddr(a)]; e != nil {
 		for _, c := range e.counters {
-			out[c.rule] = int(c.count)
+			if c.count > 0 {
+				out[c.rule] = int(c.count)
+			}
 		}
 	}
 	return out
@@ -86,7 +92,9 @@ func provisioned(t *testing.T, config string) (*Handler, *observer.ObservedLogs)
 const policy = `{"limit": 300, "window": "1m", "duration": "24h",
 	"exempt_paths": ["^/api/[a-z]+/pics", "^/api/auctions/[^/]+/(image|video)"], "exempt_ranges": ["203.0.113.0/24"]}`
 
+// upstream answers with a file, as an app answers a subresource: a claim of one holds.
 var upstream = caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	return nil
 })
@@ -509,6 +517,334 @@ func TestClassesCountTheirOwn(t *testing.T) {
 		ip, _ := clientAddr(c.r)
 		if got := shared.counters(ip.String()); !maps.Equal(got, c.want) {
 			t.Errorf("%s %s %v: want %v, got %v", c.r.Method, c.r.URL.Path, c.r.Header, c.want, got)
+		}
+	}
+}
+
+// A subresource is what the app answers with, not what the request claims: a forged Sec-Fetch-Dest on a
+// page the app renders counts toward all and page after it is served, and the request past the limit
+// bans the address (kopandante/todo#320). An image, a script, a 304 of the visitor's cache stay uncounted.
+func TestAForgedSubresourceCountsAsThePage(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules)
+	answer := func(ct string, code int) caddyhttp.Handler {
+		return caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			w.WriteHeader(code)
+			return nil
+		})
+	}
+	serveBy := func(r *http.Request, next caddyhttp.Handler) int {
+		w := httptest.NewRecorder()
+		if err := h.ServeHTTP(w, r, next); err != nil {
+			t.Fatal(err)
+		}
+		return w.Code
+	}
+	for _, c := range []struct {
+		r    *http.Request
+		next caddyhttp.Handler
+		want map[string]int
+	}{
+		{request("198.51.100.1", "/ru", "Sec-Fetch-Dest", "image"), answer("text/html; charset=utf-8", 200), map[string]int{"all-1m": 1, "all-10m": 1, "pages": 1}},
+		{request("198.51.100.2", "/ru", "Sec-Fetch-Dest", "script", "RSC", "1"), answer("text/x-component", 200), map[string]int{"all-1m": 1, "all-10m": 1, "pages": 1}},
+		{request("198.51.100.3", "/missing.png", "Sec-Fetch-Dest", "image"), answer("text/html", 404), map[string]int{"all-1m": 1, "all-10m": 1, "pages": 1}},
+		{request("198.51.100.4", "/api/encar/info/1", "Sec-Fetch-Dest", "image"), answer("text/html", 200), map[string]int{"all-1m": 1, "all-10m": 1, "api": 1}},
+		{request("198.51.100.9", "/api/encar/info/1", "Sec-Fetch-Dest", "image"), answer("application/json", 200), map[string]int{"api": 1}},
+		{request("198.51.100.5", "/en/logo.png", "Sec-Fetch-Dest", "image"), answer("image/png", 200), map[string]int{}},
+		{request("198.51.100.6", "/en/x.js", "Sec-Fetch-Dest", "script"), answer("text/javascript", 200), map[string]int{}},
+		{request("198.51.100.7", "/en/logo.png", "Sec-Fetch-Dest", "image"), answer("", 304), map[string]int{}},
+		{request("198.51.100.8", "/_next/static/a.js", "Sec-Fetch-Dest", "script"), answer("text/html", 200), map[string]int{}},
+	} {
+		if code := serveBy(c.r, c.next); code >= 400 && code != 404 {
+			t.Fatalf("%s: %d", c.r.URL.Path, code)
+		}
+		ip, _ := clientAddr(c.r)
+		if got := shared.counters(ip.String()); !maps.Equal(got, c.want) {
+			t.Errorf("%s %v: want %v, got %v", c.r.URL.Path, c.r.Header, c.want, got)
+		}
+	}
+	// The storm of 24.10 with a forged Dest: pages 3/1m — the fourth render is past it and bans, served
+	// as it was counted after, and the fifth reaches no app.
+	page := answer("text/html", 200)
+	const ip = "198.51.100.20"
+	for i := 1; i <= 4; i++ {
+		if code := serveBy(request(ip, "/ru", "Sec-Fetch-Dest", "image"), page); code != 200 {
+			t.Fatalf("render %d: %d", i, code)
+		}
+	}
+	reached := false
+	if code := serveBy(request(ip, "/ru", "Sec-Fetch-Dest", "image"), caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached = true
+		return nil
+	})); code != 403 || reached {
+		t.Errorf("past the limit: want 403 before the app, got %d (app reached: %v)", code, reached)
+	}
+}
+
+// A storm of forged subresources in parallel: the claims held against the limit let no more than it and
+// one past it reach the app, and their pages ban the address (review of boks#207: counted only once
+// answered, 50 parallel requests all rendered).
+func TestAParallelStormOfForgedSubresourcesIsHeldToTheLimit(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules) // pages 3/1m
+	const ip = "198.51.100.30"
+	release := make(chan struct{})
+	var reached atomic.Int32
+	slow := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	var wg sync.WaitGroup
+	codes := make(chan int, 50)
+	for range 50 {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			if err := h.ServeHTTP(w, request(ip, "/ru", "Sec-Fetch-Dest", "image"), slow); err != nil {
+				t.Error(err)
+			}
+			codes <- w.Code
+		})
+	}
+	for deadline := time.Now().Add(5 * time.Second); len(codes)+int(reached.Load()) < 50; {
+		if time.Now().After(deadline) {
+			t.Fatalf("requests settled: %d refused, %d at the app", len(codes), reached.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if n := reached.Load(); n != 4 {
+		t.Errorf("want the limit and one past it at the app, got %d", n)
+	}
+	close(release)
+	wg.Wait()
+	if code := serve(t, h, request(ip, "/x.png", "Sec-Fetch-Dest", "image")); code != 403 {
+		t.Errorf("after the storm's pages: want the address banned, got %d", code)
+	}
+}
+
+// A sweep in the middle of a storm keeps the counters with claims held: the storm's second wave, past
+// the window, finds the first still at the app and reaches it no further than the limit and one past it
+// (review of boks#207 at 65ec1b2: after the sweep, 8 at the app with the limit 3).
+func TestASweepInAStormKeepsItsClaims(t *testing.T) {
+	c := fixture(t)
+	h, _ := provisioned(t, rules) // pages 3/1m, the shortest window a minute
+	const ip = "198.51.100.33"
+	release := make(chan struct{})
+	var reached atomic.Int32
+	slow := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	var wg sync.WaitGroup
+	var refused atomic.Int32
+	wave := func(n int) {
+		for range n {
+			wg.Go(func() {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, request(ip, "/ru", "Sec-Fetch-Dest", "image"), slow)
+				if w.Code == 403 {
+					refused.Add(1)
+				}
+			})
+		}
+	}
+	settled := func(n int32) {
+		for deadline := time.Now().Add(5 * time.Second); refused.Load()+reached.Load() < n; {
+			if time.Now().After(deadline) {
+				t.Fatalf("requests did not settle: %d at the app, %d refused", reached.Load(), refused.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	wave(10)
+	settled(10)
+	c.add(2 * time.Minute)
+	serve(t, h, request("198.51.100.34", "/")) // another address's request sweeps
+	wave(10)
+	settled(20)
+	if n := reached.Load(); n != 4 {
+		t.Errorf("want the limit and one past it at the app through the sweep, got %d", n)
+	}
+	close(release)
+	wg.Wait()
+}
+
+// A visitor's page loading its images by the hundred at once: past the limit in flight some are refused,
+// none is counted, and the address is not banned.
+func TestManyImagesAtOnceBanNoOne(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules)
+	const ip = "198.51.100.32"
+	release := make(chan struct{})
+	var reached atomic.Int32
+	slow := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "image/webp")
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	var wg sync.WaitGroup
+	var refused atomic.Int32
+	for range 100 {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), slow)
+			if w.Code == 403 {
+				refused.Add(1)
+			}
+		})
+	}
+	for deadline := time.Now().Add(5 * time.Second); int(refused.Load()+reached.Load()) < 100; {
+		if time.Now().After(deadline) {
+			t.Fatal("requests did not settle")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	wg.Wait()
+	if got := shared.counters(ip); len(got) != 0 {
+		t.Errorf("want nothing counted, got %v", got)
+	}
+	for i := range 3 {
+		if code := serve(t, h, request(ip, "/en/encar/1")); code != 200 {
+			t.Fatalf("page %d after the images: want it served, got %d", i, code)
+		}
+	}
+}
+
+// held are the claims a holds: name → count, the rules with none left out.
+func (s *store) held(a string) map[string]int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]int{}
+	if e := s.entries[netip.MustParseAddr(a)]; e != nil {
+		for _, c := range e.counters {
+			if c.pending > 0 {
+				out[c.rule] = int(c.pending)
+			}
+		}
+	}
+	return out
+}
+
+// A download the client cut off makes Caddy panic with http.ErrAbortHandler: the claim is settled all
+// the same, and the address's next images pass (review of boks#207 at e8c42fa: claims held for good).
+func TestACutOffDownloadSettlesItsClaim(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules)
+	const ip = "198.51.100.40"
+	abort := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Content-Type", "image/webp")
+		w.WriteHeader(http.StatusOK)
+		panic(http.ErrAbortHandler)
+	})
+	for i := range 6 {
+		func() {
+			defer func() {
+				if p := recover(); p != http.ErrAbortHandler {
+					t.Errorf("download %d: want it at the app and Caddy's abort through, got %v", i, p)
+				}
+			}()
+			h.ServeHTTP(httptest.NewRecorder(), request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), abort)
+		}()
+	}
+	if got := shared.held(ip); len(got) != 0 {
+		t.Errorf("want no claim held, got %v", got)
+	}
+	if got := shared.counters(ip); len(got) != 0 {
+		t.Errorf("want nothing counted for a file cut off, got %v", got)
+	}
+	if code := serve(t, h, request(ip, "/img/2.webp", "Sec-Fetch-Dest", "image")); code != 200 {
+		t.Errorf("the next image: %d", code)
+	}
+}
+
+// A claim the app left with no answer counts for nothing: the visitor gone off the page (499), the app
+// hung (504), fallen mid-answer (502) or unreachable (502, 503), Caddy's panic before the headers. The
+// images of pages reloaded meanwhile ban no one (review of boks#207 at 2dc9b53: banned on the fourth).
+func TestAClaimLeftUnansweredCountsNothing(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules) // pages 3/1m
+	failing := func(code int, err error) caddyhttp.Handler {
+		return caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error { return caddyhttp.Error(code, err) })
+	}
+	for i, next := range []caddyhttp.Handler{
+		failing(499, context.Canceled),
+		failing(http.StatusGatewayTimeout, context.DeadlineExceeded),
+		failing(http.StatusBadGateway, io.ErrUnexpectedEOF),
+		failing(http.StatusBadGateway, errors.New("dial tcp 10.240.0.5:3000: connect: connection refused")),
+		failing(http.StatusServiceUnavailable, errors.New("no upstreams available")),
+		caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error { panic(http.ErrAbortHandler) }),
+	} {
+		ip := fmt.Sprintf("198.51.100.%d", 50+i)
+		for range 10 {
+			func() {
+				defer func() { _ = recover() }()
+				h.ServeHTTP(httptest.NewRecorder(), request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), next)
+			}()
+		}
+		if got := shared.counters(ip); len(got) != 0 {
+			t.Errorf("answer %d: want nothing counted, got %v", i, got)
+		}
+		if got := shared.held(ip); len(got) != 0 {
+			t.Errorf("answer %d: want no claim held, got %v", i, got)
+		}
+		if code := serve(t, h, request(ip, "/en/encar/1")); code != 200 {
+			t.Errorf("answer %d: a page after: %d", i, code)
+		}
+	}
+}
+
+// An office behind one address with its pages at the limit still gets its images: claims are a budget
+// of their own, apart from the count (review of boks#207 at e8c42fa).
+func TestImagesPassAnAddressWithPagesAtTheLimit(t *testing.T) {
+	fixture(t)
+	h, _ := provisioned(t, rules) // pages 3/1m
+	const ip = "198.51.100.42"
+	for i := range 3 {
+		if code := serve(t, h, request(ip, fmt.Sprintf("/en/encar/%d", i))); code != 200 {
+			t.Fatalf("page %d: %d", i, code)
+		}
+	}
+	release := make(chan struct{})
+	var reached atomic.Int32
+	slow := caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		reached.Add(1)
+		<-release
+		w.Header().Set("Content-Type", "image/webp")
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+	var wg sync.WaitGroup
+	codes := make(chan int, 3)
+	for range 3 {
+		wg.Go(func() {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, request(ip, "/img/1.webp", "Sec-Fetch-Dest", "image"), slow)
+			codes <- w.Code
+		})
+	}
+	for deadline := time.Now().Add(5 * time.Second); reached.Load() < 3; {
+		if time.Now().After(deadline) {
+			t.Fatalf("images at the app: %d of 3, refused: %d", reached.Load(), len(codes))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	wg.Wait()
+	close(codes)
+	for c := range codes {
+		if c != 200 {
+			t.Errorf("an image: %d", c)
 		}
 	}
 }

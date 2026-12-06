@@ -39,6 +39,10 @@ func TestLogRedactHidesThePathsSecret(t *testing.T) {
 	if enc.Format != "filter" || enc.Wrap == nil || enc.Wrap.Format != "json" {
 		t.Fatalf("encoder %+v", enc)
 	}
+	// One access log with both: the key headers stay deleted (todo#471).
+	if f := enc.Fields["request>headers>X-Cars-Key"]; f.Filter != "delete" {
+		t.Errorf("X-Cars-Key with log_redact: %+v", f)
+	}
 	for _, field := range []string{"request>uri", "request>headers>Referer", "resp_headers>Location", "path"} {
 		f, ok := enc.Fields[field]
 		if !ok || f.Filter != "regexp" {
@@ -151,11 +155,19 @@ func TestLogRedactRefusesAnOddSpelling(t *testing.T) {
 	}
 }
 
-// Without log_redact the config has no logging of boks's: Caddy's default log, as before.
+// Without log_redact the access log hides no path and no route refuses one: only the key headers go.
 func TestNoLogRedactLeavesCaddysLog(t *testing.T) {
 	raw, l := redactedConfig(t)
-	if l != nil || strings.Contains(raw, `"logging"`) {
-		t.Errorf("logging without log_redact: %s", raw)
+	if l == nil {
+		t.Fatal("no access log")
+	}
+	for k, f := range l.Logs["default"].Encoder.Fields {
+		if f.Filter != "delete" {
+			t.Errorf("without log_redact %s: %+v", k, f)
+		}
+	}
+	if strings.Contains(raw, Redacted) || strings.Contains(raw, "log_skip") {
+		t.Errorf("log_redact's filter or route without log_redact: %s", raw)
 	}
 }
 

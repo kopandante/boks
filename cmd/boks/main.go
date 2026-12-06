@@ -668,7 +668,7 @@ func serverCmd(ctx context.Context, args []string, out io.Writer) error {
 				return fmt.Errorf("%s: %w", s, err)
 			}
 			if sc.Boks != nil {
-				if err := deploy.InstallBoks(ctx, connect(s), out, sc.Boks, fetch); err != nil {
+				if err := deploy.InstallBoks(ctx, connect(s), out, sc.Boks, fetch, nil); err != nil {
 					return fmt.Errorf("%s: %w", s, err)
 				}
 			}
@@ -713,11 +713,11 @@ func serverCmd(ctx context.Context, args []string, out io.Writer) error {
 			return err
 		}
 		// The servers' boks first, on every server before the policy on any: the policy is the same either
-		// way, and a build one server refuses (a write, its sum or its version there) leaves every server
-		// on the policy it had.
+		// way, and a build one server refuses (a write, its sum, its version, or next it does not read there)
+		// leaves every server on the policy it had.
 		if sc.Boks != nil {
 			if err := on(func(ctx context.Context, r remote.Runner) error {
-				return deploy.InstallBoks(ctx, r, out, sc.Boks, fetch)
+				return deploy.InstallBoks(ctx, r, out, sc.Boks, fetch, &next)
 			}); err != nil {
 				return err
 			}

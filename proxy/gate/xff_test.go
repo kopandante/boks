@@ -93,3 +93,55 @@ func TestForwardedForIsTheClientThroughCaddy(t *testing.T) {
 		}
 	}
 }
+
+// X-Real-IP, CF-Connecting-IP and True-Client-IP name the client too, and apps read them before
+// X-Forwarded-For; Caddy passes a visitor's as written. Through Caddy with the headers boks writes on
+// every route the app gets each as the client Caddy decided, never the address the visitor wrote (#139).
+func TestClientHeadersAreTheClientThroughCaddy(t *testing.T) {
+	names := []string{"X-Real-IP", "CF-Connecting-IP", "True-Client-IP"}
+	var mu sync.Mutex
+	var seen []http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Header.Clone())
+		mu.Unlock()
+	}))
+	defer upstream.Close()
+	headers, err := os.ReadFile("testdata/xff/request-headers.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := freePort(t)
+	cfg := fmt.Sprintf(`{"admin":{"disabled":true},
+"apps":{"http":{"servers":{"s":{"listen":["127.0.0.1:%d"],
+ "routes":[{"handle":[{"handler":"reverse_proxy","upstreams":[{"dial":%q}],"headers":{"request":%s}}]}]}}}}}`,
+		port, strings.TrimPrefix(upstream.URL, "http://"), headers)
+	if err := caddy.Load([]byte(cfg), true); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := caddy.Stop(); err != nil {
+			t.Error(err)
+		}
+	}()
+	req, _ := http.NewRequest("GET", fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
+	for _, n := range names {
+		req.Header.Set(n, "1.2.3.4")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if resp.StatusCode != http.StatusOK || len(seen) != 1 {
+		t.Fatalf("%d, the app saw %d requests, want 200 and one", resp.StatusCode, len(seen))
+	}
+	for _, n := range names {
+		if got := strings.Join(seen[0].Values(n), " | "); got != "127.0.0.1" {
+			t.Errorf("the app got %s %q, want the connection's 127.0.0.1", n, got)
+		}
+	}
+}

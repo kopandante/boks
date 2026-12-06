@@ -2312,3 +2312,32 @@ func TestRouteOfCarriesThePortsRouting(t *testing.T) {
 		t.Errorf("want the deploy's route to be the port's: %+v", got)
 	}
 }
+
+const pinnedDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// boks.yml that pins its image by digest runs only that image: a bare tag gets the digest, the same
+// digest passes, another is refused before the server is touched (kopandante/todo#395).
+func TestPinnedTag(t *testing.T) {
+	pinned := parse(t, strings.Replace(onePort, "image: ghcr.io/x/y", "image: ghcr.io/x/y@"+pinnedDigest, 1))
+	for tag, want := range map[string]string{"18": "18@" + pinnedDigest, "18@" + pinnedDigest: "18@" + pinnedDigest} {
+		if got, err := PinnedTag(pinned, tag); err != nil || got != want {
+			t.Errorf("%s: got %q, %v; want %q", tag, got, err, want)
+		}
+	}
+	if got, err := PinnedTag(parse(t, onePort), "18"); err != nil || got != "18" {
+		t.Errorf("unpinned: got %q, %v", got, err)
+	}
+	other := "18@sha256:" + strings.Repeat("b", 64)
+	if _, err := PinnedTag(pinned, other); err == nil || !strings.Contains(err.Error(), "boks.yml pins") {
+		t.Errorf("another digest: want a refusal, got %v", err)
+	}
+	f := newFake()
+	if err := Run(context.Background(), f, io.Discard, pinned, other, fixed); err == nil || len(f.calls) != 0 {
+		t.Errorf("another digest: err %v, calls %v", err, f.calls)
+	}
+	f = newFake()
+	_ = Run(context.Background(), f, io.Discard, pinned, "18", fixed)
+	if !f.has("docker pull ghcr.io/x/y:18@" + pinnedDigest) {
+		t.Errorf("the pull is not of the pinned digest: %v", f.calls)
+	}
+}

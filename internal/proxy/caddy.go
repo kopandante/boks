@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path"
 	"reflect"
 	"regexp"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/hostname"
 	"github.com/kopandante/boks/internal/remote"
 )
@@ -382,7 +384,7 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		}
 		servers["egress"] = s
 	}
-	c := caddyConfig{Admin: admin{Listen: "localhost:2019"}, Logging: redactLog(p.LogRedact), Apps: apps{HTTP: httpApp{Servers: servers}}}
+	c := caddyConfig{Admin: admin{Listen: "localhost:2019"}, Logging: accessLog(p), Apps: apps{HTTP: httpApp{Servers: servers}}}
 	if len(files) > 0 {
 		c.Apps.TLS = &tlsApp{Certificates: certificates{LoadFiles: files}}
 	}
@@ -391,6 +393,35 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 		return nil, err
 	}
 	return append(b, '\n'), nil
+}
+
+// keyHeaders are the request headers that carry a client's key or session, kept out of the access
+// log: whoever reads `docker logs boks-proxy`, or where it is shipped, would otherwise hold every
+// client's working key (kopandante/todo#471: X-Cars-Key in the clear). Caddy redacts Authorization and
+// Cookie of its own accord; deleting them too keeps that from hanging on its default.
+var keyHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Token", "X-Cars-Key", "X-Admin-Key"}
+
+// accessLog is Caddy's default log, JSON to stderr as without it, with the key headers deleted from
+// every entry — keyHeaders and the header of each allow by key in p, an API sold by key — and the rest
+// of a path under a prefix of p's log_redact hidden.
+func accessLog(p Policy) *logging {
+	fields := map[string]logFilter{}
+	del := func(h string) { fields["request>headers>"+http.CanonicalHeaderKey(h)] = logFilter{Filter: "delete"} }
+	for _, h := range keyHeaders {
+		del(h)
+	}
+	for _, a := range p.Allow {
+		if a.Header != "" {
+			del(a.Header)
+		}
+	}
+	for k, f := range redactFields(p.LogRedact) {
+		fields[k] = f
+	}
+	return &logging{Logs: map[string]logConfig{"default": {
+		Writer:  logWriter{Output: "stderr"},
+		Encoder: logEncoder{Format: "filter", Wrap: &logEncoder{Format: "json"}, Fields: fields},
+	}}}
 }
 
 // Redacted is what the log writes in place of the rest of a path under a prefix of log_redact.
@@ -407,21 +438,20 @@ func redactPattern(prefixes []string) string {
 	return `(?i)^((?:[^?]*?/)?(?:` + strings.Join(quoted, "|") + `)/)`
 }
 
-// redactLog is the default log with the rest of a path under a prefix hidden (boks#196), nil without
-// any. It wraps Caddy's encoder without a terminal, JSON, so a line keeps its shape. The fields are
-// the access log's that carry a path — the URI as sent, the Referer from such a page, a redirect's
-// Location — and the path that proxy/ban and proxy/gate log. The query stays; a fragment is hidden
-// too, as Go keeps a # in the path of a request and Caddy routes /auth/#<secret> under /auth/.
-func redactLog(prefixes []string) *logging {
+// redactFields are the access log's filters that hide the rest of a path under a prefix of log_redact
+// (boks#196), none without any. The fields are the access log's that carry a path — the URI as sent,
+// the Referer from such a page, a redirect's Location — and the path that proxy/ban and proxy/gate log.
+// The query stays; a fragment is hidden too, as Go keeps a # in the path of a request and Caddy routes
+// /auth/#<secret> under /auth/.
+func redactFields(prefixes []string) map[string]logFilter {
 	if len(prefixes) == 0 {
 		return nil
 	}
-	f := fieldFilter{Filter: "regexp", Regexp: redactPattern(prefixes) + `[^?]+`, Value: "${1}" + Redacted}
+	f := logFilter{Filter: "regexp", Regexp: redactPattern(prefixes) + `[^?]+`, Value: "${1}" + Redacted}
 	// proxy/ban and proxy/gate log the decoded path, which has no query: a ? or a newline in it, before the
 	// prefix or after, was a %3F or a %0A of the request.
-	decoded := fieldFilter{Filter: "regexp", Regexp: strings.Replace(redactPattern(prefixes), `(?i)^((?:[^?]*?/)?`, `(?is)^((?:.*?/)?`, 1) + `.+`, Value: "${1}" + Redacted}
-	return &logging{Logs: map[string]logSink{"default": {Encoder: logEncoder{Format: "filter", Wrap: &logEncoder{Format: "json"},
-		Fields: map[string]fieldFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": decoded}}}}}
+	decoded := logFilter{Filter: "regexp", Regexp: strings.Replace(redactPattern(prefixes), `(?i)^((?:[^?]*?/)?`, `(?is)^((?:.*?/)?`, 1) + `.+`, Value: "${1}" + Redacted}
+	return map[string]logFilter{"request>uri": f, "request>headers>Referer": f, "resp_headers>Location": f, "path": decoded}
 }
 
 // plainPrefix is a request URI whose path reaches a prefix spelled as Caddy routes it: past an absolute
@@ -570,23 +600,25 @@ type (
 		Logging *logging `json:"logging,omitempty"`
 		Apps    apps     `json:"apps"`
 	}
-	// logging is Caddy's default log with an encoder, the one thing boks changes of it: where it writes
-	// and at what level stay Caddy's.
 	logging struct {
-		Logs map[string]logSink `json:"logs"`
+		Logs map[string]logConfig `json:"logs"`
 	}
-	logSink struct {
+	logConfig struct {
+		Writer  logWriter  `json:"writer"`
 		Encoder logEncoder `json:"encoder"`
 	}
-	logEncoder struct {
-		Format string                 `json:"format"`
-		Wrap   *logEncoder            `json:"wrap,omitempty"`
-		Fields map[string]fieldFilter `json:"fields,omitempty"`
+	logWriter struct {
+		Output string `json:"output"`
 	}
-	fieldFilter struct {
+	logEncoder struct {
+		Format string               `json:"format"`
+		Wrap   *logEncoder          `json:"wrap,omitempty"`
+		Fields map[string]logFilter `json:"fields,omitempty"`
+	}
+	logFilter struct {
 		Filter string `json:"filter"`
-		Regexp string `json:"regexp"`
-		Value  string `json:"value"`
+		Regexp string `json:"regexp,omitempty"`
+		Value  string `json:"value,omitempty"`
 	}
 	admin struct {
 		Listen string `json:"listen"`
@@ -928,7 +960,12 @@ func routeHandle(r Route) []handler {
 	if req.Set == nil {
 		req.Set = map[string][]string{}
 	}
-	req.Set["X-Forwarded-For"] = []string{"{http.vars.client_ip}"}
+	// X-Real-IP, CF-Connecting-IP and True-Client-IP are other names for the client that apps read
+	// before X-Forwarded-For, and Caddy passes the visitor's as written (#139). They get the same
+	// address; an app's port may not set them either (config).
+	for _, h := range config.ClientHeaders {
+		req.Set[h] = []string{"{http.vars.client_ip}"}
+	}
 	rp := handler{Handler: "reverse_proxy", Upstreams: []upstream{{Dial: r.Dial}}, StreamCloseDelay: streamCloseDelay,
 		Transport: &transport{Protocol: "http", ResponseHeaderTimeout: responseHeaderTimeout},
 		Headers:   &proxyHeaders{Request: req}}

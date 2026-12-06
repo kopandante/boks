@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"reflect"
 	"regexp"
@@ -177,6 +178,34 @@ func TestConfigIsTheSameForTheSameRoutes(t *testing.T) {
 	}
 }
 
+// A client's key never reaches the access log (kopandante/todo#471): the log every server writes has
+// the key headers deleted — X-Cars-Key and the rest, and the header of each allow by key — and it is
+// the log proxy/gate's TestAccessLogKeepsNoKey runs Caddy with, so what Caddy does with it is tested
+// there on the bytes assembled here.
+func TestConfigLogsNoKeyHeader(t *testing.T) {
+	out, err := Config(Policy{}, []Fragment{{App: "a", Routes: web}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("../../proxy/gate/testdata/accesslog/logging.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dig(decoded(t, out), "logging"); !reflect.DeepEqual(got, decoded(t, want)) {
+		t.Errorf("logging is not the one proxy/gate tests through Caddy:\n%v\n%v", got, decoded(t, want))
+	}
+	keyed, err := Config(Policy{Allow: []BotAllow{{Host: "api.example.com", Header: "x-partner-key"}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields, _ := dig(decoded(t, keyed), "logging", "logs", "default", "encoder", "fields").(map[string]any)
+	for _, h := range []string{"X-Cars-Key", "X-Admin-Key", "Authorization", "Cookie", "X-Partner-Key"} {
+		if f := dig(fields, "request>headers>"+h, "filter"); f != "delete" {
+			t.Errorf("%s: filter %v, want delete", h, f)
+		}
+	}
+}
+
 // Caddy would give a host claimed twice to the first route and drop the second without a word.
 func TestConfigRefusesAHostRoutedTwice(t *testing.T) {
 	_, err := Config(Policy{}, []Fragment{{App: "a", Routes: web}, {App: "b", Routes: []Route{{Host: "Demo.Example.com", Dial: "b:1"}}}})
@@ -265,8 +294,9 @@ func TestConfigOwnsPort80BesideTLS(t *testing.T) {
 
 // A policy without trusted proxies trusts no one (#48): Caddy is told of no trusted proxy, so the
 // client is the connection and the visitor's own X-Forwarded-For is dropped — measured on boks-lab.
-// Every route deletes Forwarded — kamal-proxy did, and Caddy passes it on — and sets X-Forwarded-For
-// to the client Caddy decided, nothing else (#136).
+// Every route deletes Forwarded — kamal-proxy did, and Caddy passes it on — and sets X-Forwarded-For,
+// X-Real-IP, CF-Connecting-IP and True-Client-IP to the client Caddy decided, nothing else (#136, #139):
+// a visitor's own X-Real-IP reached the app as written.
 func TestConfigTrustsNoForwardedHeaders(t *testing.T) {
 	b, err := Config(Policy{}, []Fragment{{App: "a", Routes: []Route{{Host: "a.example.com", Dial: "a:1", TLS: true}, {Host: "p.example.com", Dial: "a:2"}}}})
 	if err != nil {
@@ -277,13 +307,13 @@ func TestConfigTrustsNoForwardedHeaders(t *testing.T) {
 			t.Errorf("the config sets %s, which would let a visitor's forwarded headers through:\n%s", key, b)
 		}
 	}
-	// The one header set anywhere is the route's X-Forwarded-For: one per route, nothing else.
+	// The one set anywhere is the route's client headers: one per route, nothing else.
 	var compact bytes.Buffer
 	if err := json.Compact(&compact, b); err != nil {
 		t.Fatal(err)
 	}
-	if all, xff := strings.Count(compact.String(), `"set"`), strings.Count(compact.String(), `"set":{"X-Forwarded-For":["{http.vars.client_ip}"]}`); all != 2 || xff != 2 {
-		t.Errorf("want the two routes' X-Forwarded-For the only sets, got %d sets, %d of them that one:\n%s", all, xff, b)
+	if all, xff := strings.Count(compact.String(), `"set"`), strings.Count(compact.String(), `"set":{"CF-Connecting-IP":["{http.vars.client_ip}"],"True-Client-IP":["{http.vars.client_ip}"],"X-Forwarded-For":["{http.vars.client_ip}"],"X-Real-IP":["{http.vars.client_ip}"]}`); all != 2 || xff != 2 {
+		t.Errorf("want the two routes' client headers the only sets, got %d sets, %d of them that one:\n%s", all, xff, b)
 	}
 	for _, srv := range []string{"http", "https"} {
 		routes, _ := dig(decoded(t, b), "apps", "http", "servers", srv, "routes").([]any)
@@ -291,8 +321,8 @@ func TestConfigTrustsNoForwardedHeaders(t *testing.T) {
 		if del, _ := dig(h, "headers", "request", "delete").([]any); len(del) != 1 || del[0] != "Forwarded" {
 			t.Errorf("%s: want Forwarded deleted from the request, got %v", srv, dig(h, "headers"))
 		}
-		if set, _ := json.Marshal(dig(h, "headers", "request", "set")); string(set) != `{"X-Forwarded-For":["{http.vars.client_ip}"]}` {
-			t.Errorf("%s: want X-Forwarded-For set to the client alone, got %s", srv, set)
+		if set, _ := json.Marshal(dig(h, "headers", "request", "set")); string(set) != `{"CF-Connecting-IP":["{http.vars.client_ip}"],"True-Client-IP":["{http.vars.client_ip}"],"X-Forwarded-For":["{http.vars.client_ip}"],"X-Real-IP":["{http.vars.client_ip}"]}` {
+			t.Errorf("%s: want the client headers set to the client alone, got %s", srv, set)
 		}
 		if dig(decoded(t, b), "apps", "http", "servers", srv, "logs") == nil {
 			t.Errorf("%s: want access logs on, as kamal-proxy wrote them", srv)
@@ -905,11 +935,11 @@ func TestConfigRewritesPathsAndHeaders(t *testing.T) {
 		// The response's changes in a headers handler applied as the response is written, so the 101 of
 		// a WebSocket handshake gets them too; reverse_proxy's own skip it.
 		`{"handler":"headers","response":{"deferred":true,"delete":["Set-Cookie"],"set":{"X-Content-Type-Options":["nosniff"]}}},`+
-		`{"handler":"reverse_proxy","headers":{"request":{"delete":["Forwarded","Cookie"],"set":{"X-Forwarded-For":["{http.vars.client_ip}"],"X-Gateway":["images"]}}},"stream_close_delay":"24h","transport":{"protocol":"http","response_header_timeout":"30s"},`+
+		`{"handler":"reverse_proxy","headers":{"request":{"delete":["Forwarded","Cookie"],"set":{"CF-Connecting-IP":["{http.vars.client_ip}"],"True-Client-IP":["{http.vars.client_ip}"],"X-Forwarded-For":["{http.vars.client_ip}"],"X-Gateway":["images"],"X-Real-IP":["{http.vars.client_ip}"]}}},"stream_close_delay":"24h","transport":{"protocol":"http","response_header_timeout":"30s"},`+
 		`"upstreams":[{"dial":"gw:8080"}]}]` {
 		t.Errorf("unexpected rewrite and headers: %s", h)
 	}
-	if h := handle(1); h != `[{"handler":"subroute","routes":[`+unclean+`{"group":"path","handle":[{"handler":"rewrite","strip_path_prefix":"/old"}],"terminal":false}]},{"handler":"reverse_proxy","headers":{"request":{"delete":["Forwarded"],"set":{"X-Forwarded-For":["{http.vars.client_ip}"]}}},`+
+	if h := handle(1); h != `[{"handler":"subroute","routes":[`+unclean+`{"group":"path","handle":[{"handler":"rewrite","strip_path_prefix":"/old"}],"terminal":false}]},{"handler":"reverse_proxy","headers":{"request":{"delete":["Forwarded"],"set":{"CF-Connecting-IP":["{http.vars.client_ip}"],"True-Client-IP":["{http.vars.client_ip}"],"X-Forwarded-For":["{http.vars.client_ip}"],"X-Real-IP":["{http.vars.client_ip}"]}}},`+
 		`"stream_close_delay":"24h","transport":{"protocol":"http","response_header_timeout":"30s"},"upstreams":[{"dial":"gw:8081"}]}]` {
 		t.Errorf("unexpected strip: %s", h)
 	}

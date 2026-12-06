@@ -277,10 +277,15 @@ type Cert struct {
 
 // Config is the parsed boks.yml of one app.
 type Config struct {
-	Cert    *Cert    `yaml:"cert"`
-	App     string   `yaml:"app"`
-	Image   string   `yaml:"image"`
-	Servers []string `yaml:"servers"`
+	Cert  *Cert  `yaml:"cert"`
+	App   string `yaml:"app"`
+	Image string `yaml:"image"`
+	// ImageDigest is the digest boks.yml pins the image to — `image: postgres@sha256:<64 hex>` — split
+	// off Image, which keeps the repository alone as every other use of it expects. With it set a deploy
+	// runs only that image, whatever the tag it is given says (deploy.PinnedTag): a database's volume is
+	// built under its image's glibc, and a tag such as `18` moves on Docker Hub (kopandante/todo#395).
+	ImageDigest string   `yaml:"-"`
+	Servers     []string `yaml:"servers"`
 	// Network is read only to refuse it: every app now has its own network, AppNetwork. A key that
 	// went on being accepted would keep meaning something it no longer does. A node rather than a
 	// string, because only a node tells a key written with no value (`network:`) from no key at all.
@@ -648,6 +653,8 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+var imageDigestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
 func (c *Config) validate() error {
 	if !nameRe.MatchString(c.App) {
 		return fmt.Errorf("app: %q must match %s", c.App, nameRe)
@@ -668,6 +675,13 @@ func (c *Config) validate() error {
 	}
 	if c.Image == "" {
 		return fmt.Errorf("image is required")
+	}
+	if repo, digest, pinned := strings.Cut(c.Image, "@"); pinned {
+		// The tag is the argument of `boks deploy`; one written here too would be a second, silent one.
+		if repo == "" || strings.Contains(path.Base(repo), ":") || !imageDigestRe.MatchString(digest) {
+			return fmt.Errorf("image: %q — pin it as <repository>@sha256:<64 hex digits>; the tag is given to `boks deploy`", c.Image)
+		}
+		c.Image, c.ImageDigest = repo, digest
 	}
 	// The prefix stands where an app's name would, so the tag, at most 128 characters with the commit,
 	// has the same room as the app's own.
@@ -1023,8 +1037,8 @@ func (p Port) validate() error {
 				if strings.ContainsFunc(value, func(r rune) bool { return r < 0x20 && r != '\t' || r == 0x7f }) {
 					return fmt.Errorf("ports[%s]: headers.%s.%s holds a control character, such as the line break a YAML block scalar ends with (use |- or >-)", p.Name, side, name)
 				}
-				// The proxy owns these (#48): a port that set them would hand the app what the visitor claims.
-				if l := strings.ToLower(name); strings.HasPrefix(l, "x-forwarded-") || l == "forwarded" {
+				// The proxy owns these (#48, #139): a port that set them would hand the app what the visitor claims.
+				if l := strings.ToLower(name); strings.HasPrefix(l, "x-forwarded-") || l == "forwarded" || slices.ContainsFunc(ClientHeaders, func(h string) bool { return strings.EqualFold(h, name) }) {
 					return fmt.Errorf("ports[%s]: headers.%s: %s is set by the proxy from the connection and cannot be changed", p.Name, side, name)
 				}
 			}
@@ -1032,6 +1046,10 @@ func (p Port) validate() error {
 	}
 	return nil
 }
+
+// ClientHeaders are the request headers that name the client: every route sets each to the one address
+// the proxy decided the client is (proxy, #136, #139), and a port may not set them.
+var ClientHeaders = []string{"X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "True-Client-IP"}
 
 func validateVolume(v string) error {
 	name, path, ok := strings.Cut(v, ":")
