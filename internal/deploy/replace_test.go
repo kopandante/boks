@@ -836,7 +836,7 @@ func TestAFailedStartLeavesAnotherAppsContainerAlone(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "already in use") {
 		t.Fatalf("want the start error, got %v", err)
 	}
-	if f.has("docker stop -t 2 "+newCopy) || f.has("docker stop "+newCopy) || f.has("docker rm -f -v "+newCopy) {
+	if f.has("docker stop -t 10 "+newCopy) || f.has("docker stop "+newCopy) || f.has("docker rm -f -v "+newCopy) {
 		t.Errorf("another app's container must be left alone: %v", f.calls)
 	}
 	if !f.has("docker start demo-v1-1") {

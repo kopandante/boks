@@ -613,7 +613,7 @@ func TestRoutelessBringsTheOldCopyBackWhenTheNewOneIsUnhealthy(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unhealthy") {
 		t.Fatalf("want an unhealthy error, got %v", err)
 	}
-	if !f.has("docker stop -t 2 bot-v2-1700000000") || !f.has("docker rm -f -v bot-v2-1700000000") {
+	if !f.has("docker stop -t 10 bot-v2-1700000000") || !f.has("docker rm -f -v bot-v2-1700000000") {
 		t.Errorf("the unhealthy new copy must be stopped and removed: %v", f.calls)
 	}
 	if !f.has("docker start bot-v1-1") {
@@ -1131,6 +1131,11 @@ func TestRunKeepsOldWhenSwitchFails(t *testing.T) {
 	}
 	if f.has("docker stop demo-v1-1") || f.has("docker rm -v demo-v1-1") {
 		t.Errorf("old container must survive a failed switch, got %v", f.calls)
+	}
+	// The lost reload may have routed requests to the new copy: it stops with its own stop_timeout, not
+	// the short wait of a copy no route reached.
+	if !f.has("docker stop "+newCopy) || f.has("docker stop -t 10 "+newCopy) {
+		t.Errorf("a copy the routes may have reached stops with its own timeout: %v", f.calls)
 	}
 	if !strings.Contains(f.uploads[".boks/_proxy/caddy.next.json"], `"dial": "demo-v1-1:3000"`) {
 		t.Errorf("want the restored config dialling the old copy: %s", f.uploads[".boks/_proxy/caddy.next.json"])
