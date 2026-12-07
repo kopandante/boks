@@ -256,15 +256,15 @@ func (h *Handler) enforces() bool {
 	return false
 }
 
-// spared says whether r from a is never matched: an exempt address of the checks, Googlebot's (not
-// Google's user-triggered fetchers: their users program them, and a scraper there would be spared
-// page_first, the rhythm and every signature — #151; they stay exempt of fetch_meta and alpn alone),
-// Google's crawlers confirmed by DNS (googleRobot, todo#506), Yandex's robots, and a partner's read with
-// a valid Bearer from wherever it comes. The partner's server sends what its HTTP library sends — the
-// very shapes a signature is written against — and a match would refuse a read the owner
-// sold and ban the partner's address with it; its ban, the read too.
+// spared says whether r from a is never matched: an exempt address of the checks, Google's crawlers' —
+// Googlebot's and its special crawlers', AdsBot among them, todo#506 — (not Google's user-triggered
+// fetchers: their users program them, and a scraper there would be spared page_first, the rhythm and every
+// signature — #151; they stay exempt of fetch_meta and alpn alone), Yandex's robots, and a partner's read
+// with a valid Bearer from wherever it comes. The partner's server sends what its HTTP library sends — the
+// very shapes a signature is written against — and a match would refuse a read the owner sold and ban the
+// partner's address with it; its ban, the read too.
 func (h *Handler) spared(r *http.Request, a netip.Addr) bool {
-	return inRanges(h.checksExempt, a) || isGooglebot(a) || h.yandexRobot(r, a) || h.googleRobot(r, a) || h.keyed(r)
+	return inRanges(h.checksExempt, a) || isGoogleCrawler(a) || h.yandexRobot(r, a) || h.keyed(r)
 }
 
 // banAddr bans a for the group's signature_ban, when it has one, and writes the ban's start.

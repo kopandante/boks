@@ -94,9 +94,6 @@ func TestShadowByClient(t *testing.T) {
 		{"Read Aloud from Google", client{ua: chromeUA, fpHeader: true, tokenFP: true, ip: "142.250.32.5"}, ""},
 		{"Googlebot from Google without the fingerprint", client{ua: googleUA, ip: "66.249.66.1"}, "fp"},
 		{"Googlebot's name from elsewhere", client{ua: googleUA, fpHeader: true, tokenFP: true}, "fetch_meta,alpn"},
-		{"AdsBot from Google's proxy, confirmed by DNS", client{ua: adsbotUA, fpHeader: true, tokenFP: true, ip: adsbotIP}, ""},
-		{"AdsBot's name from elsewhere", client{ua: adsbotUA, fpHeader: true, tokenFP: true}, "fetch_meta,alpn"},
-		{"a browser from Google's proxy", client{ua: chromeUA, fpHeader: true, tokenFP: true, ip: adsbotIP}, "fetch_meta,alpn"},
 		{"YandexRenderResourcesBot from Yandex", client{ua: yandexUA, fpHeader: true, tokenFP: true, ip: "213.180.203.222"}, ""},
 		{"YandexBot from Yandex over IPv6", client{ua: yandexBotUA, fpHeader: true, tokenFP: true, ip: "2a02:6b8:c0e:500:1::1"}, ""},
 		{"YandexRenderResourcesBot from Yandex without the fingerprint", client{ua: yandexUA, ip: "213.180.203.222"}, "fp"},
@@ -245,10 +242,10 @@ func TestChecksValidate(t *testing.T) {
 // the measurement; an address beside them is not Google's.
 func TestGoogleRanges(t *testing.T) {
 	ps, err := readGoogle()
-	if err != nil || len(ps[googlebotFile]) < 100 || len(ps[userFetchersFile]) < 100 {
-		t.Fatalf("%d and %d ranges, %v", len(ps[googlebotFile]), len(ps[userFetchersFile]), err)
+	if err != nil || len(ps[googlebotFile]) < 100 || len(ps[specialFile]) < 100 || len(ps[userFetchersFile]) < 100 {
+		t.Fatalf("%d, %d and %d ranges, %v", len(ps[googlebotFile]), len(ps[specialFile]), len(ps[userFetchersFile]), err)
 	}
-	for _, ip := range []string{"66.249.66.1", "192.178.6.3", "142.250.32.5", "2001:4860:4801:10::1"} {
+	for _, ip := range []string{"66.249.66.1", "192.178.6.3", "142.250.32.5", "66.249.92.41", "2001:4860:4801:10::1"} {
 		if !isGoogle(netip.MustParseAddr(ip)) {
 			t.Errorf("%s is not Google's", ip)
 		}
