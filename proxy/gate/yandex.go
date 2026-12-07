@@ -154,16 +154,21 @@ type yandexCall struct {
 	v    yandexVerdict
 }
 
-// yandexStore is the answer of DNS for each address asked, and the lookups in flight.
+// yandexStore is the answer of DNS for each address asked, and the lookups in flight: whether the
+// address's reverse name is under domains and resolves back to it. Yandex's robots ask one store, Google's
+// another (google.go).
 type yandexStore struct {
 	dns     resolver
+	domains []string
 	mu      sync.Mutex
 	answers map[netip.Addr]yandexEntry
 	calls   map[netip.Addr]*yandexCall
 }
 
-func newYandexStore(dns resolver) *yandexStore {
-	return &yandexStore{dns: dns, answers: map[netip.Addr]yandexEntry{}, calls: map[netip.Addr]*yandexCall{}}
+func newYandexStore(dns resolver) *yandexStore { return newDNSStore(dns, yandexDomains) }
+
+func newDNSStore(dns resolver, domains []string) *yandexStore {
+	return &yandexStore{dns: dns, domains: domains, answers: map[netip.Addr]yandexEntry{}, calls: map[netip.Addr]*yandexCall{}}
 }
 
 // ask is the verdict of DNS on a at now: the one kept while it lasts, else one lookup's, which a request
@@ -193,15 +198,15 @@ func (s *yandexStore) ask(a netip.Addr, now time.Time) yandexVerdict {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), yandexTimeout)
 	defer cancel()
-	c.v = lookupWithin(ctx, s.dns, a)
+	c.v = lookupWithin(ctx, s.dns, a, s.domains)
 	return c.v
 }
 
 // lookupWithin is lookupYandex's verdict, or unknown once ctx is done though the resolver has not
 // returned: the request waits for the deadline, not for the resolver.
-func lookupWithin(ctx context.Context, dns resolver, a netip.Addr) yandexVerdict {
+func lookupWithin(ctx context.Context, dns resolver, a netip.Addr, domains []string) yandexVerdict {
 	out := make(chan yandexVerdict, 1)
-	go func() { out <- lookupYandex(ctx, dns, a) }()
+	go func() { out <- lookupYandex(ctx, dns, a, domains) }()
 	select {
 	case v := <-out:
 		return v
@@ -228,10 +233,10 @@ func (s *yandexStore) keep(a netip.Addr, e yandexEntry, now time.Time) {
 	s.answers[a] = e
 }
 
-// lookupYandex asks dns whether a is Yandex's: a name of its reverse lookup in yandexDomains whose
-// forward lookup holds a. A name that does not exist is a no; any other error, unless another name
+// lookupYandex asks dns whether a is the owner's of domains: a name of its reverse lookup under one of
+// them whose forward lookup holds a. A name that does not exist is a no; any other error, unless another name
 // confirms a, is unknown.
-func lookupYandex(ctx context.Context, dns resolver, a netip.Addr) yandexVerdict {
+func lookupYandex(ctx context.Context, dns resolver, a netip.Addr, domains []string) yandexVerdict {
 	names, err := dns.LookupAddr(ctx, a.String())
 	if err != nil {
 		return failure(err)
@@ -239,7 +244,7 @@ func lookupYandex(ctx context.Context, dns resolver, a netip.Addr) yandexVerdict
 	v := yandexNo
 	for _, n := range names {
 		n = strings.ToLower(strings.TrimSuffix(n, "."))
-		if !yandexName(n) {
+		if !under(n, domains) {
 			continue
 		}
 		addrs, err := dns.LookupNetIP(ctx, "ip", n)
@@ -258,8 +263,9 @@ func lookupYandex(ctx context.Context, dns resolver, a netip.Addr) yandexVerdict
 	return v
 }
 
-func yandexName(n string) bool {
-	for _, d := range yandexDomains {
+// under says whether n ends in one of domains, each written with its leading dot.
+func under(n string, domains []string) bool {
+	for _, d := range domains {
 		if strings.HasSuffix(n, d) {
 			return true
 		}

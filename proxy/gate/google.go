@@ -15,7 +15,10 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"net/netip"
+	"regexp"
 	"sync"
 )
 
@@ -89,3 +92,34 @@ func isGoogle(a netip.Addr) bool {
 // Googlebot crawls: not a user-triggered fetcher's, which a user of Google programs himself — Apps
 // Script among them.
 func isGooglebot(a netip.Addr) bool { return inRanges(googleRanges()[googlebotFile], a) }
+
+// Google's crawlers outside common-crawlers.json — AdsBot-Google, which checks the landing pages of an ad,
+// from rate-limited-proxy-66-249-92-*.google.com (todo#506), and the rest of Google's special crawlers — are
+// known the way Google tells webmasters to verify Googlebot
+// (developers.google.com/crawling/docs/crawlers-fetchers/verify-google-requests): a request whose
+// User-Agent names one of them (googleRobotUA) from an address whose reverse name is under googlebot.com or
+// google.com and resolves back to it. Such a request is spared the signatures, their ban, page_first and
+// static_rhythm, as Googlebot by its ranges is. The names are the crawlers', never a user-triggered
+// fetcher's: those a user of Google points at a page, and some come from google.com too. The lookup is
+// Yandex's (yandexStore: an answer kept a day or an hour, one lookup at a time per address, 400 ms), but a
+// resolver that fails spares no one: no published set of addresses stands behind the name, as AS13238
+// does behind Yandex's, so a User-Agent anyone can write would pass while DNS is down.
+var googleRobotUA = regexp.MustCompile(`(?i)\b(googlebot|google-inspectiontool|storebot-google|googleother|adsbot-google|mediapartners-google)\b`)
+
+// googleDomains are what the reverse lookup of a Google crawler's address ends in.
+var googleDomains = []string{".googlebot.com", ".google.com"}
+
+// sharedGoogle are the answers of every handler the process provisions.
+var sharedGoogle = newDNSStore(net.DefaultResolver, googleDomains)
+
+// googleRobot says whether r from a is one of Google's crawlers by DNS.
+func (h *Handler) googleRobot(r *http.Request, a netip.Addr) bool {
+	if !googleRobotUA.MatchString(r.UserAgent()) {
+		return false
+	}
+	s := h.google
+	if s == nil {
+		s = sharedGoogle
+	}
+	return s.ask(a, h.now()) == yandexYes
+}
