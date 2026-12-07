@@ -52,6 +52,7 @@ func TestSignatureByClient(t *testing.T) {
 		{"Firefox", firefoxUA, "gzip, deflate, br, zstd", "", 200, "token"},
 		{"a server's Node fetch: not a browser's name", "node", scraperAE, "", 200, "token"},
 		{"the scraper's headers from Google", stormUA, scraperAE, "66.249.66.1", 200, "token"},
+		{"the scraper's headers from Google's special crawlers (AdsBot, todo#506)", stormUA, scraperAE, "66.249.92.41", 200, "token"},
 		{"the scraper's headers from a user-triggered fetcher of Google", stormUA, scraperAE, "142.250.32.5", 403, "signature"},
 		{"the scraper's headers as YandexBot from Yandex", yandexBotUA, scraperAE, "213.180.203.222", 200, "token"},
 		{"the scraper's headers as YandexBot from elsewhere", yandexBotUA, scraperAE, "", 403, "signature"},
