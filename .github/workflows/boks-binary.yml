@@ -25,7 +25,9 @@ jobs:
   build:
     # main alone: a release is a build of reviewed code, and workflow_dispatch can name any branch.
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    # GitHub-hosted runners do not start on this account (billing); owner 09.12 moved jobs to homeserver,
+    # one fresh container per job — kopandante/cars-backlog#177.
+    runs-on: [self-hosted, homeserver-ci]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
