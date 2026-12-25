@@ -57,8 +57,9 @@ const usage = `usage: boks [-f boks.yml] <command>
                    an image older than the running one (ban/gate in the tag) needs --force
   proxy unban <ip> lift the ban a rate rule or a trap gave one address, on each server, and say
                    which; a fingerprint's ban and the policy's deny stay (proxy of ban13 or later)
-  unlock           clear a stale deploy lock, and the server's admission lock if this app or a
-                   proxy boot left it
+  unlock [--own]   clear a stale deploy lock, and the server's admission lock if this app or a
+                   run outside any deploy (boks proxy, cert, server) left it; with --own, for
+                   automation, the admission lock only if this app left it
   ci <ci.yml>      (on a machine that runs CI jobs) hold a runner scale set for each repository and label
                    the file lists and start a container for each job GitHub asks for; nothing runs
                    while there is no job. With check before the file, only check the file
@@ -259,7 +260,15 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 	case "cert":
 		return certCmd(ctx, cfg, rest, out)
 	case "unlock":
-		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error { return deploy.Unlock(ctx, r, cfg.App) })
+		// An argument passed over in silence would clear more than was asked for.
+		unlock := deploy.Unlock
+		switch {
+		case len(rest) == 1 && rest[0] == "--own":
+			unlock = deploy.UnlockOwn
+		case len(rest) != 0:
+			return fmt.Errorf("unlock takes only --own; got %q", strings.Join(rest, " "))
+		}
+		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error { return unlock(ctx, r, cfg.App) })
 	}
 	return fmt.Errorf("unknown command %q\n%s", cmd, usage)
 }
