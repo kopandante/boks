@@ -1,7 +1,6 @@
 package ci
 
 import (
-	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -9,7 +8,6 @@ import (
 	"time"
 
 	"github.com/actions/scaleset"
-	"github.com/actions/scaleset/listener"
 )
 
 func TestGateOrder(t *testing.T) {
@@ -65,17 +63,18 @@ func TestGateGivesUpAndHoldsOver(t *testing.T) {
 	}
 }
 
-// taker is a session that gets every job it asks for.
-type taker struct {
-	listener.Client
-	only int64 // 0 is all
+// given is the message that gives an express job to the set.
+func given(asked int, job string) *scaleset.RunnerScaleSetMessage {
+	m := stats(asked)
+	m.JobAssignedMessages = []*scaleset.JobAssigned{{JobMessageBase: scaleset.JobMessageBase{JobID: job, EventName: "issue_comment"}}}
+	return m
 }
 
-func (s taker) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) {
-	if s.only != 0 {
-		return []int64{s.only}, nil
-	}
-	return ids, nil
+// takenBack is the message that takes a job back from the set: no runner had it for five minutes.
+func takenBack(asked int, job string) *scaleset.RunnerScaleSetMessage {
+	m := stats(asked)
+	m.JobCompletedMessages = []*scaleset.JobCompleted{{Result: "canceled", JobMessageBase: scaleset.JobMessageBase{JobID: job, EventName: "issue_comment"}}}
+	return m
 }
 
 // up is how many of the sets' job containers run.
@@ -153,6 +152,8 @@ func TestCancelledWhileWaitingStartsNothing(t *testing.T) {
 		w.scale(t.Context(), nil, stats(1))
 		synctest.Wait()
 		w.scale(t.Context(), nil, stats(0))
+		time.Sleep(keepFor)
+		w.scale(t.Context(), nil, nil)
 		w.wg.Wait()
 		w.gate.leave(other)
 		if len(h.log) != 0 || len(w.names()) != 0 || w.gate.used != 0 {
@@ -172,12 +173,7 @@ func TestExpressDoesNotWaitAndHeavyDoes(t *testing.T) {
 		if h.up() != 0 {
 			t.Fatal("no room, but it runs")
 		}
-		// The message that offers a job does not count it yet; the next one does.
-		offer := stats(1)
-		offer.JobAvailableMessages = []*scaleset.JobAvailable{{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 7, EventName: "issue_comment"}}}
-		w.scale(t.Context(), taker{}, offer)
-		synctest.Wait()
-		w.scale(t.Context(), nil, stats(2))
+		w.scale(t.Context(), nil, given(2, "7"))
 		synctest.Wait()
 		if h.up() != 1 || len(w.names()) != 2 {
 			t.Fatalf("up %d of %v", h.up(), w.names())
@@ -190,7 +186,7 @@ func TestExpressDoesNotWaitAndHeavyDoes(t *testing.T) {
 		}
 		start := func(event string) {
 			m := stats(2)
-			m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: first, JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 3, EventName: event}}}
+			m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: first, JobMessageBase: scaleset.JobMessageBase{JobID: "3", EventName: event}}}
 			w.scale(t.Context(), nil, m)
 			synctest.Wait()
 		}
@@ -216,11 +212,11 @@ func TestExpressThatHadRoomLetsNobodyPast(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHost()
 		w, _ := newWorker(h, Role{Image: "job", Weight: 1, Max: 4})
-		w.gate, w.express, w.hurry = &gate{slots: 1}, []string{"issue_comment"}, map[int64]time.Time{7: time.Now()}
+		w.gate, w.express, w.hurry = &gate{slots: 1}, []string{"issue_comment"}, map[string]time.Time{"7": time.Now()}
 		w.scale(t.Context(), nil, stats(1))
 		synctest.Wait()
 		m := stats(1)
-		m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: w.names()[0], JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 7, EventName: "issue_comment"}}}
+		m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: w.names()[0], JobMessageBase: scaleset.JobMessageBase{JobID: "7", EventName: "issue_comment"}}}
 		w.scale(t.Context(), nil, m)
 		if w.gate.used != 0 || len(w.hurry) != 0 {
 			t.Errorf("used %d hurry %v", w.gate.used, w.hurry)
@@ -230,8 +226,9 @@ func TestExpressThatHadRoomLetsNobodyPast(t *testing.T) {
 		if h.up() != 2 { // the express one and one in its place
 			t.Errorf("up %d", h.up())
 		}
-		w.note(stats(0))
-		w.reconcile(t.Context())
+		w.scale(t.Context(), nil, stats(0))
+		time.Sleep(keepFor)
+		w.scale(t.Context(), nil, nil)
 		h.endAll()
 		w.wg.Wait()
 	})
@@ -257,9 +254,15 @@ func TestOneTooManyTakesOneAway(t *testing.T) {
 		w, _ := newWorker(h, Role{Image: "job", Weight: 1, Max: 2})
 		w.gate = &gate{slots: 1}
 		w.scale(t.Context(), nil, stats(2)) // one up and idle, one in the queue
+		up := w.waiting()
 		time.Sleep(2 * spareAfter)
 		w.scale(t.Context(), nil, stats(1))
+		time.Sleep(keepFor)
+		w.scale(t.Context(), nil, nil)
 		synctest.Wait()
+		if n := w.names(); len(up) != 1 || len(n) != 1 || n[0] == up[0] {
+			t.Errorf("the one in the queue was %v, left is %v", up, n)
+		}
 		if len(w.names()) != 1 || h.up() != 1 {
 			t.Errorf("left %v, up %d", w.names(), h.up())
 		}
@@ -278,11 +281,7 @@ func TestExpressIsRememberedWhileTheSetIsFull(t *testing.T) {
 		synctest.Wait()
 		long := w.names()[0]
 		w.mark(long, func(r *runner) { r.busy = true })
-		offer := stats(2)
-		for _, id := range []int64{7, 8} { // GitHub gives 7 alone
-			offer.JobAvailableMessages = append(offer.JobAvailableMessages, &scaleset.JobAvailable{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: id, EventName: "issue_comment"}})
-		}
-		w.scale(t.Context(), taker{only: 7}, offer)
+		w.scale(t.Context(), nil, given(2, "7"))
 		for range 6 {
 			time.Sleep(5 * time.Minute)
 			w.scale(t.Context(), nil, nil)
@@ -302,5 +301,55 @@ func TestExpressIsRememberedWhileTheSetIsFull(t *testing.T) {
 		h.endAll()
 		w.wg.Wait()
 		w.gate.leave(other)
+	})
+}
+
+func TestAJobGivenAgainKeepsItsPlace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, g := newHost(), &gate{slots: 1}
+		other := g.hold(1)
+		early, _ := newWorker(h, Role{Image: "job", Weight: 1})
+		late, _ := newWorker(h, Role{Image: "job", Weight: 1})
+		early.gate, late.gate, late.set.Repo = g, g, "late"
+		early.scale(t.Context(), nil, stats(1))
+		first := early.names()[0]
+		late.scale(t.Context(), nil, stats(1))
+		for range 3 {
+			time.Sleep(5 * time.Minute)
+			early.scale(t.Context(), nil, takenBack(0, "1"))
+			time.Sleep(20 * time.Second)
+			early.scale(t.Context(), nil, stats(1))
+		}
+		g.leave(other)
+		synctest.Wait()
+		if n := early.names(); len(n) != 1 || n[0] != first || h.up() != 1 || h.state[first] != "running" {
+			t.Errorf("early %v, was %s, up %d", n, first, h.up())
+		}
+		for _, w := range []*worker{early, late} {
+			w.scale(t.Context(), nil, stats(0))
+			time.Sleep(keepFor)
+			w.scale(t.Context(), nil, nil)
+		}
+		h.endAll()
+		early.wg.Wait()
+		late.wg.Wait()
+	})
+}
+
+func TestExpressTakenBackAndGivenInOneMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, _ := newWorker(newHost(), Role{Image: "job", Weight: 1})
+		w.express = []string{"issue_comment"}
+		w.note(given(1, "7"))
+		m := takenBack(1, "7")
+		m.JobAssignedMessages = given(1, "7").JobAssignedMessages
+		w.note(m)
+		if len(w.hurry) != 1 {
+			t.Error("the job given again waits like any other")
+		}
+		w.note(takenBack(0, "7"))
+		if len(w.hurry) != 0 {
+			t.Error("a cancelled job is still in a hurry")
+		}
 	})
 }
