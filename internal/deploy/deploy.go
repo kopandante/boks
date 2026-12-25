@@ -171,8 +171,8 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 		return fmt.Errorf("%w\nnothing of the app was changed", err)
 	}
 	unclaim := sync.OnceFunc(func() {
-		if err := release.UnclaimImage(context.WithoutCancel(ctx), r, claim); err != nil {
-			fmt.Fprintf(log, "warning: the images of %s are not pruned for a day: %v\n", cfg.Image, err)
+		if err := claim(); err != nil {
+			fmt.Fprintf(log, "warning: the images of %s are not pruned for the next %s minutes: %v\n", cfg.Image, release.ClaimLasts, err)
 		}
 	})
 	defer unclaim()

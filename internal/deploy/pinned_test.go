@@ -131,7 +131,7 @@ func TestALockGivenBackBetweenTheChecksIsTaken(t *testing.T) {
 }
 
 // The claim and the removal, run by a shell: an image of a claimed repository stays, of any other goes; a
-// claim a day old is a dead run's; and without the lock nothing goes.
+// claim not renewed is a dead run's; and without the lock nothing goes.
 func TestAClaimedRepositoryKeepsItsImages(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, body string) {
@@ -151,9 +151,14 @@ func TestAClaimedRepositoryKeepsItsImages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer claim()
 	other, err := release.ClaimImage(ctx, sh, "ghcr.io/x/y", "demo-v2-1")
-	if err != nil || other == claim {
-		t.Fatalf("two runs of one name claim apart: %q %q %v", claim, other, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := func() []string { c, _ := filepath.Glob(".boks/_pulling/*"); return c }
+	if len(claims()) != 2 {
+		t.Fatalf("two runs of one name claim apart: %q", claims())
 	}
 	remove := func(repo, image string) string {
 		out, err := release.RemoveImage(ctx, sh, repo, image)
@@ -162,15 +167,15 @@ func TestAClaimedRepositoryKeepsItsImages(t *testing.T) {
 		}
 		return out
 	}
-	if err := release.UnclaimImage(ctx, sh, other); err != nil {
-		t.Fatal(err)
+	if err := other(); err != nil || len(claims()) != 1 {
+		t.Fatalf("want one claim given back: %v, %q", err, claims())
 	}
 	if said := remove("ghcr.io/x/y", "one"); !strings.Contains(said, "stays for now") {
 		t.Errorf("said %q", said)
 	}
 	remove("ghcr.io/x", "two")
-	old := time.Now().Add(-25 * time.Hour)
-	if err := os.Chtimes(claim, old, old); err != nil {
+	old := time.Now().Add(-12 * time.Minute)
+	if err := os.Chtimes(claims()[0], old, old); err != nil {
 		t.Fatal(err)
 	}
 	remove("ghcr.io/x/y", "three")

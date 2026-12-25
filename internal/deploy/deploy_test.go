@@ -2535,6 +2535,8 @@ func TestCheckDeployRefusesAsTheDeployWould(t *testing.T) {
 // claimCall is how a run claims the images of repo.
 func claimCall(repo, run string) string {
 	f := newFake()
-	_, _ = release.ClaimImage(context.Background(), f, repo, run)
+	if done, err := release.ClaimImage(context.Background(), f, repo, run); err == nil {
+		defer done()
+	}
 	return f.calls[0]
 }
