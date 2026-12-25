@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ import (
 // by scripts on PATH, against a home directory laid out the way a deploy leaves it.
 func runRunner(t *testing.T, app string, setup func(home, bin string)) string {
 	t.Helper()
-	home, bin := t.TempDir(), t.TempDir()
+	home, bin := t.TempDir(), newBin(t)
 	write := func(p, body string, mode os.FileMode) {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
@@ -30,14 +31,13 @@ func runRunner(t *testing.T, app string, setup func(home, bin string)) string {
 		}
 	}
 	// docker: `inspect` answers from $RUNNING, `exec -i <c> sh -s` runs the script here and records the container.
-	write(filepath.Join(bin, "docker"), `#!/bin/sh
-case "$1" in
+	stub(t, bin, "docker", `case "$1" in
   inspect) echo "${RUNNING:-true}" ;;
   exec) echo "exec in $3" >> "$HOME/execs"; sh -s ;;
 esac
-`, 0o755)
+`)
 	// flock: only the non-blocking lock of the descriptor the runner opened is a skip, not a queue.
-	write(filepath.Join(bin, "flock"), "#!/bin/sh\n[ \"$*\" = \"-n 9\" ] || { echo \"flock called as: $*\"; exit 2; }\nexit ${FLOCK_RC:-0}\n", 0o755)
+	stub(t, bin, "flock", "[ \"$*\" = \"-n 9\" ] || { echo \"flock called as: $*\"; exit 2; }\nexit ${FLOCK_RC:-0}\n")
 	write(filepath.Join(home, runnerPath(app)), runner, 0o600)
 	if setup != nil {
 		setup(home, bin)
@@ -48,7 +48,7 @@ esac
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", filepath.Join(home, runnerPath(app)), app, "tick")
 	cmd.WaitDelay = time.Second
-	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin+":/usr/bin:/bin")
+	cmd.Env = append(os.Environ(), "HOME="+home, "PATH="+bin)
 	for _, kv := range []string{"RUNNING", "FLOCK_RC"} {
 		if v, ok := os.LookupEnv("T_" + kv); ok {
 			cmd.Env = append(cmd.Env, kv+"="+v)
@@ -138,6 +138,10 @@ func (l local) cmd(ctx context.Context, args []string) *exec.Cmd {
 			}
 		}
 	}
+	// Nor may a script find it there: a PATH with the system's directories runs nothing (newBin).
+	if dirs := filepath.SplitList(l.path); slices.Contains(dirs, "/usr/bin") || slices.Contains(dirs, "/bin") {
+		program = filepath.Join(l.home, "a-PATH-with-the-real-crontab")
+	}
 	c := exec.CommandContext(ctx, program, args[1:]...)
 	c.Dir, c.Env = l.home, []string{"HOME=" + l.home, "PATH=" + l.path}
 	return c
@@ -175,8 +179,34 @@ exec perl -MFcntl=:flock -e 'open(my $f, ">&=", $ARGV[0]) or die "fd: $!"; flock
 `)
 }
 
+// newBin is a directory to be a test's whole PATH: links to the system's programs that boks's scripts and
+// the stand-ins run, beside which the test puts its stand-ins. crontab is never among them. With /usr/bin on
+// the PATH, sh goes on to the real one when the stand-in is there and does not start — no execute
+// bit, a temporary directory on a noexec disk — and a test edits the table of whoever runs it (boks#239).
+func newBin(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	for _, tool := range []string{"sh", "awk", "cat", "chmod", "cmp", "cp", "cut", "date", "dd", "find", "flock", "grep", "head", "ls", "mkdir", "mkfifo",
+		"mktemp", "mv", "perl", "printf", "readlink", "rm", "rmdir", "sed", "sha256sum", "shasum", "sleep", "tail", "tr", "wc"} {
+		for _, dir := range []string{"/usr/bin", "/bin"} { // not this process's PATH, which may have anything
+			if _, err := os.Stat(filepath.Join(dir, tool)); err != nil {
+				continue // flock is not on macOS: realFlock
+			}
+			if err := os.Symlink(filepath.Join(dir, tool), filepath.Join(bin, tool)); err != nil {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	return bin
+}
+
 func stub(t *testing.T, dir, name, body string) {
 	t.Helper()
+	// A write would go through newBin's link to the system's program.
+	if err := os.Remove(filepath.Join(dir, name)); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -186,20 +216,13 @@ func stub(t *testing.T, dir, name, body string) {
 func TestCheckCronNeedsCrontabAndFlock(t *testing.T) {
 	cfg := &config.Config{App: "c", Schedules: []config.Schedule{{Name: "j", Cron: "* * * * *", Command: "true"}}}
 	for name, tools := range map[string][]string{"none": nil, "crontab only": {"crontab"}, "flock only": {"flock"}, "both": {"crontab", "flock"}} {
-		bin := t.TempDir()
+		bin := newBin(t)
+		if err := os.Remove(filepath.Join(bin, "flock")); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
 		for _, tool := range tools {
 			stub(t, bin, tool, "exit 0\n")
 		}
-		for _, tool := range []string{"mkdir", "mktemp", "cat", "awk", "rm"} { // what the check itself runs
-			real, err := exec.LookPath(tool)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(real, filepath.Join(bin, tool)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		// sh itself is found by this process; the script sees the stubs alone.
 		err := checkCron(context.Background(), local{t.TempDir(), bin}, cfg)
 		if (err == nil) != (name == "both") {
 			t.Errorf("%s: got %v", name, err)
@@ -210,14 +233,14 @@ func TestCheckCronNeedsCrontabAndFlock(t *testing.T) {
 // The app's block replaces its earlier one and leaves the operator's lines and other apps' blocks
 // as they were; a release without schedules removes the block, and once it is gone cron is left alone.
 func TestApplySchedulesEditsOnlyTheAppsBlock(t *testing.T) {
-	home, bin := t.TempDir(), t.TempDir()
+	home, bin := t.TempDir(), newBin(t)
 	// crontab: -l prints the installed table (fails when there is none), a file argument installs it.
 	stub(t, bin, "crontab", `echo "$*" >> "$HOME/crontab.calls"
 if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null; exit $?; fi
 cp "$1" "$HOME/installed"
 `)
 	realFlock(t, bin)
-	r := local{home, bin + ":/usr/bin:/bin"}
+	r := local{home, bin}
 	installed := func() string { b, _ := os.ReadFile(filepath.Join(home, "installed")); return string(b) }
 	before := "MAILTO=\"\"\n0 1 * * * /usr/local/bin/backup\n# boks:other begin\n* * * * * sh $HOME/.boks/other/boks-job other x\n# boks:other end\n" +
 		"# boks:app begin\n0 0 * * * sh $HOME/.boks/app/boks-job app gone\n# boks:app end\n"
@@ -260,13 +283,13 @@ cp "$1" "$HOME/installed"
 
 // A server whose user has no crontab yet gets one with just the app's block.
 func TestApplySchedulesOnAnEmptyCrontab(t *testing.T) {
-	home, bin := t.TempDir(), t.TempDir()
+	home, bin := t.TempDir(), newBin(t)
 	stub(t, bin, "crontab", `if [ "$1" = -l ]; then echo "no crontab for $USER" >&2; exit 1; fi
 cp "$1" "$HOME/installed"
 `)
 	realFlock(t, bin)
 	cfg := &config.Config{App: "app", Schedules: []config.Schedule{{Name: "warm", Cron: "0 3 * * *", Command: "true"}}}
-	if err := applySchedules(context.Background(), local{home, bin + ":/usr/bin:/bin"}, io.Discard, cfg); err != nil {
+	if err := applySchedules(context.Background(), local{home, bin}, io.Discard, cfg); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(home, "installed"))
@@ -286,12 +309,12 @@ func TestAnUnreadableCrontabIsLeftAlone(t *testing.T) {
 		"killed":   `kill -9 $$`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			home, bin := t.TempDir(), t.TempDir()
+			home, bin := t.TempDir(), newBin(t)
 			stub(t, bin, "crontab", `if [ "$1" = -l ]; then `+fail+`; fi
 cp "$1" "$HOME/installed"
 `)
 			realFlock(t, bin)
-			r := local{home, bin + ":/usr/bin:/bin"}
+			r := local{home, bin}
 			app := "# boks:app begin\n* * * * * sh $HOME/.boks/app/boks-job app j\n# boks:app end\n"
 			before := "0 1 * * * backup\n# boks:other begin\n* * * * * other\n# boks:other end\n" + app
 			os.WriteFile(filepath.Join(home, "installed"), []byte(before), 0o600)
@@ -341,7 +364,7 @@ func TestACrontabNotWrittenWholeIsNotInstalled(t *testing.T) {
 				if what == "removing" && others == 20 {
 					continue // what is left fits
 				}
-				home, bin := t.TempDir(), t.TempDir()
+				home, bin := t.TempDir(), newBin(t)
 				stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null; exit 0; fi
 echo installed >> "$HOME/calls"
 `)
@@ -349,7 +372,7 @@ echo installed >> "$HOME/calls"
 				os.WriteFile(filepath.Join(home, "installed"), []byte(before), 0o600)
 				os.MkdirAll(filepath.Join(home, ".boks", "app"), 0o700)
 				os.WriteFile(filepath.Join(home, ".boks", "app", "crontab"), []byte(app), 0o600)
-				r := limited{local{home, bin + ":/usr/bin:/bin"}}
+				r := limited{local{home, bin}}
 				if err := applySchedules(context.Background(), r, io.Discard, cfg); err == nil || !strings.Contains(err.Error(), "the crontab was not changed") {
 					t.Errorf("%s: %v", what, err)
 				}
@@ -410,7 +433,7 @@ fi
 // while another test forks cannot be started for a moment ("text file busy").
 func cronBin(t *testing.T) string {
 	t.Helper()
-	bin := t.TempDir()
+	bin := newBin(t)
 	stub(t, bin, "crontab", cronProgram)
 	if _, err := exec.LookPath("flock"); err != nil {
 		realFlock(t, bin)
@@ -420,7 +443,7 @@ func cronBin(t *testing.T) string {
 
 func newCronHome(t *testing.T, bin, table, block string) cronHome {
 	t.Helper()
-	h := cronHome{local{t.TempDir(), bin + ":/usr/bin:/bin"}, t}
+	h := cronHome{local{t.TempDir(), bin}, t}
 	if err := os.MkdirAll(filepath.Join(h.home, ".boks", "app"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -464,6 +487,52 @@ var cronEdits = map[string]struct {
 }{
 	"adding":   {&config.Config{App: "app", Schedules: []config.Schedule{{Name: "warm", Cron: "0 3 * * *", Command: "true"}}}, cronOthers + cronAfter + cronNew},
 	"removing": {&config.Config{App: "app"}, cronOthers + cronAfter},
+}
+
+// A stand-in that cannot start fails its test: the shell does not go on to this machine's crontab.
+func TestAStandInThatDoesNotStartIsNotReplacedByTheRealCrontab(t *testing.T) {
+	bin := cronBin(t)
+	h := newCronHome(t, bin, cronOthers+cronOwn, cronOwn)
+	if err := os.Chmod(filepath.Join(bin, "crontab"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Reads alone, so that a PATH that does lead to the real one changes nothing.
+	for _, cmd := range [][]string{{"crontab", "-l"}, {"sh", "-c", "crontab -l"}} {
+		if out, err := h.Run(context.Background(), cmd...); err == nil || strings.Contains(err.Error(), "no crontab for") {
+			t.Errorf("%v reached another crontab: %q %v", cmd, out, err)
+		}
+	}
+	for _, path := range []string{"/usr/bin", bin + ":/bin"} {
+		if err := (local{h.home, path}).cmd(context.Background(), []string{"sh", "-c", "true"}).Run(); err == nil {
+			t.Errorf("a command ran with the PATH %s", path)
+		}
+	}
+}
+
+// An operator, who takes no lock, edits the table while boks makes the new one: the edit stays and boks
+// refuses, whether there was a table before or not.
+func TestAnEditMadeMeanwhileIsNotLost(t *testing.T) {
+	bin := cronBin(t)
+	real, err := os.Readlink(filepath.Join(bin, "sed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stub(t, bin, "sed", `cp "$HOME/edited" "$HOME/installed"; exec `+real+` "$@"`+"\n")
+	for name, before := range map[string]string{"a table": cronOthers + cronOwn, "none": ""} {
+		for what, e := range cronEdits {
+			h := newCronHome(t, bin, before, cronOwn)
+			if before == "" {
+				if err := os.Remove(filepath.Join(h.home, "installed")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.write("edited", before+cronAfter)
+			err := applySchedules(context.Background(), h, io.Discard, e.cfg)
+			if err == nil || !strings.Contains(err.Error(), "it was changed meanwhile") || h.table() != before+cronAfter {
+				t.Errorf("%s, %s: %v\n%s", name, what, err, h.table())
+			}
+		}
+	}
 }
 
 // Every program the edit runs goes wrong in turn: does not start; is killed with its output made and
@@ -602,7 +671,7 @@ func TestRunnerRotatesALargeLog(t *testing.T) {
 // A rollback is refused when any one of the release's commands is gone, the last one included.
 func TestJobsPresentChecksEveryCommand(t *testing.T) {
 	home := t.TempDir()
-	r := local{home, "/usr/bin:/bin"}
+	r := local{home, newBin(t)}
 	jobs := []config.Schedule{{Name: "a"}, {Name: "b"}}
 	dir := filepath.Join(home, ".boks", "app", "jobs", "r-1")
 	os.MkdirAll(dir, 0o700)
@@ -619,13 +688,13 @@ func TestJobsPresentChecksEveryCommand(t *testing.T) {
 // Deploys of two apps edit the one crontab at the same time — they hold different app locks — and
 // neither block is lost.
 func TestApplySchedulesOfTwoAppsAtOnceKeepsBoth(t *testing.T) {
-	home, bin := t.TempDir(), t.TempDir()
+	home, bin := t.TempDir(), newBin(t)
 	// A read that returns before the edit is done makes the window in which two unserialized edits would overwrite each other.
 	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null || { echo "no crontab for u" >&2; exit 1; }; sleep 0.3; exit 0; fi
 cp "$1" "$HOME/installed"
 `)
 	realFlock(t, bin)
-	r := local{home, bin + ":/usr/bin:/bin"}
+	r := local{home, bin}
 	errs := make(chan error, 2)
 	for _, app := range []string{"one", "two"} {
 		go func(app string) {
@@ -646,7 +715,7 @@ cp "$1" "$HOME/installed"
 
 // Removing one app's block while another app adds its own: the removal is serialized too.
 func TestApplySchedulesRemovalAlongsideAnotherAppsEdit(t *testing.T) {
-	home, bin := t.TempDir(), t.TempDir()
+	home, bin := t.TempDir(), newBin(t)
 	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null || { echo "no crontab for u" >&2; exit 1; }; sleep 0.3; exit 0; fi
 cp "$1" "$HOME/installed"
 `)
@@ -655,7 +724,7 @@ cp "$1" "$HOME/installed"
 	os.WriteFile(filepath.Join(home, "installed"), []byte(old), 0o600)
 	os.MkdirAll(filepath.Join(home, ".boks", "two"), 0o700)
 	os.WriteFile(filepath.Join(home, ".boks", "two", "crontab"), []byte(old), 0o600)
-	r := local{home, bin + ":/usr/bin:/bin"}
+	r := local{home, bin}
 	errs := make(chan error, 2)
 	go func() {
 		errs <- applySchedules(context.Background(), r, io.Discard,

@@ -80,8 +80,11 @@ echo "$(ts) end exit=$rc"
 //
 // table reads the crontab to $d/table and the lines of it that are not the app's to $d/others. crontab -l
 // exits 1 both on a failure and for a user without a table; only its own words "no crontab for" mean an
-// empty one. Debian's exits 0 on a full disk having written nothing, so the file is compared with a
-// second read, one that no disk is part of.
+// empty one.
+//
+// same compares $d/table with a second read, one that no disk is part of: Debian's crontab -l exits 0 on a
+// full disk having written nothing. It comes last before the install, so it also finds an edit an
+// operator, who takes no lock, made since the first read (boks#239).
 //
 // lines prints of a table the app's own lines, markers included, or the others; 3 is a block without its
 // end, where whose the lines after it are cannot be told.
@@ -97,19 +100,26 @@ lines() {
 		own ? want == "own" : want == "others"
 		END { if (own) exit 3 }' "$2"
 }
+same() {
+	if [ "$none" ]; then
+		! e=$(LC_ALL=C crontab -l 2>&1) && case $e in *"no crontab for "*) ;; *) false;; esac
+	else
+		copy=$(cat "$d/table" && echo .) && now=$(crontab -l && echo .) && [ "$now" = "$copy" ]
+	fi || fail "it was changed meanwhile, or could not be copied whole; run this again"
+}
 table() {
 	d=$(mktemp -d .boks/crontab.XXXXXX) || fail "no temporary directory in .boks"
 	case $d in .boks/crontab.??????) ;; *) fail "no temporary directory in .boks";; esac # it is removed whole
 	trap 'rm -rf "$d"' EXIT
 	trap 'exit 1' HUP INT TERM
 	if e=$(LC_ALL=C crontab -l 2>&1 > "$d/table"); then
-		now=$(crontab -l && echo .) && copy=$(cat "$d/table" && echo .) && [ "$now" = "$copy" ] || fail "it could not be copied whole"
+		none=
 	else
-		case $e in *"no crontab for "*) ;; *) fail "it could not be read: $e";; esac
+		case $e in *"no crontab for "*) none=1;; *) fail "it could not be read: $e";; esac
 		[ ! -s "$d/table" ] || fail "it could not be read whole"
 	fi
 	lines others "$d/table" > "$d/others" || {
-		[ $? != 3 ] || fail "it has the line \"# boks:$app begin\" without its \"# boks:$app end\", so whose jobs follow cannot be told; put the end line back with crontab -e and run this again"
+		[ $? != 3 ] || { same; fail "it has the line \"# boks:$app begin\" without its \"# boks:$app end\", so whose jobs follow cannot be told; put the end line back with crontab -e and run this again"; }
 		fail "its lines could not be sorted"
 	}
 }
@@ -120,6 +130,7 @@ const cronCheck = `command -v crontab >/dev/null && command -v flock >/dev/null 
 app=$1
 ` + cronTools + `lock
 table
+same
 echo yes`
 
 // cronEdit replaces app $1's block in the crontab with the one in file $2 when $3 is add, and otherwise
@@ -139,6 +150,7 @@ sed -e "/^# boks:$app begin\$/,/^# boks:$app end\$/d" "$d/table" > "$d/new" || f
 cat "$want" >> "$d/new" || fail "its new text could not be written"
 lines others "$d/new" > "$d/kept" && cmp "$d/others" "$d/kept" >&2 || fail "its new text would not have the other jobs as they are"
 lines own "$d/new" > "$d/own" && cmp "$want" "$d/own" >&2 || fail "its new text would not have the jobs of $app as they should be"
+same # nothing between this and the install: an edit made there by hand would be lost
 crontab "$d/new" || fail "crontab did not take its new text"
 # The table is right by now. A block left in the file has the next deploy take it out again.
 [ "$3" = add ] || (: > "$block") || :`
