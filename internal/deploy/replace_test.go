@@ -468,6 +468,29 @@ func TestStopFirstStopsTheOldCopyBeforeTheNewOneStarts(t *testing.T) {
 	}
 }
 
+// The guard would remove the copy the routes lead to, so it goes once that copy is ready and before they move;
+// one that cannot be told to go may have acted, and then they do not move.
+func TestStopFirstDisarmsTheGuardBeforeTheRoutesMove(t *testing.T) {
+	f := stopFirstFake(t)
+	if err := Run(context.Background(), f, io.Discard, parse(t, stopFirst), "v2", fixed); err != nil {
+		t.Fatal(err)
+	}
+	probed, off, route := f.callAt(probe+"http://"+newCopy+":3000/up"), f.callAt("unguard "+newCopy), f.callAt(reloadVia)
+	if probed < 0 || off < probed || route < off {
+		t.Errorf("want probe < guard off < route: %d %d %d\n%v", probed, off, route, f.calls)
+	}
+
+	f = stopFirstFake(t)
+	f.fail["unguard "+newCopy] = errors.New(guardLost)
+	err := Run(context.Background(), f, io.Discard, parse(t, stopFirst), "v2", fixed)
+	if err == nil || !strings.Contains(err.Error(), guardLost) {
+		t.Errorf("want the guard's refusal, got %v", err)
+	}
+	if f.has(reloadVia) || !f.has("docker start demo-v1-1") || f.uploads[".boks/demo/current"] != "" {
+		t.Errorf("no route moves, the old copy runs, nothing is recorded: %v", f.calls)
+	}
+}
+
 // The stop is the guarantee, so a stop that failed — or one docker does not confirm — keeps the new
 // copy from starting; the old copy is brought back and the operation closed as failed.
 func TestStopFirstDoesNotStartWithoutAConfirmedStop(t *testing.T) {

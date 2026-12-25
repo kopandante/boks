@@ -55,7 +55,6 @@ while sleep 1; do
 	if rm "$guard/seen"; then unseen=0; else unseen=$((unseen+1)); fi
 	[ "$unseen" -lt "$gone" ] || ! mv "$guard/armed" "$guard/fired" || break
 done
-logger -t boks "$app: the boks deploying $new is gone; starting $* again; 'boks unlock' before the next deploy"
 until mine=$(docker ps -a --filter "$exact" --filter "label=boks.app=$app" --format '{{.Names}}'); do sleep 1; done
 [ -n "$mine" ] || new=
 rm -rf "$guard"

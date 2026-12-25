@@ -186,11 +186,16 @@ func (s *signalled) slow(step string, seconds int) {
 	}
 }
 
-// cleanedUp is what a signal must leave: no lock, and the old copy running alone.
+// cleanedUp is what a run that did not deploy must leave: no lock, no guard to act later, and the old copy
+// running alone.
 func (s *signalled) cleanedUp() {
 	s.t.Helper()
 	if s.has("tmp/boks-demo.lock") || s.has("tmp/boks.admit.lock") {
 		s.t.Errorf("a lock was left\n%s", s.out.String())
+	}
+	// The guard's directory goes within a second of this, by the guard itself.
+	if armed, _ := filepath.Glob(filepath.Join(s.dir, "tmp/boks.guard.*/armed")); len(armed) > 0 {
+		s.t.Errorf("a guard was left\n%s", s.out.String())
 	}
 	if got := s.boxes(); got != "demo-old-1 running" {
 		s.t.Errorf("containers: %s\n%s", got, s.out.String())
