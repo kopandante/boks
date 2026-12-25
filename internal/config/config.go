@@ -373,9 +373,9 @@ type Config struct {
 // name TokenEnv, and hands it to `docker login` on stdin. For an app of server.yml, `server apply`
 // keeps it on the server too, 0600, for the server's own boks to deploy with (#154, stage 2).
 type Registry struct {
-	Host     string `yaml:"host"`      // registry.depot.dev; the image must live on this host
-	User     string `yaml:"user"`      // DefaultRegistryUser when empty
-	TokenEnv string `yaml:"token_env"` // the environment variable holding the token, e.g. DEPOT_TOKEN
+	Host     string `yaml:"host" json:"host"`           // registry.depot.dev; the image must live on this host
+	User     string `yaml:"user" json:"user"`           // DefaultRegistryUser when empty
+	TokenEnv string `yaml:"token_env" json:"token_env"` // the environment variable holding the token, e.g. DEPOT_TOKEN
 }
 
 // Token reads the registry's token from the environment through lookup (os.LookupEnv outside

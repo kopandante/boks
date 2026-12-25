@@ -116,6 +116,11 @@ type Snapshot struct {
 	// Listen are the container's ports published on private addresses of the host. Empty when it
 	// published none, and before version 10.
 	Listen []config.Listen `json:"listen,omitempty"`
+	// Registry is the private registry the image was pulled from: its host, user and the name of the
+	// variable with the token, never the token. Nil for a public image, and in snapshots written before
+	// the field. It has no format version of its own: a boks that does not know it pulls the image without
+	// a login, is refused and changes nothing, while a version it cannot read would stop its deploys too.
+	Registry *config.Registry `json:"registry,omitempty"`
 	// Previous is the release that was serving when this one was deployed: where a rollback
 	// without an id returns, and what Prune keeps. Empty for a first deploy, and in snapshots
 	// written before the field.

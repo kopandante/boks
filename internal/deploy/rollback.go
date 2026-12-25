@@ -37,6 +37,14 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	fmt.Fprintf(log, "rolling back to %s (%s)\n", id, ref)
 
 	target := restored(cfg, snapshot)
+	if target.Registry != cfg.Registry {
+		fmt.Fprintf(log, "warning: today's config has no login to %s, which release %s was pulled from; if its image has to be pulled, "+
+			"boks logs in with the token in %s, as the release recorded\n", target.Registry.Host, id, target.Registry.TokenEnv)
+	}
+	o.Login = o.Login.to(target.Registry)
+	if err := checkPull(ctx, r, ref, o.Login); err != nil {
+		return fmt.Errorf("%w\nnothing was changed on this server", err)
+	}
 	if snapshot.Version < 3 {
 		fmt.Fprintf(log, "warning: release %s was recorded when every app shared one network; it comes back on %s under the alias %s, "+
 			"not on %q, the network it ran on\n", id, config.AppNetwork(cfg.App), cfg.App, snapshot.Network)
@@ -131,6 +139,11 @@ func restored(cfg *config.Config, snapshot *release.Snapshot) *config.Config {
 	target.Schedules = snapshot.Schedules
 	// And the ports it published on the host: a release recorded without them published none.
 	target.Listen = snapshot.Listen
+	// And the registry its image came from, unless today's config logs in to the same one: the login is
+	// then today's, whose token may have moved to another variable since.
+	if snapshot.Registry != nil && !cfg.Registry.Logs(snapshot.Reference()) {
+		target.Registry = snapshot.Registry
+	}
 	// The replace mode is the one field where the release and today's config both have a say, and
 	// either asking for stop-first wins: the release may have written its volume with one writer, and
 	// the config may say that it does now — overlapping on the word of either side alone could put two

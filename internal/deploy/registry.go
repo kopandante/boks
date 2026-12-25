@@ -22,6 +22,8 @@ type Login struct {
 	Token string
 	// missing is why there is no token: a rollback's login, refused only if the image has to be pulled.
 	missing error
+	// lookup reads the environment for a rollback, whose release may name another registry (to).
+	lookup func(string) (string, bool)
 }
 
 // NewLogin reads the token of the config's registry from the environment through lookup, or is nil
@@ -42,11 +44,21 @@ func NewLogin(cfg *config.Config, lookup func(string) (string, bool)) (*Login, e
 // missing token refuses it only where the image has to be pulled, so that the way back in an emergency
 // does not hang on where the secrets come from (boks#59).
 func RollbackLogin(cfg *config.Config, lookup func(string) (string, bool)) *Login {
+	l := &Login{lookup: lookup}
 	if cfg.Registry == nil {
-		return nil
+		return l
 	}
-	token, err := cfg.Registry.Token(lookup)
-	return &Login{Registry: cfg.Registry, Token: token, missing: err}
+	return l.to(cfg.Registry)
+}
+
+// to is the login to reg, the registry of the release a rollback returns to: l itself when it is that
+// one already, or has no environment to read another token from.
+func (l *Login) to(reg *config.Registry) *Login {
+	if l == nil || l.lookup == nil || l.Registry == reg {
+		return l
+	}
+	token, err := reg.Token(l.lookup)
+	return &Login{Registry: reg, Token: token, missing: err, lookup: l.lookup}
 }
 
 // Missing says the token is not there, so a rollback has to know its image is on every server first.
@@ -56,15 +68,15 @@ func (l *Login) Missing() bool { return l != nil && l.missing != nil }
 // known to be here. An image docker did not answer for counts as one to pull: found absent later, it
 // would stop the rollback with the servers before this one already on the other version.
 func CheckRollbackPull(ctx context.Context, r remote.Runner, cfg *config.Config, id string, login *Login) error {
-	if !login.Missing() {
-		return nil
-	}
 	snapshot, err := release.Load(ctx, r, cfg.App, id)
 	if err != nil {
 		return err
 	}
-	ref := snapshot.Reference()
-	if !login.Logs(ref) {
+	return checkPull(ctx, r, snapshot.Reference(), login.to(restored(cfg, snapshot).Registry))
+}
+
+func checkPull(ctx context.Context, r remote.Runner, ref string, login *Login) error {
+	if !login.Missing() || !login.Logs(ref) {
 		return nil
 	}
 	switch state, err := imageState(ctx, r, ref); {
