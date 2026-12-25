@@ -501,11 +501,7 @@ func touchesProxy(f *fake) bool {
 // cronClear is the one call a deploy of an app without schedules makes about cron: it removes the
 // app's block only if an earlier release left one.
 func cronClear(app string) string {
-	b := "'.boks/" + app + "/crontab'"
-	return "sh -c [ -s " + b + " ] || exit 0; command -v crontab >/dev/null || { : > " + b + "; exit 0; }; " +
-		"{ ! command -v flock >/dev/null || { mkdir -p .boks && exec 9>> .boks/crontab.lock && flock 9; }; } && " +
-		nextCrontab(app, "true", b+".new") + " && " +
-		"crontab " + b + ".new && rm -f " + b + ".new && : > " + b
+	return "sh -c " + cronEdit + " boks-cron " + app + " .boks/" + app + "/crontab remove"
 }
 
 const proxyProbe = "docker ps -a --filter name=^boks-proxy$ --format {{.State}}\t{{.Label \"boks.proxy\"}}"
@@ -2358,7 +2354,7 @@ func TestDeployWithSchedules(t *testing.T) {
 	if block != "# boks:bot begin\n*/4 * * * * sh $HOME/.boks/bot/boks-job bot warm\n# boks:bot end\n" {
 		t.Errorf("unexpected crontab block: %q", block)
 	}
-	if !f.has("sh -c mkdir -p .boks && exec 9>> .boks/crontab.lock && flock 9 && " + nextCrontab("bot", "cat '.boks/bot/crontab'", "'.boks/bot/crontab'.new")) {
+	if !f.has("sh -c " + cronEdit + " boks-cron bot .boks/bot/crontab add") {
 		t.Errorf("the app's block must replace its earlier one in the crontab: %v", f.calls)
 	}
 	if !strings.Contains(f.uploads[".boks/bot/releases/bot-v2-1700000000.json"], `"name": "warm"`) {
