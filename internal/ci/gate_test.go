@@ -353,3 +353,29 @@ func TestExpressTakenBackAndGivenInOneMessage(t *testing.T) {
 		}
 	})
 }
+
+func TestEachJobTakenBackHasItsOwnMinute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, _ := newWorker(newHost(), Role{Image: "job", Weight: 1, Max: 3})
+		w.gate = &gate{slots: 1}
+		w.gate.hold(1)
+		w.scale(t.Context(), nil, stats(3))
+		w.scale(t.Context(), nil, stats(2)) // cancelled for good
+		time.Sleep(keepFor - time.Second)
+		w.scale(t.Context(), nil, stats(1)) // taken back
+		time.Sleep(10 * time.Second)
+		w.scale(t.Context(), nil, stats(2)) // and given again
+		if len(w.names()) != 3 {
+			t.Errorf("left %v", w.names())
+		}
+		time.Sleep(keepFor)
+		w.scale(t.Context(), nil, nil)
+		if len(w.names()) != 2 || !w.surplus.IsZero() {
+			t.Errorf("left %v, surplus since %v", w.names(), w.surplus)
+		}
+		w.scale(t.Context(), nil, stats(0))
+		time.Sleep(keepFor)
+		w.scale(t.Context(), nil, nil)
+		w.wg.Wait()
+	})
+}

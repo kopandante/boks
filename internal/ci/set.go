@@ -151,6 +151,9 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 	}
 
 	if m.Statistics != nil {
+		if m.Statistics.TotalAssignedJobs < w.desired {
+			w.surplus = time.Now() // each job taken back has its own minute to come again
+		}
 		w.desired = m.Statistics.TotalAssignedJobs
 	}
 }
@@ -255,6 +258,9 @@ func (w *worker) drop() {
 			alive--
 			delete(w.runners, name)
 		}
+	}
+	if alive <= w.desired {
+		w.surplus = time.Time{}
 	}
 }
 
