@@ -171,10 +171,11 @@ func (s *signalled) cleanedUp() {
 	}
 }
 
-// await waits for the slow docker command to say it began, or that it acted.
+// await waits for the slow docker command to say it began, or that it acted. Its bound is for a run that
+// hangs, not one that is slow.
 func (s *signalled) await(what string) {
 	s.t.Helper()
-	for end := time.Now().Add(20 * time.Second); !s.has(what); time.Sleep(10 * time.Millisecond) {
+	for end := time.Now().Add(2 * time.Minute); !s.has(what); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {
 			s.t.Fatalf("the slow docker command never %s", what)
 		}
