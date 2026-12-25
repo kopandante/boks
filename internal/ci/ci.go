@@ -46,11 +46,17 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	var retired []*worker
 	for name, set := range left {
 		w := workers[set]
-		if w == nil { // its set is no longer here: let the job end, then clear up
-			w = &worker{set: Set{Repo: set}, docker: d, log: log.With("set", set), poll: 3 * time.Second, runners: map[string]*runner{}}
-			workers["left/"+name] = w
+		if w == nil {
+			repo, label, _ := strings.Cut(set, "/")
+			w = &worker{set: Set{Repo: repo, Label: label}, docker: d, log: log.With("set", set), poll: 3 * time.Second, runners: map[string]*runner{}}
+			if w.hub, err = newScaleSet(c, w.set, strings.TrimSpace(string(appID)), string(key), slog.New(slog.DiscardHandler)); err != nil {
+				return err
+			}
+			workers[set] = w
+			retired = append(retired, w)
 		}
 		w.adopt(ctx, name)
 	}
@@ -60,6 +66,9 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 		polls.seen(s)
 	}
 	var wg sync.WaitGroup
+	for _, w := range retired {
+		wg.Go(func() { w.retire(ctx) })
+	}
 	for i, s := range c.Sets {
 		w := workers[s.String()]
 		wg.Go(func() {

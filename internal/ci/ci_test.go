@@ -31,13 +31,16 @@ func TestDecide(t *testing.T) {
 		"asked":                         {1, 2, nil, 1, nil},
 		"up to the limit":               {5, 2, nil, 2, nil},
 		"one is on its way":             {1, 2, map[string]*runner{"a": {since: fresh}}, 0, nil},
-		"a finished one takes no job":   {1, 2, map[string]*runner{"a": {since: old, busy: true, done: now}}, 1, nil},
-		"it still holds its place":      {1, 1, map[string]*runner{"a": {since: old, busy: true, done: now}}, 0, nil},
-		"cancelled before it started":   {0, 2, map[string]*runner{"a": {since: old}}, 0, []string{"a"}},
+		"a finished one takes no job":   {1, 2, map[string]*runner{"a": {up: true, since: old, busy: true, done: now}}, 1, nil},
+		"still launching, not spare":    {0, 1, map[string]*runner{"a": {since: old}}, 0, nil},
+		"waits too long for its job":    {1, 1, map[string]*runner{"a": {up: true, since: now.Add(-time.Hour)}}, 0, []string{"a"}},
+		"busy is never stuck":           {1, 1, map[string]*runner{"a": {up: true, busy: true, since: now.Add(-time.Hour)}}, 0, nil},
+		"it still holds its place":      {1, 1, map[string]*runner{"a": {up: true, since: old, busy: true, done: now}}, 0, nil},
+		"cancelled before it started":   {0, 2, map[string]*runner{"a": {up: true, since: old}}, 0, []string{"a"}},
 		"a fresh spare is kept":         {0, 2, map[string]*runner{"a": {since: fresh}}, 0, nil},
-		"a busy one is not spare":       {0, 2, map[string]*runner{"a": {since: old, busy: true}}, 0, nil},
-		"no more spares than too many":  {1, 2, map[string]*runner{"a": {since: old}, "b": {since: old.Add(-time.Hour)}}, 0, []string{"b"}},
-		"the busy one is what is asked": {1, 2, map[string]*runner{"a": {since: old, busy: true}, "b": {since: old}}, 0, []string{"b"}},
+		"a busy one is not spare":       {0, 2, map[string]*runner{"a": {up: true, since: old, busy: true}}, 0, nil},
+		"no more spares than too many":  {1, 2, map[string]*runner{"a": {up: true, since: old}, "b": {up: true, since: old.Add(-time.Hour)}}, 0, []string{"b"}},
+		"the busy one is what is asked": {1, 2, map[string]*runner{"a": {up: true, since: old, busy: true}, "b": {up: true, since: old}}, 0, []string{"b"}},
 	} {
 		start, spare := decide(c.desired, c.limit, c.up, now)
 		if start != c.start || !slices.Equal(spare, c.spare) {
@@ -498,28 +501,61 @@ func TestLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, r := range map[string][2]string{
-		"unknown key":   {"machine: m", "machine: m\nmachnie: x"},
-		"no probe":      {"probe: [/probe]", ""},
-		"no role":       {"role: check}", "role: chekc}"},
-		"twice":         {"sets:", "sets:\n  - {repo: app, label: ci, role: check}"},
-		"privileged":    {"--cpus, \"1.5\"", "--privileged"},
-		"privileged=":   {"--cpus, \"1.5\"", "--privileged=true"},
-		"docker.sock":   {"--cpus, \"1.5\"", "-v, \"/var/run/docker.sock:/s\""},
-		"root":          {"--cpus, \"1.5\"", "-v, \"/:/host:ro\""},
-		"writable":      {"--cpus, \"1.5\"", "-v, \"/files:/files\""},
-		"mount":         {"--cpus, \"1.5\"", "--mount, \"type=bind,src=/,dst=/h\""},
-		"device":        {"--cpus, \"1.5\"", "--device, /dev/sda"},
-		"capability":    {"--cpus, \"1.5\"", "--cap-add, ALL"},
-		"no value":      {"--network, ci", "--network"},
-		"name=host":     {"--network, ci", "--network, name=host"},
-		"bind volume":   {"image: job,", "image: job, volumes: {v: [--opt, type=none, --opt, o=bind, --opt, device=/]},"},
-		"part's name":   {"image: job,", "image: job, sidecars: [{name: job, image: x}],"},
-		"host network":  {"--network, ci", "--network, host"},
-		"host network=": {"--network, ci", "--network=host"},
-		"option name":   {"repo: app", "repo: --rm"},
+		"unknown key":     {"machine: m", "machine: m\nmachnie: x"},
+		"no probe":        {"probe: [/probe]", ""},
+		"no role":         {"role: check}", "role: chekc}"},
+		"twice":           {"sets:", "sets:\n  - {repo: app, label: ci, role: check}"},
+		"privileged":      {"--cpus, \"1.5\"", "--privileged"},
+		"privileged=":     {"--cpus, \"1.5\"", "--privileged=true"},
+		"docker.sock":     {"--cpus, \"1.5\"", "-v, \"/var/run/docker.sock:/s\""},
+		"root":            {"--cpus, \"1.5\"", "-v, \"/:/host:ro\""},
+		"writable":        {"--cpus, \"1.5\"", "-v, \"/files:/files\""},
+		"mount":           {"--cpus, \"1.5\"", "--mount, \"type=bind,src=/,dst=/h\""},
+		"device":          {"--cpus, \"1.5\"", "--device, /dev/sda"},
+		"capability":      {"--cpus, \"1.5\"", "--cap-add, ALL"},
+		"host's variable": {"--network, ci", "--network, ci, -e, GH_TOKEN"},
+		"no value":        {"--network, ci", "--network"},
+		"name=host":       {"--network, ci", "--network, name=host"},
+		"bind volume":     {"image: job,", "image: job, volumes: {v: [--opt, type=none, --opt, o=bind, --opt, device=/]},"},
+		"part's name":     {"image: job,", "image: job, sidecars: [{name: job, image: x}],"},
+		"host network":    {"--network, ci", "--network, host"},
+		"host network=":   {"--network, ci", "--network=host"},
+		"option name":     {"repo: app", "repo: --rm"},
 	} {
 		if err := load(strings.Replace(good, r[0], r[1], 1)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func TestSetNoLongerInTheConfig(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHost()
+		ctx, stop := context.WithCancel(t.Context())
+		w, _ := newWorker(h, withPG)
+		w.scale(ctx, nil, stats(1))
+		synctest.Wait()
+		n := w.names()[0]
+		stop()
+		w.wg.Wait()
+		next, _ := newWorker(h, Role{})
+		next.adopt(t.Context(), n)
+		next.retire(t.Context())
+		next.wg.Wait()
+		if got := h.left(); len(got) != 0 {
+			t.Errorf("an idle runner stays: %v", got)
+		}
+	})
+}
+
+func TestSameLabels(t *testing.T) {
+	l := func(names ...string) (out []scaleset.Label) {
+		for _, n := range names {
+			out = append(out, scaleset.Label{Name: n})
+		}
+		return
+	}
+	if sameLabels(l("ci", "deploy"), l("ci", "ci")) || !sameLabels(l("CI", "x64"), l("X64", "ci", "ci")) {
+		t.Error("labels are compared as sets")
 	}
 }

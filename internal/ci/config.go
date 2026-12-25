@@ -187,6 +187,11 @@ func (c *Config) checkRun(run []string) error {
 			if n := strings.TrimPrefix(value, "container:"); value == "host" || !nameRE.MatchString(n) {
 				return fmt.Errorf("network %q is not allowed", value)
 			}
+		case "-e":
+			// Without a value docker takes it from the environment of the dispatcher.
+			if !strings.Contains(value, "=") {
+				return fmt.Errorf("-e %s: no value", value)
+			}
 		case "-v":
 			src, _, _ := strings.Cut(value, ":")
 			if !nameRE.MatchString(src) && !(slices.Contains(c.Mounts, src) && strings.HasSuffix(value, ":ro")) {

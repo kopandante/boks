@@ -23,6 +23,9 @@ const (
 	spareAfter = 2 * time.Minute
 	// doneAfter is how long a container may outlive the job GitHub calls ended.
 	doneAfter = time.Minute
+	// stuckAfter is how long a runner may wait for a job that is there for it. GitHub is asked then: one with a job it
+	// refuses to forget, any other never connected and only holds the place.
+	stuckAfter = 10 * time.Minute
 	// launchIn bounds a launch: one that hangs would count as a runner for good.
 	launchIn = 10 * time.Minute
 )
@@ -45,7 +48,9 @@ type worker struct {
 }
 
 type runner struct {
+	// since is when it came up; until then it is still being launched, and nobody may take it away.
 	since time.Time
+	up    bool
 	busy  bool
 	// done is when GitHub reported the end of its job or forgot it. It takes no other job, and its container is on
 	// its way out, but holds its place under the limit until it is gone: some roles share a volume between jobs.
@@ -57,18 +62,22 @@ func (w *worker) max() int { return max(w.role.Max, 1) }
 // decide compares what GitHub asks for with what is up: how many runners to start and which to try to take away.
 func decide(desired, limit int, runners map[string]*runner, now time.Time) (start int, spare []string) {
 	alive := 0
+	var stuck []string
 	for name, r := range runners {
 		if !r.done.IsZero() {
 			continue
 		}
 		alive++
-		if !r.busy && now.Sub(r.since) > spareAfter {
+		if idle := now.Sub(r.since); r.up && !r.busy && idle > spareAfter {
 			spare = append(spare, name)
+			if idle > stuckAfter {
+				stuck = append(stuck, name)
+			}
 		}
 	}
 	want := min(desired, limit)
 	if alive <= want {
-		return max(min(want-alive, limit-len(runners)), 0), nil
+		return max(min(want-alive, limit-len(runners)), 0), stuck
 	}
 	sort.Slice(spare, func(i, j int) bool { return runners[spare[i]].since.Before(runners[spare[j]].since) })
 	return 0, spare[:min(len(spare), alive-want)]
@@ -133,6 +142,7 @@ func (w *worker) reconcile(ctx context.Context) {
 				w.finish(ctx, name)
 				return
 			}
+			w.mark(name, func(r *runner) { r.since, r.up = time.Now(), true })
 			w.watch(ctx, name)
 		})
 	}
@@ -277,7 +287,7 @@ func (w *worker) forget(ctx context.Context, name string) {
 			}
 			return
 		}
-		if w.set.Label == "" || !sleep(ctx, 5*time.Second) {
+		if !sleep(ctx, 5*time.Second) {
 			return
 		}
 	}
@@ -287,8 +297,21 @@ func (w *worker) forget(ctx context.Context, name string) {
 // adopt takes over a job an earlier dispatcher started. One whose container never started is cleared up.
 func (w *worker) adopt(ctx context.Context, name string) {
 	w.mu.Lock()
-	w.runners[name] = &runner{since: time.Now()}
+	w.runners[name] = &runner{since: time.Now(), up: true}
 	w.mu.Unlock()
 	w.log.Info("adopted", "runner", name)
 	w.wg.Go(func() { w.watch(ctx, name) })
+}
+
+// retire sees off what was left of a set that is no longer in the config: its jobs end, its idle runners go.
+func (w *worker) retire(ctx context.Context) {
+	for sleep(ctx, time.Minute) {
+		w.mu.Lock()
+		n := len(w.runners)
+		w.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		w.reconcile(ctx)
+	}
 }

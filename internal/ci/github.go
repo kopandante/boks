@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -58,14 +59,23 @@ func (s *scaleSet) Remove(ctx context.Context, name string) error {
 	return err
 }
 
-// connect finds the set by its name or makes it, and corrects its labels.
-func connect(ctx context.Context, c *Config, set Set, appID, key string, log *slog.Logger) (*scaleSet, error) {
+// newScaleSet does not go to GitHub: it is enough to remove runners, but not to listen.
+func newScaleSet(c *Config, set Set, appID, key string, log *slog.Logger) (*scaleSet, error) {
 	client, err := scaleset.NewClientWithGitHubApp(scaleset.ClientWithGitHubAppConfig{
 		GitHubConfigURL: "https://github.com/" + c.Owner + "/" + set.Repo,
 		GitHubAppAuth:   scaleset.GitHubAppAuth{ClientID: appID, InstallationID: c.App.Installation, PrivateKey: key},
 		SystemInfo:      scaleset.SystemInfo{System: "boks", Subsystem: "ci"},
 	}, scaleset.WithHTTPClient(&http.Client{Timeout: time.Minute, Transport: narrow{repo: set.Repo, next: scaleset.DefaultTransport()}}),
 		scaleset.WithLogger(log))
+	if err != nil {
+		return nil, err
+	}
+	return &scaleSet{client, 0}, nil
+}
+
+// connect finds the set by its name or makes it, and corrects its labels.
+func connect(ctx context.Context, c *Config, set Set, appID, key string, log *slog.Logger) (*scaleSet, error) {
+	client, err := newScaleSet(c, set, appID, key, log)
 	if err != nil {
 		return nil, err
 	}
@@ -86,20 +96,19 @@ func connect(ctx context.Context, c *Config, set Set, appID, key string, log *sl
 			return nil, fmt.Errorf("update the scale set: %w", err)
 		}
 	}
-	return &scaleSet{client, have.ID}, nil
+	client.id = have.ID
+	return client, nil
 }
 
 func sameLabels(a, b []scaleset.Label) bool {
-	names := map[string]bool{}
-	for _, l := range a {
-		names[strings.ToLower(l.Name)] = true
-	}
-	for _, l := range b {
-		if !names[strings.ToLower(l.Name)] {
-			return false
+	names := func(labels []scaleset.Label) map[string]bool {
+		m := map[string]bool{}
+		for _, l := range labels {
+			m[strings.ToLower(l.Name)] = true
 		}
+		return m
 	}
-	return len(a) == len(b)
+	return maps.Equal(names(a), names(b))
 }
 
 // listen holds the session of the set until ctx ends or the session fails.
