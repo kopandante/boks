@@ -283,16 +283,22 @@ func makeNetwork(ctx context.Context, r remote.Runner, log io.Writer, cfg *confi
 const nameTries = 3
 
 // takeName gives the new copy, healthy beside the old one, the names whoever uses the app reaches it by.
-// Docker may bring it back to its network under another address, where the connections it opened at its
-// start are dead. rejoin has then taken the name off again and restarted it, and it is waited for and
-// named anew: a copy keeps the name, and gets the routes after it, only with the address its process
-// started on (boks#237).
+//
+// Docker changes the aliases of a running container only by taking it off the network and back, and may
+// give it another address then; every connection open to it or from it hangs, for minutes. So the rule
+// (boks#237): only a copy nobody could have reached by name is taken off its network while it runs. That
+// is this one, before its name and its routes. The old copy is never touched: it answers to the name
+// until it stops, as it always did, and finishes what it holds.
+//
+// This copy's own connections, a pool to its database, die with its address too. One that came back under
+// another has then been stopped and started anew, without the name, and is waited for and named again: a
+// copy keeps the name, and gets the routes after it, only with the address its process started on.
 func takeName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, poll time.Duration) error {
 	n := cfg.Networks()[0]
 	fail := func(err error) error { return fmt.Errorf("giving %s the name of the app: %w", name, err) }
 	for range nameTries {
 		fmt.Fprintf(log, "name %s → %s\n", strings.Join(n.Aliases, ", "), name)
-		state, err := rejoin(ctx, r, n, name)
+		state, err := r.Run(ctx, "sh", "-c", nameScript(n, name))
 		switch {
 		case err != nil:
 			return fail(err)
@@ -301,78 +307,39 @@ func takeName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 		case state != stateMoved:
 			return nil
 		}
-		fmt.Fprintf(log, "%s came back to %s under another address, so it was restarted there\n", name, n.Name)
+		fmt.Fprintf(log, "%s came back to %s under another address, so it was started anew\n", name, n.Name)
 		if err := awaitReady(ctx, r, log, cfg, name, poll); err != nil {
-			return fail(fmt.Errorf("its address on %s changed, and restarted there it does not answer: %w", n.Name, err))
+			return fail(fmt.Errorf("its address on %s changed, and started anew it does not answer: %w", n.Name, err))
 		}
 	}
 	return fail(fmt.Errorf("its address on %s changed %d times in a row", n.Name, nameTries))
 }
 
-// namePause is how long a copy goes on answering after it lost the app's name.
-var namePause = time.Second
-
-// dropName takes the app's names off copies about to be stopped, so that no new connection comes to a
-// copy shutting down; the requests they hold go on. The pause is for a client that had asked for the
-// address just before. A failure is reported: the copy goes all the same.
-func dropName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, copies []string) {
-	n := cfg.Networks()[0]
-	dropped := false
-	for _, c := range copies {
-		state, err := rejoin(ctx, r, config.Network{Name: n.Name}, c)
-		if state == stateMoved {
-			fmt.Fprintf(log, "warning: %s came back to %s under another address: connections it had open there are lost\n", c, n.Name)
-		}
-		if err != nil {
-			fmt.Fprintf(log, "warning: the name %s was not taken off %s as it should, and it stops now: %v\n", cfg.App, c, err)
-		}
-		dropped = dropped || state != stateOff
-	}
-	if dropped {
-		select {
-		case <-ctx.Done():
-		case <-time.After(namePause):
-		}
-	}
-}
-
-// What rejoin's script says of a container: stopped or not on the network, or back under another address.
+// What nameScript says of a container it did not name: stopped or not on the network, or started anew.
 const stateOff, stateMoved = "off", "moved"
 
-// rejoin puts container c back on network n with n's aliases and no others. Docker changes the aliases of
-// a running container in no other way. One that was to have aliases and comes back under another address
-// is left without them and restarted; one that loses them is about to stop and is not.
-func rejoin(ctx context.Context, r remote.Runner, n config.Network, c string) (state string, err error) {
-	return r.Run(ctx, "sh", "-c", rejoinScript(n, c))
-}
-
-// rejoinScript is rejoin's command: one on the server, so that a boks gone in the middle does not leave
-// the container off its network. Connections open through the network outlive the third of a second it
-// takes, if the address stays the same; otherwise they hang, those the container opened itself for a
-// quarter of an hour. The restart is part of the command, so no container leaves it with aliases to come
-// and a process older than its address; the two seconds before it are for those who were given the new
-// address with the name, a moment before it was taken off: a connection lost in between is tried again
-// after one. Docker gives the lowest free address, which
-// is the same one unless a lower one was freed since. It cannot be asked for the address: docker 26.1
-// refuses that on a network made without a subnet, as boks's are.
-func rejoinScript(n config.Network, c string) string {
-	bare, leave := remote.Shell("docker", "network", "connect", n.Name, c), remote.Shell("docker", "network", "disconnect", n.Name, c)
-	connect, unname := bare, ""
-	if len(n.Aliases) > 0 {
-		args := []string{"docker", "network", "connect"}
-		for _, alias := range n.Aliases {
-			args = append(args, "--alias", alias)
-		}
-		connect, unname = remote.Shell(append(args, n.Name, c)...), leave+" && "+bare+" && sleep 2 && "+remote.Shell("docker", "restart", c)+" >/dev/null || exit 1\n"
+// nameScript puts running container c back on network n with n's aliases: one command on the server, so
+// that a boks gone in the middle does not leave it off its network, or with a process older than its
+// address. Docker gives the lowest free address, which is the same one unless a lower one was freed since,
+// and cannot be asked for it: 26.1 refuses that on a network made without a subnet, as boks's are.
+//
+// By the time the address is seen to have changed, the name led there for a moment. So the copy is
+// stopped first, finishing what came to it, and loses the name only once it holds nothing.
+func nameScript(n config.Network, c string) string {
+	named := []string{"docker", "network", "connect"}
+	for _, alias := range n.Aliases {
+		named = append(named, "--alias", alias)
 	}
+	leave := remote.Shell("docker", "network", "disconnect", n.Name, c)
 	return remote.Unstoppable +
 		"at() { " + remote.Shell("docker", "inspect", "--format",
 		`{{if .State.Running}}{{with index .NetworkSettings.Networks "`+n.Name+`"}}{{.IPAddress}}{{end}}{{end}}`, c) + "; }\n" +
 		"ip=$(at) || exit 1\n" +
 		"[ -n \"$ip\" ] || { echo " + stateOff + "; exit 0; }\n" +
-		leave + " && " + connect + " && now=$(at) || exit 1\n" +
+		leave + " && " + remote.Shell(append(named, n.Name, c)...) + " && now=$(at) || exit 1\n" +
 		"[ \"$now\" = \"$ip\" ] && exit 0\n" +
-		unname +
+		remote.Shell("docker", "stop", c) + " >/dev/null && " + leave + " && " + remote.Shell("docker", "network", "connect", n.Name, c) +
+		" && " + remote.Shell("docker", "start", c) + " >/dev/null || exit 1\n" +
 		"echo " + stateMoved
 }
 

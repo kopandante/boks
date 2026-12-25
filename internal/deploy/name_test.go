@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -15,24 +16,24 @@ import (
 	"github.com/kopandante/boks/internal/config"
 )
 
-// Nothing in a test holds an address it asked for before.
-func init() { namePause = 0 }
-
-// Whoever reaches the app by name never lands on a copy that is not healthy, nor on one shutting down:
-// the name comes to the new copy after its health check and before the routes, and leaves the old one
-// before its stop (boks#89).
-func TestTheNameComesAfterHealthAndLeavesBeforeTheStop(t *testing.T) {
+// Whoever reaches the app by name never lands on a copy that has not passed its health check: the name
+// comes to the new copy after it and before the routes (boks#89). The old copy is not touched until its
+// stop: taken off its network, it could lose its address, and the requests open to it (boks#237).
+func TestTheNameComesAfterHealthAndTheOldCopyIsNotTouched(t *testing.T) {
 	f := routedFake(t)
 	if err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", quick()); err != nil {
 		t.Fatal(err)
 	}
 	last := -1
-	for _, step := range []string{"docker run -d --name " + newCopy, probe, rejoinCall(newCopy, "demo"), reloadVia, rejoinCall("demo-v1-1"), "docker stop demo-v1-1"} {
+	for _, step := range []string{"docker run -d --name " + newCopy, probe, rejoinCall(newCopy, "demo"), reloadVia, "docker stop demo-v1-1"} {
 		at := f.callAt(step)
 		if at <= last {
 			t.Fatalf("%q is call %d, want it after %d:\n%s", step, at, last, strings.Join(f.calls, "\n"))
 		}
 		last = at
+	}
+	if f.has(rejoinCall("demo-v1-1")) || f.has("docker network disconnect") {
+		t.Errorf("the old copy leaves its network: %v", f.calls)
 	}
 	if run := f.calls[f.callAt("docker run -d ")]; strings.Contains(run, "alias") {
 		t.Errorf("the copy starts under the app's name: %s", run)
@@ -72,6 +73,77 @@ func TestTheFirstCopyHasTheNameAtItsStart(t *testing.T) {
 	if !f.has("docker run -d --name demo-v1-1700000000 --network boks-demo --network-alias demo ") || f.has("rejoin ") {
 		t.Errorf("want the name at the start and no reconnect: %v", f.calls)
 	}
+}
+
+// So does one deployed over copies that do not run, crashed or crashing.
+func TestACopyOverCrashedOnesHasTheNameAtItsStart(t *testing.T) {
+	for _, state := range []string{"exited", "restarting"} {
+		f := routedFake(t)
+		f.out["docker ps -a --filter label=boks.app=demo"] = "demo-v1-1\t" + ports(t, webPort) + "\toverlap\t" + state
+		if err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", quick()); err != nil {
+			t.Fatal(err)
+		}
+		if !f.has("docker run -d --name "+newCopy+" --network boks-demo --network-alias demo ") || f.has("rejoin ") {
+			t.Errorf("%s: want the name at the start and no reconnect: %v", state, f.calls)
+		}
+	}
+}
+
+// p, then q and r that use it at once, then p again: the neighbours leave two addresses free below the
+// old copy of p. The new one takes the first, and the old one, with requests and keep-alive connections
+// open to it, keeps its own until it stops (boks#237). The same when an address below the new copy is
+// freed while it starts: it is started anew there. simServer.names watches every step.
+func TestAddressesFreedByNeighboursCostNoOpenConnection(t *testing.T) {
+	at := func(sec int64) Options {
+		return Options{Now: func() time.Time { return time.Unix(sec, 0) }, Poll: time.Millisecond}
+	}
+	for name, during := range map[string]bool{"before the deploy": false, "while the new copy starts": true} {
+		s := newSim(t, "demo", true)
+		s.neighbours = []int{3, 4}
+		if err := Run(context.Background(), s, io.Discard, parse(t, onePort), "v2", at(1700000000)); err != nil {
+			t.Fatal(err)
+		}
+		if old := s.boxes[newCopy]; old.addr != 5 {
+			t.Fatalf("the copy to be replaced is on %d", old.addr)
+		}
+		r := &freeing{simServer: s, old: newCopy}
+		if during {
+			s.neighbours, r.then = []int{2, 3, 4}, []int{2, 7}
+		} else {
+			s.neighbours = []int{2, 6}
+		}
+		if err := Run(context.Background(), r, io.Discard, parse(t, onePort), "v3", at(1700000100)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if bad := s.check(true); len(bad) > 0 || !r.stopped {
+			t.Errorf("%s: %v, the old copy stopped %v", name, bad, r.stopped)
+		}
+		if b := s.boxes["demo-v3-1700000100"]; b == nil || b.addr != 3 {
+			t.Errorf("%s: the new copy: %+v", name, b)
+		}
+	}
+}
+
+// freeing is the server whose neighbours change to then once the new copy is probed, and which says when
+// the old copy's address changes before its stop.
+type freeing struct {
+	*simServer
+	old     string
+	then    []int
+	stopped bool
+}
+
+func (f *freeing) Run(ctx context.Context, args ...string) (string, error) {
+	cmd := strings.Join(args, " ")
+	if strings.HasPrefix(cmd, probe) && f.then != nil {
+		f.neighbours, f.then = f.then, nil
+	}
+	f.stopped = f.stopped || cmd == "docker stop "+f.old
+	out, err := f.simServer.Run(ctx, args...)
+	if b := f.boxes[f.old]; !f.stopped && b.addr != 5 {
+		f.broken = append(f.broken, fmt.Sprintf("the old copy is on %d after %q", b.addr, cmd))
+	}
+	return out, err
 }
 
 // A copy that comes back to its network under another address, and was restarted there, passes its health
@@ -115,7 +187,7 @@ func TestACopyLostWithItsAddressIsRemoved(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "its address on boks-demo changed") {
 			t.Errorf("%s: err = %v", name, err)
 		}
-		if f.has(reloadVia) || !f.has("docker rm -f -v "+newCopy) || f.has(rejoinCall("demo-v1-1")) || f.has("docker stop demo-v1-1") {
+		if f.has(reloadVia) || !f.has("docker rm -f -v "+newCopy) || f.has("rejoin demo-v1-1") || f.has("docker stop demo-v1-1") {
 			t.Errorf("%s: want no route moved, the new copy gone and the old one untouched: %v", name, f.calls)
 		}
 	}
@@ -174,61 +246,57 @@ func TestACopyThatCannotTakeTheNameIsRemoved(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "the name of the app") {
 		t.Fatalf("err = %v", err)
 	}
-	if f.has(reloadVia) || !f.has("docker rm -f -v "+newCopy) || f.has(rejoinCall("demo-v1-1")) || f.has("docker stop demo-v1-1") {
+	if f.has(reloadVia) || !f.has("docker rm -f -v "+newCopy) || f.has("rejoin demo-v1-1") || f.has("docker stop demo-v1-1") {
 		t.Errorf("want the new copy gone and the old one untouched: %v", f.calls)
 	}
 }
 
-// rejoin's script against a docker that keeps one container's address in a file and gives it next.
-func TestRejoinNeverLeavesAnOldProcessOnANewAddress(t *testing.T) {
+// nameScript against a docker that keeps one container's address in a file and gives it next.
+func TestTheNameNeverStaysOnAnOldProcessAtANewAddress(t *testing.T) {
 	const docker = `#!/bin/sh
 echo "$*" >> calls
 case "$1 $2" in
 "inspect --format") cat ip ;;
 "network disconnect") : > ip ;;
-"restart c") cp ip process ;;
+"start c") cp ip process ;;
+"stop c") : > process ;;
 "network connect") [ -s next ] || { echo "no space" >&2; exit 1; }; cat next > ip ;;
 esac
 `
-	const off, named, bare, restart = "network disconnect boks-demo c", "network connect --alias demo boks-demo c", "network connect boks-demo c", "restart c"
-	demo := []string{"demo"}
+	const off, named, bare = "network disconnect boks-demo c", "network connect --alias demo boks-demo c", "network connect boks-demo c"
 	for _, c := range []struct {
-		name, ip, next string
-		aliases        []string
-		out            string
-		fails          bool
-		calls          []string
+		name, ip, next, out string
+		fails               bool
+		calls               []string
 	}{
-		{name: "the same address", ip: "10.0.0.5", next: "10.0.0.5", aliases: demo, calls: []string{off, named}},
-		{name: "a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", aliases: demo, out: "moved", calls: []string{off, named, off, bare, "sleep 2", restart}},
-		{name: "the name dropped", ip: "10.0.0.5", next: "10.0.0.5", calls: []string{off, bare}},
-		{name: "the name dropped, a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", out: "moved", calls: []string{off, bare}},
-		{name: "not running", aliases: demo, out: "off"},
-		{name: "docker refuses", ip: "10.0.0.5", aliases: demo, fails: true, calls: []string{off, named}},
+		{name: "the same address", ip: "10.0.0.5", next: "10.0.0.5", calls: []string{off, named}},
+		// It has had the name: it finishes what came to it before it leaves the network again.
+		{name: "a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", out: "moved", calls: []string{off, named, "stop c", off, bare, "start c"}},
+		{name: "not running", out: "off"},
+		{name: "docker refuses", ip: "10.0.0.5", fails: true, calls: []string{off, named}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			for f, body := range map[string]string{"docker": docker, "sleep": "#!/bin/sh\necho \"sleep $*\" >> calls\n", "ip": c.ip, "process": c.ip, "next": c.next, "calls": ""} {
+			for f, body := range map[string]string{"docker": docker, "ip": c.ip, "process": c.ip, "next": c.next, "calls": ""} {
 				if err := os.WriteFile(filepath.Join(dir, f), []byte(body), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
-			cmd := exec.Command("sh", "-c", rejoinScript(config.Network{Name: "boks-demo", Aliases: c.aliases}, "c"))
+			cmd := exec.Command("sh", "-c", nameScript(config.Network{Name: "boks-demo", Aliases: []string{"demo"}}, "c"))
 			cmd.Dir, cmd.Env = dir, append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
 			out, err := cmd.Output()
 			if strings.TrimSpace(string(out)) != c.out || (err != nil) != c.fails {
 				t.Errorf("printed %q, err %v", out, err)
 			}
-			// With aliases to come, the process started on the address the container has now.
 			ip, _ := os.ReadFile(filepath.Join(dir, "ip"))
 			process, _ := os.ReadFile(filepath.Join(dir, "process"))
-			if !c.fails && len(c.aliases) > 0 && string(ip) != string(process) {
+			if !c.fails && string(ip) != string(process) {
 				t.Errorf("the process started on %q and the container is on %q", process, ip)
 			}
 			b, _ := os.ReadFile(filepath.Join(dir, "calls"))
 			var calls []string
-			for _, l := range strings.Split(string(b), "\n") {
-				if strings.HasPrefix(l, "network ") || strings.HasPrefix(l, "restart ") || strings.HasPrefix(l, "sleep ") {
+			for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+				if !strings.HasPrefix(l, "inspect ") && l != "" {
 					calls = append(calls, l)
 				}
 			}

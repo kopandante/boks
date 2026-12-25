@@ -239,7 +239,7 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	return "", nil
 }
 
-// rejoined reads rejoin's script: the container, and the names it is left with.
+// rejoined reads nameScript: the container, and the names it is given.
 func rejoined(args []string) (c string, names []string, ok bool) {
 	if len(args) != 3 || !strings.HasPrefix(args[2], remote.Unstoppable+"at() {") {
 		return "", nil, false
@@ -257,7 +257,7 @@ func rejoined(args []string) (c string, names []string, ok bool) {
 	return "", nil, false
 }
 
-// rejoinCall is how the fake records rejoin's script.
+// rejoinCall is how the fake records nameScript.
 func rejoinCall(c string, names ...string) string {
 	return strings.TrimSpace("rejoin " + c + " " + strings.Join(names, " "))
 }
@@ -443,7 +443,7 @@ func TestRunHappyPath(t *testing.T) {
 		fragsRead,
 		// With the server's policy: a host the gate's app would share is refused here too.
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
-		"docker ps -a --filter label=boks.app=demo --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}",
+		"docker ps -a --filter label=boks.app=demo --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}",
 		admitTake("demo"),
 		// Asked again under the admission lock, then the network is made.
 		netOwnerQuery("boks-demo"),
@@ -482,8 +482,6 @@ func TestRunHappyPath(t *testing.T) {
 		upstreams,
 		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/y:v2",
 		cronClear("demo"),
-		// The old copy loses the name before it stops, so that nothing new comes to it.
-		rejoinCall("demo-v1-1"),
 		"docker stop demo-v1-1",
 		"docker rm -v demo-v1-1",
 		// keep applies once the old copy is gone; within it nothing is dropped, so no image goes.
@@ -580,7 +578,7 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		frags + `; do [ -f "$f" ] && cat "$f"; done; true`,
 		// With the server's policy: a host the gate's app would share is refused here too.
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
-		"docker ps -a --filter label=boks.app=bot --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}",
+		"docker ps -a --filter label=boks.app=bot --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}",
 		// A copy an older boks started, without the ports label, may have had routes: the proxy must not
 		// be the kamal-proxy whose routes to it this boks cannot drop.
 		proxyState + " --format {{.State}}\t{{.Label \"boks.proxy\"}}",

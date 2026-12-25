@@ -278,7 +278,7 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if stopFirst {
 		err = replaceStopFirst(ctx, r, log, cfg, l, o, op, adm, name, live, was)
 	} else {
-		err = replaceOverlap(ctx, r, log, cfg, l, o, op, adm, name, was, names(old))
+		err = replaceOverlap(ctx, r, log, cfg, l, o, op, adm, name, was, old)
 	}
 	if err != nil {
 		return err
@@ -315,10 +315,6 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	// the record would be one more window in which a cut run leaves the new version unrecorded.
 	if !routed {
 		leaveProxy(ctx, r, log, cfg, o)
-	}
-	// After stop-first the old copies are down already, and docker answers no name with them.
-	if !stopFirst {
-		dropName(ctx, r, log, cfg, names(old))
 	}
 	retire(ctx, r, log, names(old))
 	// keep applies once the previous copies are gone: a release it drops may be the one they ran,
@@ -422,11 +418,12 @@ func preflight(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 // the copy is gone again): from then on the memory check of the next deploy counts its limit, and
 // the proxy's networks are settled. The switch takes it again, since the config is every app's.
 func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options,
-	op operation, adm *admission, name string, was []proxy.Route, previous []string) error {
-	// Beside another copy the new one starts without the app's name. The first copy has it at once, as in
-	// stop-first: there is no other for the name to lead to, and its health check may ask it by that name.
-	first := len(previous) == 0
-	err := l.start(ctx, name, first)
+	op operation, adm *admission, name string, was []proxy.Route, previous []container) error {
+	// Beside a running copy the new one starts without the app's name. With none, as on the first deploy or
+	// over one that crashed, it has the name at once: there is no other for the name to lead to, and its
+	// health check may ask it by that name.
+	alone := !slices.ContainsFunc(previous, container.up)
+	err := l.start(ctx, name, alone)
 	if err == nil {
 		// The proxy joins before it is asked to probe the new copy, under the admission lock, like
 		// every change to the proxy's networks.
@@ -437,28 +434,25 @@ func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 		err = awaitReady(ctx, r, log, cfg, name, o.Poll)
 	}
 	// Before the routes: the copy is off its network for a moment, and nothing is sent to it yet.
-	named := err == nil && !first
-	if named {
+	if err == nil && !alone {
 		err = takeName(ctx, r, log, cfg, name, o.Poll)
 	}
 	touched := false
 	if err == nil {
 		if touched, err = switchRoutes(ctx, r, log, cfg, name, o, nil); err == nil {
-			drain(ctx, r, log, cfg, previous, o.Poll)
+			drain(ctx, r, log, cfg, names(previous), o.Poll)
 			return nil
 		}
 	}
-	// A copy that got neither the name nor the routes saw no traffic: it simply goes. One whose switch failed may
-	// have them after all — the answer of a reload can be lost after Caddy acted — so they are put
-	// back first; until that is known, the copy stays, since it may be what serves.
+	// A copy that never got the routes simply goes: requests that came to it by name, if it got that far,
+	// it finishes as it stops. One whose switch failed may have them after all — the answer of a reload can
+	// be lost after Caddy acted — so they are put back first; until that is known, the copy stays, since it
+	// may be what serves.
 	if touched {
 		if rerr := restoreRoutes(context.WithoutCancel(ctx), r, log, cfg, o, nil, was); rerr != nil {
 			return fmt.Errorf("%w\nputting the routes back failed too (%v), so %s may be serving and is left running; "+
 				"run `%s` again (until then the proxy may run other routes than `boks proxy list` shows) — the operation stays open in the journal", err, rerr, name, l.again)
 		}
-	}
-	if named {
-		dropName(context.WithoutCancel(ctx), r, log, cfg, []string{name})
 	}
 	if !discard(context.WithoutCancel(ctx), r, log, cfg.App, name) {
 		err = fmt.Errorf("%w\n%s could not be confirmed removed: it routes nothing, and the next deploy retires it", err, name)
@@ -1305,7 +1299,12 @@ type container struct {
 	// replace is the mode its release asks for, from its `boks.replace` label; empty on a copy
 	// started before the label existed.
 	replace string
+	// state is docker's word for it: running, restarting, exited.
+	state string
 }
+
+// up is a copy that runs now; one docker keeps restarting is not.
+func (c container) up() bool { return c.state == "" || c.state == "running" }
 
 // asksStopFirst reports whether this copy must not run beside the one replacing it. A copy without
 // the label was started by a boks that had no stop-first for routed apps, so its shape is what
@@ -1340,7 +1339,7 @@ func anyStopFirst(cs []container) bool {
 func containers(ctx context.Context, r remote.Runner, app string) ([]container, error) {
 	out, err := r.Run(ctx, "docker", "ps", "-a", "--filter", "label=boks.app="+app,
 		// `.Label "k"` looks a key up; `.Labels` is the flat comma-joined string and cannot be indexed.
-		"--format", "{{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}")
+		"--format", "{{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}")
 	if err != nil {
 		return nil, err
 	}
@@ -1350,10 +1349,11 @@ func containers(ctx context.Context, r remote.Runner, app string) ([]container, 
 		if name == "" {
 			continue
 		}
-		label, replace, _ := strings.Cut(rest, "\t")
+		label, rest, _ := strings.Cut(rest, "\t")
+		replace, state, _ := strings.Cut(rest, "\t")
 		var ports []config.Port
 		routeless := json.Unmarshal([]byte(label), &ports) == nil && ports != nil && len(ports) == 0
-		cs = append(cs, container{name: name, routeless: routeless, replace: strings.TrimSpace(replace)})
+		cs = append(cs, container{name: name, routeless: routeless, replace: strings.TrimSpace(replace), state: strings.TrimSpace(state)})
 	}
 	return cs, nil
 }

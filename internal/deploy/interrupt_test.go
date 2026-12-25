@@ -40,7 +40,9 @@ type simServer struct {
 	asked int
 	// single is an app two copies of which must never run at once.
 	single bool
-	broken []string // what was wrong at some moment of the run
+	// neighbours are the addresses other containers hold on the app's network.
+	neighbours []int
+	broken     []string // what was wrong at some moment of the run
 }
 
 type simBox struct {
@@ -48,6 +50,21 @@ type simBox struct {
 	running             bool
 	// named is a copy the app's name leads to; healthy, one that has passed its health check.
 	named, healthy bool
+	// addr is its address on the app's network while it runs, and born the one its process started on.
+	addr, born int
+}
+
+// address is the lowest free one, as docker gives it.
+func (s *simServer) address() int {
+	for a := 2; ; a++ {
+		free := !slices.Contains(s.neighbours, a)
+		for _, b := range s.boxes {
+			free = free && b.addr != a
+		}
+		if free {
+			return a
+		}
+	}
 }
 
 const oldCopy = "demo-v1-1"
@@ -56,7 +73,7 @@ func newSim(t *testing.T, app string, routed bool) *simServer {
 	s := &simServer{fake: newFake(), t: t, app: app, boxes: map[string]*simBox{}, locks: map[string]bool{}, slow: 2}
 	s.fake.out["docker inspect -f {{json .Config.Healthcheck"] = ""
 	s.fake.out["docker image inspect --format {{if .Config.Healthcheck}}"] = `["CMD","true"]`
-	s.boxes[oldCopy] = &simBox{app: app, ports: "[]", replace: "stop-first", running: true, named: true, healthy: true}
+	s.boxes[oldCopy] = &simBox{app: app, ports: "[]", replace: "stop-first", running: true, named: true, healthy: true, addr: 2, born: 2}
 	if routed {
 		s.boxes[oldCopy].ports, s.boxes[oldCopy].replace = ports(t, webPort), "overlap"
 		s.files[".boks/_proxy/routes/"+app+".json"] = fragment(t, app, oldCopy, webPort)
@@ -83,6 +100,9 @@ func (s *simServer) names() (bad []string) {
 	for n, b := range s.boxes {
 		if b.running && b.named {
 			reached = true
+			if b.addr != b.born {
+				bad = append(bad, fmt.Sprintf("the name leads to %s, whose process started on address %d and is on %d", n, b.born, b.addr))
+			}
 			if !s.single && !b.healthy {
 				bad = append(bad, "the name leads to "+n+", which has not passed its health check")
 			}
@@ -171,6 +191,14 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 		if !b.running {
 			return "off", nil
 		}
+		if b.named {
+			s.broken = append(s.broken, c+" is taken off its network with the connections open to it")
+		}
+		b.addr = 0
+		if b.addr = s.address(); b.addr != b.born {
+			b.born, b.healthy = b.addr, false
+			return "moved", nil
+		}
 		b.named = slices.Contains(names, s.app)
 		return "", nil
 	}
@@ -215,15 +243,22 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 		s.boxes[n] = &simBox{app: s.app, running: has("docker run"), named: strings.Contains(cmd, "--network-alias "+s.app+" "),
 			ports:   strings.TrimPrefix(args[slices.IndexFunc(args, func(a string) bool { return strings.HasPrefix(a, "boks.ports=") })], "boks.ports="),
 			replace: strings.TrimPrefix(args[slices.IndexFunc(args, func(a string) bool { return strings.HasPrefix(a, "boks.replace=") })], "boks.replace=")}
+		if b := s.boxes[n]; b.running {
+			b.addr = s.address()
+			b.born = b.addr
+		}
 		s.asked = 0
 	case has("docker start "), has("docker stop "):
 		if s.boxes[last] == nil {
 			return "", errors.New("No such container")
 		}
-		if b := s.boxes[last]; args[1] == "stop" && !s.single && b.running && b.named {
-			s.broken = append(s.broken, last+" is stopped while the name leads to it")
+		b := s.boxes[last]
+		if b.running = args[1] == "start"; !b.running {
+			b.addr = 0
+		} else if b.addr == 0 {
+			b.addr = s.address()
 		}
-		s.boxes[last].running = args[1] == "start"
+		b.born = b.addr
 	case has("docker rm "):
 		if b := s.boxes[last]; b != nil && b.running && !slices.Contains(args, "-f") {
 			return "", errors.New("container is running")
