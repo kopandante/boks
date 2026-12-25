@@ -176,23 +176,27 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 		}
 	})
 	defer unclaim()
-	image, err := pinned(ctx, r, log, l, o.Login)
-	if err != nil {
-		return err
+	image, failed := pinned(ctx, r, log, l, o.Login)
+	if image == "" {
+		return failed
 	}
 	locked := lock(ctx, r, log, cfg.App)
 	if locked == nil {
 		defer unlock(context.WithoutCancel(ctx), r, log, cfg.App)
 	}
 	// A deploy brings its image to the server, and the image is this app's to remove once no release
-	// names it — also when the deploy goes no further than the pull, or its copy never comes up.
+	// names it — also when the deploy goes no further than the pull, or its copy never comes up. The
+	// lock is for the list too: a prune under it rewrites the list, and would lose a line added meanwhile.
 	// With its digest: a moving tag pulled again leaves the image untagged, and only the digest still
 	// names it then.
 	if l.pull {
 		img := release.Image{Image: cfg.Image, Tag: l.tag, Digest: digestOf(image)}
-		if err := release.AddImage(ctx, r, cfg.App, img); err != nil {
+		if err := release.AddImage(context.WithoutCancel(ctx), r, cfg.App, img); err != nil {
 			fmt.Fprintf(log, "warning: could not write down the image pulled: %v\n", err)
 		}
+	}
+	if failed != nil {
+		return failed
 	}
 	if locked != nil {
 		return locked
@@ -1251,6 +1255,7 @@ func missing(ctx context.Context, r remote.Runner, ref string) bool {
 // pinned puts l's image on the server, if it is not there, and answers with a name for it that means the same
 // image for good: whatever the operation does with its image, it does by this name, and l.ref is not read
 // again. Another run may move the tag at any moment, for a pull is made without the app's lock (boks#243).
+// With an error it names the image all the same if that is on the server by now, and "" if not.
 func pinned(ctx context.Context, r remote.Runner, log io.Writer, l launch, login *Login) (string, error) {
 	if l.pull || missing(ctx, r, l.ref) {
 		return pull(ctx, r, log, l.ref, login)
@@ -1287,17 +1292,19 @@ func imageState(ctx context.Context, r remote.Runner, ref string) (string, error
 // of the token, an image that is not there, and any other error refuse at once.
 //
 // It answers with ref by the digest docker says it pulled, said by the pull itself: the tag asked for
-// afterwards may be another run's by then. And it pulls that digest too, which takes no download: docker's
-// containerd store knows an image by the names it was pulled under alone, and one whose only name was a tag
-// that moved is not found by its digest (docker 29).
+// afterwards may be another run's by then. With an error it answers so too, if the image came all the same.
 func pull(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) (string, error) {
+	image := ""
 	for try := 1; ; try++ {
-		image, err := pullOnce(ctx, r, log, ref, login)
+		got, err := pullOnce(ctx, r, log, ref, login)
+		if got != "" {
+			image = got
+		}
 		if err == nil || !registryDown(err) {
 			return image, err
 		}
 		if try == pullTries {
-			return "", fmt.Errorf("%w\nthe pull failed on the network %d times, %s apart: the registry, this server's link to it, or boks's ssh to this server", err, pullTries, pullPause)
+			return image, fmt.Errorf("%w\nthe pull failed on the network %d times, %s apart: the registry, this server's link to it, or boks's ssh to this server", err, pullTries, pullPause)
 		}
 		// The error may come over several lines (the login's ends in what was not changed): one line
 		// in the log says it, and the retry after it.
@@ -1305,7 +1312,7 @@ func pull(ctx context.Context, r remote.Runner, log io.Writer, ref string, login
 			strings.ReplaceAll(err.Error(), "\n", "; "), pullPause, try+1, pullTries)
 		select {
 		case <-ctx.Done():
-			return "", fmt.Errorf("%w; stopped waiting to try again: %w", err, context.Cause(ctx))
+			return image, fmt.Errorf("%w; stopped waiting to try again: %w", err, context.Cause(ctx))
 		case <-time.After(pullPause):
 		}
 	}
@@ -1318,7 +1325,23 @@ var (
 	pullPause = 2 * time.Minute
 )
 
+// pullOnce pulls ref and, when that is a tag, gives the image a name of its own (release.PinTag). The registry
+// is asked a second time only when the image is not on the server by the digest the pull said: one that limits
+// its pulls may refuse the second after it served the first.
 func pullOnce(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) (string, error) {
+	image, err := fetch(ctx, r, log, ref, login)
+	if err != nil || image == ref {
+		return image, err
+	}
+	if release.PinImage(ctx, r, image) == nil {
+		return image, nil
+	}
+	_, err = fetch(ctx, r, log, image, login)
+	return image, err
+}
+
+// fetch is one docker pull of ref, and answers as pull does.
+func fetch(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) (string, error) {
 	// Nothing of the app has changed yet, and a pull told to stop, or whose connection ends, logs itself
 	// out (loginPull).
 	ctx = remote.Cuttable(ctx)
@@ -1331,26 +1354,22 @@ func pullOnce(ctx context.Context, r remote.Runner, log io.Writer, ref string, l
 	}
 	fmt.Fprintf(log, "pull %s\n", ref)
 	out, err := r.Run(ctx, "docker", "pull", ref)
-	if err != nil || digestOf(ref) != "" {
-		return ref, err
+	if err != nil {
+		return "", err
 	}
-	image, err := pulled(ref, out)
-	if err == nil {
-		_, err = r.Run(ctx, "docker", "pull", image)
-	}
-	return image, err
+	return pulled(ref, out)
 }
 
 var pulledDigest = regexp.MustCompile(`(?m)^Digest: (sha256:\S+)`)
 
-// pulled is ref by the digest in what docker said of its pull.
+// pulled is ref by the digest in what docker said of its pull, and ref with an error if it said none.
 func pulled(ref, said string) (string, error) {
 	if digestOf(ref) != "" {
 		return ref, nil
 	}
 	d := pulledDigest.FindStringSubmatch(said)
 	if d == nil {
-		return "", fmt.Errorf("docker did not say the digest of the %s it pulled, so what it means now cannot be told from what it will mean later: %q\nnothing of the app was changed", ref, said)
+		return ref, fmt.Errorf("docker did not say the digest of the %s it pulled, so what it means now cannot be told from what it will mean later: %q\nnothing of the app was changed", ref, said)
 	}
 	return ref + "@" + d[1], nil
 }
@@ -1999,6 +2018,10 @@ func removeUnnamed(ctx context.Context, r remote.Runner, log io.Writer, repo str
 		}
 	}
 	goes := func(w imageRow) bool {
+		// boks's own name for the image goes with the digest it was made for.
+		if w.tag == release.PinTag(w.digest) {
+			return digests[w.digest] && !held[w.tag]
+		}
 		if w.tag == "<none>" {
 			return digests[w.digest] && !recorded.Digests[w.digest]
 		}

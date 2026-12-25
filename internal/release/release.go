@@ -535,6 +535,32 @@ func ClaimImage(ctx context.Context, r remote.Runner, repo, run string) (func() 
 	}, nil
 }
 
+// PinTag is the tag boks gives an image it pulled by a tag, "" without a digest. Docker's containerd store finds
+// an image, by its digest too, only while some name of its repository is on it, and the tag pulled may move to
+// another image at any moment (docker 29).
+func PinTag(digest string) string {
+	_, hex, ok := strings.Cut(digest, ":")
+	if !ok {
+		return ""
+	}
+	return "boks-" + hex
+}
+
+// PinName is $0 of pinScript, which a test runner knows it by.
+const PinName = "boks-pin-image"
+
+// By its id, which the containerd store makes of the digest, when the tag has moved already.
+const pinScript = `docker tag "$1@$2" "$3" 2>/dev/null || docker tag "$2" "$3"`
+
+// PinImage gives image, <repo>:<tag>@<digest>, its PinTag. It asks no registry, and fails if the image is not on
+// the server.
+func PinImage(ctx context.Context, r remote.Runner, image string) error {
+	ref, digest, _ := strings.Cut(image, "@")
+	repo := ref[:strings.LastIndex(ref, ":")]
+	_, err := r.Run(ctx, "sh", "-c", pinScript, PinName, ref, digest, repo+":"+PinTag(digest))
+	return err
+}
+
 // RemoveName is $0 of removeScript, which a test runner knows it by.
 const RemoveName = "boks-remove-image"
 

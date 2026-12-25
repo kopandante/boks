@@ -199,6 +199,8 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	}
 	if len(args) > 3 && args[3] == release.RemoveName {
 		cmd = "docker rmi " + args[len(args)-1]
+	} else if len(args) > 3 && args[3] == release.PinName {
+		cmd = "docker tag " + args[4] + "@" + args[5] + " " + args[6]
 	}
 	f.calls = append(f.calls, cmd)
 	if f.onRun != nil {
@@ -425,10 +427,10 @@ func TestRunHappyPath(t *testing.T) {
 		netOwnerQuery("boks-demo"),
 		boxesQuery,
 		// The image comes before the proxy: a pull the registry refuses leaves the server as it was.
-		// Claimed first, then pulled again by the digest the pull said, under which it stays this run's.
+		// Claimed first, and then given a name no other run moves.
 		claimCall("ghcr.io/x/y", "demo-v2-1700000000"),
 		"docker pull ghcr.io/x/y:v2",
-		"docker pull ghcr.io/x/y:v2@sha256:pulled",
+		"docker tag ghcr.io/x/y:v2@sha256:pulled ghcr.io/x/y:boks-pulled",
 		"mkdir /tmp/boks-demo.lock",
 		// Nor did another run change what serves meanwhile.
 		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
@@ -588,10 +590,10 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",
 		netOwnerQuery("boks-bot"),
 		boxesQuery,
-		// Claimed first, then pulled again by the digest the pull said, under which it stays this run's.
+		// Claimed first, and then given a name no other run moves.
 		claimCall("ghcr.io/x/bot", "bot-v2-1700000000"),
 		"docker pull ghcr.io/x/bot:v2",
-		"docker pull ghcr.io/x/bot:v2@sha256:pulled",
+		"docker tag ghcr.io/x/bot:v2@sha256:pulled ghcr.io/x/bot:boks-pulled",
 		"mkdir /tmp/boks-bot.lock",
 		// Nor did another run change what serves meanwhile.
 		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",

@@ -53,7 +53,7 @@ func TestATagMovedByAnotherRunMovesNothingOfThisOne(t *testing.T) {
 			if images := f.appends[".boks/"+app+"/images.jsonl"]; !strings.Contains(images, mine) || strings.Contains(images, theirs) {
 				t.Errorf("moved at %q: the app's images: %s", at, images)
 			}
-			for _, c := range f.calls[f.callAt("docker pull "+want):] {
+			for _, c := range f.calls[f.callAt("docker tag "+want):] {
 				if strings.Contains(c+" ", cfg.Image+":v2 ") {
 					t.Errorf("moved at %q: the tag is read again: %s", at, c)
 				}
@@ -81,8 +81,11 @@ func TestAPullThatDoesNotSayItsDigestChangesNothing(t *testing.T) {
 	f := newFake()
 	f.out["docker pull"] = "Status: Downloaded"
 	err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", fixed)
-	if err == nil || !strings.Contains(err.Error(), "did not say the digest") || f.has("mkdir") || f.has("docker run") {
+	if err == nil || !strings.Contains(err.Error(), "did not say the digest") || f.has("docker run") || f.has("docker tag") {
 		t.Errorf("want a refusal, got %v: %v", err, f.calls)
+	}
+	if got, want := f.files[appImages], `{"image":"ghcr.io/x/y","tag":"v2"}`+"\n"; got != want {
+		t.Errorf("the image it did pull is the app's to remove: %q", got)
 	}
 }
 
@@ -185,5 +188,101 @@ func TestAClaimedRepositoryKeepsItsImages(t *testing.T) {
 	write("flock", "exit 1")
 	if _, err := release.RemoveImage(ctx, sh, "ghcr.io/x/y", "four"); err == nil || len(gone()) != 2 {
 		t.Errorf("without the lock: %v, removed %v", err, gone())
+	}
+}
+
+// A registry that limits its pulls serves the first and refuses the next (429): the image is on the server, so
+// it is not asked again. One that is not there by its digest is asked for, and refused before anything of the app
+// changes; what was pulled is written down for the next deploy to remove.
+func TestARegistryIsAskedOnce(t *testing.T) {
+	limited := errors.New("toomanyrequests: You have reached your pull rate limit")
+	for _, c := range []struct {
+		name, yaml, pull string
+		here             bool
+	}{
+		{"public", onePort, "docker pull ", true},
+		{"public, gone", onePort, "docker pull ", false},
+		{"login", depotPort, loginCall, true},
+		{"login, gone", depotPort, loginCall, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := depotFake()
+			f.onRun = func(cmd string) {
+				if strings.HasPrefix(cmd, c.pull) {
+					f.onRun = func(cmd string) { f.fail[c.pull] = limited }
+				}
+			}
+			if !c.here {
+				f.fail["docker tag "] = errors.New("No such image")
+			}
+			cfg, o := parse(t, c.yaml), quick()
+			if c.pull == loginCall {
+				o.Login = depotOptions(t, cfg).Login
+			}
+			err := Run(context.Background(), f, io.Discard, cfg, "v2", o)
+			line := `{"image":"` + cfg.Image + `","tag":"v2","digest":"sha256:pulled"}` + "\n"
+			if got := f.appends[appImages]; got != line {
+				t.Errorf("want the image written down, got %q", got)
+			}
+			asked := 0
+			for _, call := range f.calls {
+				if strings.HasPrefix(call, c.pull) {
+					asked++
+				}
+			}
+			if !c.here {
+				if err == nil || !strings.Contains(err.Error(), "toomanyrequests") || asked != 2 || f.has("docker run") || f.has("docker stop") ||
+					!f.has("rmdir /tmp/boks-demo.lock") {
+					t.Errorf("want a refusal that changes nothing, asked %d: %v\n%s", asked, err, strings.Join(f.calls, "\n"))
+				}
+				return
+			}
+			if err != nil || asked != 1 {
+				t.Fatalf("asked %d: %v", asked, err)
+			}
+			if run := f.calls[f.callAt("docker run -d")]; !strings.HasSuffix(run, " "+cfg.Image+":v2@sha256:pulled") {
+				t.Errorf("ran %s", run)
+			}
+			var snap release.Snapshot
+			body := f.uploads[".boks/demo/releases/"+ContainerName("demo", "v2", o.Now())+".json"]
+			if err := json.Unmarshal([]byte(body), &snap); err != nil || snap.Digest != "sha256:pulled" {
+				t.Errorf("recorded %s", body)
+			}
+		})
+	}
+}
+
+// The image is on the server though its logout failed, and is the app's to remove.
+func TestAnImageWhoseLogoutFailedIsWrittenDown(t *testing.T) {
+	f := depotFake()
+	f.fail[loginCall] = errors.New("sh: exit status 1: boks: docker logout registry.depot.dev failed\nDigest: sha256:came")
+	cfg := parse(t, depotPort)
+	err := Run(context.Background(), f, io.Discard, cfg, "v2", depotOptions(t, cfg))
+	if err == nil || !strings.Contains(err.Error(), "docker logout") || f.has("docker run") || !strings.Contains(f.files[appImages], "sha256:came") {
+		t.Errorf("%v, written down %q", err, f.files[appImages])
+	}
+}
+
+// boks's own name for an image goes with it, when no release names its digest, wherever the tag it was pulled by
+// has moved; another app's stays, and so does one whose image a release names by another digest.
+func TestPruneRemovesItsOwnNameOfAnImage(t *testing.T) {
+	f, cfg := sharedRepo(t)
+	f.out[loginCall], f.out["docker pull"] = "Digest: sha256:a3", "Digest: sha256:a3"
+	f.out[recordedRead] += "\n" + `{"image":"` + depot + `","tag":"a3","digest":"sha256:a3"}`
+	f.files[appImages] = `{"image":"` + depot + `","tag":"latest","digest":"sha256:refused"}` + "\n" +
+		`{"image":"` + depot + `","tag":"two","digest":"sha256:twice"}` + "\n"
+	f.out[depotImages] = strings.Join([]string{
+		"a3 sha256:a3 id-a3", "boks-a3 sha256:a3 id-a3",
+		"a2 sha256:a2 id-a2", "boks-a2 sha256:a2 id-a2",
+		"a1 sha256:a1 id-a1", "boks-a1 sha256:a1 id-a1",
+		"latest sha256:theirs id-theirs", "boks-refused sha256:refused id-refused",
+		"boks-bx sha256:bx id-bx",
+		"boks-twice sha256:twice id-b2", "boks-twice sha256:b2 id-b2",
+	}, "\n")
+	if err := Run(context.Background(), f, io.Discard, cfg, "a3", fixed); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"docker rmi " + depot + ":a1", "docker rmi " + depot + ":boks-a1", "docker rmi " + depot + ":boks-refused"}; !slices.Equal(f.rmis(), want) {
+		t.Errorf("want %v, got %v", want, f.rmis())
 	}
 }

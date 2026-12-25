@@ -143,10 +143,6 @@ const registryWait = 10 * time.Minute
 // after them, with no one to log out (boks#235).
 func loginPull(l *Login, ref string) string {
 	host := remote.Quote(l.Host)
-	pin := "[ -z \"$by\" ] || get " + remote.Quote(ref+"@") + "\"$by\" || exit\n"
-	if digestOf(ref) != "" {
-		pin = ""
-	}
 	return "conf=${DOCKER_CONFIG:-$HOME/.docker}\n" +
 		"(umask 077 && mkdir -p \"$conf\") && exec 9>>\"$conf/" + registryLock + "\" || exit 1\n" +
 		"flock -w " + strconv.Itoa(int(registryWait.Seconds())) + " 9 || { echo " +
@@ -156,7 +152,7 @@ func loginPull(l *Login, ref string) string {
 		// for any more does not log in, nor log out what it never logged in. The same write the
 		// watcher makes, once, before the logout is armed and the token used.
 		"printf . 2>/dev/null || exit 1\n" +
-		"pull= watch= login= said=\"$conf/boks.login.said\" got=\"$conf/boks.pull.said\"\n" +
+		"pull= watch= login= by= said=\"$conf/boks.login.said\" got=\"$conf/boks.pull.said\"\n" +
 		// A logout that fails leaves the token on the server, which is a failure of the pull even when
 		// the image came: the status says so, unless the pull had already failed and says it first.
 		// docker logout exits 0 even when it could not write the config back (a disk the pull filled),
@@ -167,7 +163,7 @@ func loginPull(l *Login, ref string) string {
 		"  docker logout " + host + " >/dev/null 2>&1 && ! grep -qF " + remote.Quote(`"`+l.Host+`":`) +
 		" \"$conf/config.json\" 2>/dev/null && return; echo " +
 		remote.Quote("boks: docker logout "+l.Host+" failed, so the token may be left in the docker config of this "+
-			"server; run `docker logout "+l.Host+"` there") + " >&2; [ \"$st\" -ne 0 ] || exit 1; }\n" +
+			"server; run `docker logout "+l.Host+"` there") + " >&2; [ -z \"$by\" ] || echo \"Digest: $by\" >&2; [ \"$st\" -ne 0 ] || exit 1; }\n" +
 		"trap logout EXIT\n" +
 		"trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE; trap 'exit 143' TERM\n" +
 		// What docker login says goes out only when it fails: on success it is a warning that the
@@ -178,18 +174,15 @@ func loginPull(l *Login, ref string) string {
 		"exec 3<&-\n" +
 		"wait \"$login\" || { cat \"$said\" >&2; echo " + remote.Quote(loginRefused) + " >&2; exit 1; }\n" +
 		"login=done\n" +
-		"get() { docker pull \"$1\" </dev/null >\"$got\" & pull=$!\n" +
+		"docker pull " + remote.Quote(ref) + " </dev/null >\"$got\" & pull=$!\n" +
 		// A subshell takes SIGPIPE back to its default, which would end the watcher and leave the pull;
 		// ignored, the failed write is an error the watcher acts on.
 		// Its sleep holds neither the connection nor the lock, so stopping the watcher releases both at
 		// once rather than two seconds later.
 		"{ trap '' PIPE; while kill -0 \"$pull\" 2>/dev/null; do sleep 2 >/dev/null 2>&1; printf . 2>/dev/null || " +
 		"{ kill \"$pull\" 2>/dev/null; exit; }; done; } 9>&- & watch=$!\n" +
-		"wait \"$pull\" || return; kill \"$watch\" 2>/dev/null; watch=; }\n" +
-		"get " + remote.Quote(ref) + " || exit\n" +
-		// As pull says: the digest this pull got, by which the image is pulled too, under the same login.
+		"wait \"$pull\" || exit\n" +
 		"by=$(sed -n 's/^Digest: //p' \"$got\")\n" +
-		pin +
 		"printf '\\nDigest: %s\\n' \"$by\""
 }
 
@@ -204,6 +197,11 @@ func pullWithLogin(ctx context.Context, r remote.Runner, l *Login, ref string) (
 	}
 	out, err := r.Pipe(ctx, []byte(l.Token), "sh", "-c", loginPull(l, ref))
 	if err != nil {
+		// The image came and the logout failed: the script names the image among what it says of that.
+		if pulledDigest.MatchString(err.Error()) {
+			image, _ := pulled(ref, err.Error())
+			return image, fmt.Errorf("pull %s from %s: %w", ref, l.Host, err)
+		}
 		if strings.Contains(err.Error(), loginRefused) {
 			// A login fails for the network or the disk too; only docker's own words of refusal name the token.
 			if refusedToken(err) {
