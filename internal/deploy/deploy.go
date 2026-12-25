@@ -780,6 +780,7 @@ done
 
 start() { why=$(docker start "$1" 2>&1 >/dev/null); }
 down=
+[ -z "$guard" ] || logger -t boks "$app: the boks deploying ${guard##*/boks.guard.} is gone; starting $* again; 'boks unlock' before the next deploy"
 for c; do try start "$c" || down="$down $c ($why)"; done
 [ -z "$down" ] || say "not started:$down; the app may be down: $look, then 'docker start $*'"
 [ -z "$doubt" ] || say "${doubt}so $* were started: $look, and see that one copy runs; 'docker stop' one too many, 'docker start $*' if none does; 'boks unlock' if no deploy is running"
