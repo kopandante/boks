@@ -1,6 +1,7 @@
 package ci
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -205,6 +206,32 @@ func TestExpressDoesNotWaitAndHeavyDoes(t *testing.T) {
 		if w.gate.used != 0 {
 			t.Errorf("used %d", w.gate.used)
 		}
+	})
+}
+
+func TestExpressDoesNotWaitForAnAdoptedJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHost()
+		role := Role{Image: "job", Weight: 1, Max: 4}
+		ctx, stop := context.WithCancel(t.Context())
+		w, _ := newWorker(h, role)
+		w.scale(ctx, nil, stats(1))
+		synctest.Wait()
+		n := w.names()[0]
+		stop()
+		w.wg.Wait()
+
+		next, _ := newWorker(h, role)
+		next.gate, next.express = &gate{slots: 1}, []string{"issue_comment"}
+		ctx, stop = context.WithCancel(t.Context())
+		next.adopt(ctx, n)
+		next.scale(ctx, nil, given(2, "7"))
+		synctest.Wait()
+		if h.up() != 2 || next.gate.used != 1 {
+			t.Errorf("up %d used %d", h.up(), next.gate.used)
+		}
+		stop()
+		next.wg.Wait()
 	})
 }
 
