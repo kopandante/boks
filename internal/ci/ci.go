@@ -1,0 +1,157 @@
+package ci
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/actions/scaleset"
+	"github.com/actions/scaleset/listener"
+)
+
+// Run serves the sets of c until ctx ends. The jobs that run then go on; the next Run adopts them.
+func Run(ctx context.Context, c *Config, log *slog.Logger) error {
+	appID, err := os.ReadFile(c.App.ID)
+	if err != nil {
+		return err
+	}
+	key, err := os.ReadFile(c.App.Key)
+	if err != nil {
+		return err
+	}
+	d := docker(dockerCLI)
+	log.Info("building the images")
+	if err := d.build(ctx, c.Images); err != nil {
+		log.Error("images", "err", err)
+	}
+
+	workers := map[string]*worker{}
+	for _, s := range c.Sets {
+		workers[s.String()] = &worker{set: s, role: c.Roles[s.Role], machine: c.Machine, probe: c.Probe, docker: d,
+			log: log.With("set", s.String()), poll: 3 * time.Second, runners: map[string]*runner{}}
+	}
+	left, err := d.jobs(ctx)
+	if err != nil {
+		return err
+	}
+	for name, set := range left {
+		w := workers[set]
+		if w == nil { // its set is no longer here: let the job end, then clear up
+			w = &worker{set: Set{Repo: set}, docker: d, log: log.With("set", set), poll: 3 * time.Second, runners: map[string]*runner{}}
+			workers["left/"+name] = w
+		}
+		w.adopt(ctx, name)
+	}
+
+	polls := &polls{last: map[Set]time.Time{}}
+	var wg sync.WaitGroup
+	for i, s := range c.Sets {
+		w := workers[s.String()]
+		wg.Go(func() {
+			// Spread out: GitHub limits bursts of an App, and a start opens a session for every set.
+			if !sleep(ctx, time.Duration(i)*300*time.Millisecond) {
+				return
+			}
+			w.serve(ctx, c, strings.TrimSpace(string(appID)), string(key), polls)
+		})
+	}
+	wg.Go(func() {
+		for sleep(ctx, 24*time.Hour) {
+			if err := d.build(ctx, c.Images); err != nil {
+				log.Error("images", "err", err)
+			}
+		}
+	})
+	if c.Metrics != "" {
+		wg.Go(func() {
+			for sleep(ctx, 15*time.Second) {
+				if err := polls.write(c.Metrics); err != nil {
+					log.Error("metrics", "err", err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, w := range workers {
+		w.wg.Wait()
+	}
+	return nil
+}
+
+// serve keeps the session of one set open. A failure is this set's alone: it waits and connects again.
+func (w *worker) serve(ctx context.Context, c *Config, appID, key string, p *polls) {
+	const first, last = 5 * time.Second, 2 * time.Minute
+	wait := first
+	for ctx.Err() == nil {
+		began := time.Now()
+		err := func() error {
+			s, err := connect(ctx, c, w.set, appID, key, slog.New(slog.DiscardHandler))
+			if err != nil {
+				return err
+			}
+			w.mu.Lock()
+			w.hub = s
+			w.mu.Unlock()
+			return s.listen(ctx, w.machine, w.max(), func(ctx context.Context, l listener.Client, m *scaleset.RunnerScaleSetMessage) error {
+				p.seen(w.set)
+				return w.scale(ctx, l, m)
+			})
+		}()
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(began) > last {
+			wait = first
+		}
+		if errors.Is(err, scaleset.ConflictError) {
+			w.log.Warn("the session of an earlier dispatcher is still open, waiting", "err", err)
+		} else {
+			w.log.Error("session lost", "err", err, "again in", wait.String())
+		}
+		sleep(ctx, wait+rand.N(wait/2))
+		wait = min(wait*2, last)
+	}
+}
+
+func sleep(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(d):
+		return true
+	}
+}
+
+// polls remembers when GitHub last answered each set.
+type polls struct {
+	mu   sync.Mutex
+	last map[Set]time.Time
+}
+
+func (p *polls) seen(s Set) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.last[s] = time.Now()
+}
+
+func (p *polls) write(path string) error {
+	var b strings.Builder
+	b.WriteString("# HELP boks_ci_poll_timestamp_seconds When GitHub last answered the poll of a scale set.\n# TYPE boks_ci_poll_timestamp_seconds gauge\n")
+	p.mu.Lock()
+	for s, t := range p.last {
+		fmt.Fprintf(&b, "boks_ci_poll_timestamp_seconds{repo=%q,label=%q} %d\n", s.Repo, s.Label, t.Unix())
+	}
+	p.mu.Unlock()
+	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp")
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
