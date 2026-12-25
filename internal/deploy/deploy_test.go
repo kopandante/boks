@@ -410,7 +410,9 @@ func TestRunHappyPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"mkdir /tmp/boks-demo.lock",
+		// No other run holds the app, and what serves is remembered: the lock comes after the pull.
+		"sh -c [ ! -d /tmp/boks-demo.lock ] || echo held",
+		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		`docker volume ls --quiet --filter name=^demo\.data$`,
 		"docker volume ls --quiet --filter name=^demo-data$",
 		// Whether the app's network is free for its alias is known before anything changes.
@@ -418,8 +420,11 @@ func TestRunHappyPath(t *testing.T) {
 		boxesQuery,
 		// The image comes before the proxy: a pull the registry refuses leaves the server as it was.
 		"docker pull ghcr.io/x/y:v2",
+		"mkdir /tmp/boks-demo.lock",
 		// Its digest goes on the app's list of images with it.
 		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/y:v2",
+		// Nor did another run change what serves meanwhile.
+		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		// The proxy and its networks are every app's, so booting it takes the server's admission lock.
 		admitTake("demo"),
 		"docker network inspect boks",
@@ -570,11 +575,16 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"mkdir /tmp/boks-bot.lock",
+		// No other run holds the app, and what serves is remembered: the lock comes after the pull.
+		"sh -c [ ! -d /tmp/boks-bot.lock ] || echo held",
+		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",
 		netOwnerQuery("boks-bot"),
 		boxesQuery,
 		"docker pull ghcr.io/x/bot:v2",
+		"mkdir /tmp/boks-bot.lock",
 		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/bot:v2",
+		// Nor did another run change what serves meanwhile.
+		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",
 		"docker image inspect --format {{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{end}} ghcr.io/x/bot:v2",
 		// Whether the app has routes to drop is its fragment's to say, not the proxy's.
 		frags + `; do [ -f "$f" ] && cat "$f"; done; true`,
@@ -1216,13 +1226,38 @@ func TestRoutelessWithoutRoutesLeavesTheProxyAlone(t *testing.T) {
 
 func TestRunLocked(t *testing.T) {
 	f := newFake()
-	f.fail["mkdir"] = errors.New("File exists")
+	f.out["sh -c [ ! -d /tmp/boks-demo.lock ]"] = "held"
 	err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", fixed)
 	if err == nil || !strings.Contains(err.Error(), "boks unlock") {
 		t.Fatalf("want lock error, got %v", err)
 	}
 	if len(f.calls) != 1 {
 		t.Errorf("nothing must run while locked, got %v", f.calls)
+	}
+	// Taken by another run during the pull, it is not this run's to give back.
+	g := newFake()
+	g.fail["mkdir"] = errors.New("File exists")
+	err = Run(context.Background(), g, io.Discard, parse(t, onePort), "v2", fixed)
+	if err == nil || !strings.Contains(err.Error(), "boks unlock") || g.has("rmdir") || g.has("docker run") || g.has("ln -sn") {
+		t.Errorf("want lock error and nothing changed, got %v: %v", err, g.calls)
+	}
+}
+
+// The app's lock is not held while an image is pulled, so another run may get through meanwhile. The one
+// whose image comes last does not put its version over it (boks#243).
+func TestARunOvertakenDuringItsPullChangesNothing(t *testing.T) {
+	f := newFake()
+	f.onRun = func(cmd string) {
+		if strings.HasPrefix(cmd, "docker pull") {
+			f.out["sh -c if [ -e '.boks/demo/serving' ]"] = "demo-v3-1700000005 demo-v3-1700000005"
+		}
+	}
+	err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", fixed)
+	if err == nil || !strings.Contains(err.Error(), "demo-v3-1700000005") || !strings.Contains(err.Error(), "boks deploy v2") {
+		t.Errorf("want the other release named, got %v", err)
+	}
+	if f.has("docker run") || f.has("docker stop") || f.has("ln -sn") || !f.has("rmdir /tmp/boks-demo.lock") {
+		t.Errorf("nothing changes, and the lock is given back: %v", f.calls)
 	}
 }
 

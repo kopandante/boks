@@ -98,12 +98,12 @@ func Run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	if err := lock(ctx, r, cfg.App); err != nil {
+	seen, err := idle(ctx, r, cfg.App)
+	if err != nil {
 		return err
 	}
-	defer unlock(context.WithoutCancel(ctx), r, log, cfg.App)
 	return put(ctx, r, log, cfg, launch{
-		action: "deploy", again: "boks deploy " + tag, tag: tag, ref: cfg.Image + ":" + tag, pull: true,
+		action: "deploy", again: "boks deploy " + tag, tag: tag, ref: cfg.Image + ":" + tag, pull: true, seen: seen,
 		start: func(ctx context.Context, name string, named bool) error {
 			return start(ctx, r, log, cfg, name, tag, named, o.Env, o.Files)
 		},
@@ -125,6 +125,7 @@ type launch struct {
 	tag   string // the version label, and part of the container's name
 	ref   string // the image docker runs
 	pull  bool
+	seen  string // what served when the operation began (idle)
 	// stopFirst is a vote for stop-first from outside the release being put in place: today's
 	// config, for a rollback to a release that recorded overlap.
 	stopFirst bool
@@ -137,7 +138,7 @@ type launch struct {
 	id string
 }
 
-// put runs l on a server whose lock the caller holds. cfg is what l runs with: the current config
+// put runs l on a server, under the app's lock once l's image is there. cfg is what l runs with: the current config
 // for a deploy, the recorded release over the current server side for a rollback.
 //
 // There is one flow for every shape of app, and the replace mode is the one fork in it. Overlap
@@ -157,8 +158,16 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	}
 	// The pull comes before the proxy is booted: a registry that refuses the login, or an image that
 	// is not there, is a refusal that leaves the server as it found it.
+	//
+	// It comes before the app's lock too. Whoever holds the lock may change the app's copies, and the cleanup
+	// of a run cut before this one waits for it to bring the old copy back (bringBackRule): held over a pull,
+	// which changes none, it would keep the app down for as long as the image takes (boks#243).
 	if err := pull(ctx, r, log, l.ref, l.pull || missing(ctx, r, l.ref), o.Login); err != nil {
 		return err
+	}
+	locked := lock(ctx, r, log, cfg.App)
+	if locked == nil {
+		defer unlock(context.WithoutCancel(ctx), r, log, cfg.App)
 	}
 	// A deploy brings its image to the server, and the image is this app's to remove once no release
 	// names it — also when the deploy goes no further than the pull, or its copy never comes up.
@@ -170,6 +179,17 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 		if err := release.AddImage(ctx, r, cfg.App, img); err != nil {
 			fmt.Fprintf(log, "warning: could not write down the image pulled: %v\n", err)
 		}
+	}
+	if locked != nil {
+		return locked
+	}
+	// Two runs may pull at once, and the one whose image came last must not undo the other: it was started
+	// over the version that served then.
+	if now, err := servingNow(ctx, r, cfg.App); err != nil {
+		return err
+	} else if now != l.seen {
+		return fmt.Errorf("another run changed the serving release of %s while this one was getting its image (%q before, %q now); "+
+			"nothing of the app was changed: run `%s` if this version is still the one wanted", cfg.App, l.seen, now, l.again)
 	}
 	// Whether the container will have a health check is known before anything is touched: from the
 	// config, or else from the image. A deploy that is bound to be refused must not first take the
@@ -638,7 +658,7 @@ func bringBack(ctx context.Context, r remote.Runner, log io.Writer, app, name st
 const otherServes = "boks: serving already: "
 
 // bringBackWait is how long an earlier copy waits, stopped, for the app's lock: longer than a deploy
-// holds it, whose pull may be tried again for minutes and whose copy may be waited for for more.
+// holds it, whose copy may be waited for for minutes.
 var bringBackWait = 30 * time.Minute
 
 // bringBackScript is bringBack's command: what it is about, then bringBackRule.
@@ -673,7 +693,9 @@ func bringBackScript(app, name string, stopped, live []string, token string) str
 // Two things come before. The new copy is gone, by docker's list or, if it does not answer, by the removal's
 // own success; one still there is not joined by an old one. And the app's lock is waited for, for a run
 // deploying the app now is about to stop what runs or to be the proof: it is held by this run's admission
-// lock, or taken for the start. That admission lock may be cleared between the look and the start, so a
+// lock, or taken for the start. Taken here it is a file that names its taker, where a run's is a directory:
+// cleared by hand and taken by another meanwhile, it is not this script's to remove, and rm removes no
+// directory, however close the two come. That admission lock may be cleared between the look and the start, so a
 // deploy within that moment can still meet the old copy.
 //
 // What needs a person goes to the server's log too, since boks may be gone.
@@ -693,9 +715,10 @@ if [ -n "$new" ]; then
 fi
 [ $# -gt 0 ] || exit 0
 
-took= n=0 doubt=
-held() { [ "$(readlink "$admit")" = "$token" ] || { mkdir "$lock" 2>/dev/null && took=1; }; }
-trap '[ -z "$took" ] || rmdir "$lock"' EXIT
+took= n=0 doubt= me="$token $$"
+held() { [ "$(readlink "$admit")" = "$token" ] || { (set -C; : > "$lock") 2>/dev/null && took=1 && { echo "$me" > "$lock"; :; } 2>/dev/null; }; }
+giveBack() { [ -n "$took" ] || return 0; by=; read -r by < "$lock"; [ "${by:-$me}" != "$me" ] || rm -f "$lock"; }
+trap 'giveBack 2>/dev/null' EXIT
 until held; do
 	[ "$n" -lt "$wait" ] || { doubt="$lock was not given back in $wait s; "; break; }
 	n=$((n+1)); sleep 1
@@ -1129,14 +1152,59 @@ func envFile(app, name string, env []byte) string {
 	return release.EnvPath(app, name)
 }
 
-func lock(ctx context.Context, r remote.Runner, app string) error {
-	if _, err := r.Run(ctx, "mkdir", lockPath(app)); err != nil {
+// lock takes the app's lock, a directory. A file in its place is the cleanup of a cut run starting the old
+// copy again (bringBackRule), which is waited for: it holds the lock for moments, half a minute at most.
+func lock(ctx context.Context, r remote.Runner, log io.Writer, app string) error {
+	for try := 0; ; try++ {
+		if _, err := r.Run(ctx, "mkdir", lockPath(app)); err == nil {
+			return nil
+		}
+		if ctx.Err() == nil && try < cleanupTries {
+			if out, err := r.Run(ctx, "sh", "-c", "[ ! -f "+lockPath(app)+" ] || echo cleanup"); err == nil && strings.TrimSpace(out) == "cleanup" {
+				if try == 0 {
+					fmt.Fprintf(log, "waiting for the cleanup of an earlier run of %s to end\n", app)
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+				}
+				continue
+			}
+		}
 		if ctx.Err() != nil {
 			return fmt.Errorf("the deploy lock of %s was not taken: %w", app, context.Cause(ctx))
 		}
-		return fmt.Errorf("another deploy of %s seems to be in progress (run `boks unlock` to clear %s)", app, lockPath(app))
+		return inProgress(app)
 	}
-	return nil
+}
+
+// cleanupTries is how many times, a second apart, lock waits for a cleanup.
+const cleanupTries = 60
+
+func inProgress(app string) error {
+	return fmt.Errorf("another deploy of %s seems to be in progress (run `boks unlock` to clear %s)", app, lockPath(app))
+}
+
+// idle refuses while another run holds the app's lock, before anything is pulled, and says what serves now.
+func idle(ctx context.Context, r remote.Runner, app string) (string, error) {
+	out, err := r.Run(ctx, "sh", "-c", "[ ! -d "+lockPath(app)+" ] || echo held")
+	if err != nil {
+		return "", fmt.Errorf("looking for another deploy of %s: %w", app, err)
+	}
+	if strings.TrimSpace(out) == "held" {
+		return "", inProgress(app)
+	}
+	return servingNow(ctx, r, app)
+}
+
+// servingNow is the record of the release and the copy that serve, "" when there is none.
+func servingNow(ctx context.Context, r remote.Runner, app string) (string, error) {
+	q := remote.Quote(release.ServingPath(app))
+	out, err := r.Run(ctx, "sh", "-c", "if [ -e "+q+" ]; then cat "+q+"; fi")
+	if err != nil {
+		return "", fmt.Errorf("reading what serves %s: %w", app, err)
+	}
+	return strings.TrimSpace(out), nil
 }
 
 // unlock ends a run's hold on the app. The run has already given the admission lock back.
@@ -1166,11 +1234,13 @@ func unlockHeld(ctx context.Context, r remote.Runner, app string, holders ...str
 		admErr = fmt.Errorf("could not check the admission lock %s: %w", admitLock, admErr)
 	}
 	_, err := r.Run(ctx, "rmdir", lockPath(app))
-	// No app lock at all is fine when the admission lock was what was stale — but only an answer
-	// from the server says the app lock is absent; a failed connection does not.
-	if err != nil && admErr == nil && freed {
-		if out, e := r.Run(ctx, "sh", "-c", "test -e "+lockPath(app)+" && echo present || echo absent"); e == nil && strings.TrimSpace(out) == "absent" {
-			return nil
+	// A cleanup's lock is a file (lock). No app lock at all is fine when the admission lock was what was
+	// stale — but only an answer from the server says the app lock is absent; a failed connection does not.
+	if err != nil {
+		p := lockPath(app)
+		out, e := r.Run(ctx, "sh", "-c", "if [ -f "+p+" ]; then rm -f "+p+" && echo cleared; elif [ -e "+p+" ]; then echo present; else echo absent; fi")
+		if was := strings.TrimSpace(out); e == nil && (was == "cleared" || was == "absent" && freed && admErr == nil) {
+			err = nil
 		}
 	}
 	return errors.Join(err, admErr)

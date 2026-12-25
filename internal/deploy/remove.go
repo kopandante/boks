@@ -131,7 +131,7 @@ func Remove(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 		o.Now = time.Now
 	}
 	app := cfg.App
-	if err := lock(ctx, r, app); err != nil {
+	if err := lock(ctx, r, log, app); err != nil {
 		return err
 	}
 	defer unlock(context.WithoutCancel(ctx), r, log, app)

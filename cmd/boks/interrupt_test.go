@@ -303,6 +303,28 @@ func TestASignalMidDeployCleansUp(t *testing.T) {
 	}
 }
 
+// SIGHUP to the group again and again, all through the cleanup: every command of it acts, and both locks are
+// given back (boks#243).
+func TestRepeatedHangupsLeaveNoLock(t *testing.T) {
+	for i := range 12 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			t.Parallel()
+			s := deployUntil(t, "run", setting{local: i%2 == 0})
+			ended := make(chan struct{})
+			go func() { _ = s.cmd.Wait(); close(ended) }()
+			for on := true; on; {
+				_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
+				select {
+				case <-ended:
+					on = false
+				case <-time.After(200 * time.Microsecond):
+				}
+			}
+			s.cleanedUp()
+		})
+	}
+}
+
 // GNU timeout, which CI runs boks under, sends its signal to the process and then to the group: that is
 // one signal, and the cleanup runs to its end. BOKS_TEST_TIMEOUTS runs the real one more times.
 func TestATimeoutIsOneSignal(t *testing.T) {
@@ -430,6 +452,25 @@ func TestACleanupThatOutlivesItsRunMeetsTheNextOne(t *testing.T) {
 			s.start(v3)
 			s.until("v3 waiting for v2 to stop", func() bool { return s.has("joined") })
 			s.let("stop")
+			if err := s.cmd.Wait(); err != nil {
+				t.Errorf("v3: %v\n%s", err, s.out.String())
+			}
+		}, "demo-v3-"},
+		{"v3 pulls for long", func(s *signalled) {
+			// The old copy comes back while the image of the next deploy is still on its way (boks#243).
+			unlock(s)
+			health(s, "healthy")
+			s.hold("pull")
+			s.start(v3)
+			s.until("v3 pulling", func() bool { return s.has("held-pull") })
+			s.let("stop")
+			for end := time.Now().Add(15 * time.Second); s.boxes() != old; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Errorf("the app is down while v3 pulls: %s", s.boxes())
+					break
+				}
+			}
+			s.let("pull")
 			if err := s.cmd.Wait(); err != nil {
 				t.Errorf("v3: %v\n%s", err, s.out.String())
 			}

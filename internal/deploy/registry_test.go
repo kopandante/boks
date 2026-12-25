@@ -103,8 +103,8 @@ func TestARefusedLoginChangesNothing(t *testing.T) {
 	if !changedNothing(f) || f.has(admitTake("demo")) {
 		t.Errorf("nothing may change: %v", f.calls)
 	}
-	if !f.has("rmdir /tmp/boks-demo.lock") {
-		t.Errorf("the app's lock is given back: %v", f.calls)
+	if f.has("mkdir /tmp/boks-demo.lock") {
+		t.Errorf("the app's lock is not taken for a pull: %v", f.calls)
 	}
 	// A login that fails on the way to the registry is not blamed on the token.
 	g := depotFake()

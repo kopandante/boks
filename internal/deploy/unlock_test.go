@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kopandante/boks/internal/remote"
 )
@@ -67,5 +68,36 @@ func TestWhoseAdmissionLockAnUnlockRemoves(t *testing.T) {
 				t.Errorf("%s, admission of %s: the app's own lock is still there", c.name, c.holder)
 			}
 		}
+	}
+}
+
+// The cleanup of a cut run holds the app's lock as a file: a deploy waits for it to end, and an unlock
+// clears it (boks#243).
+func TestACleanupsLockIsWaitedForAndCleared(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "boks-demo.lock")
+	hold := func() {
+		if err := os.WriteFile(path, []byte("demo.1 7\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold()
+	if err := UnlockOwn(context.Background(), tmpShell{dir: dir}, "demo"); err != nil {
+		t.Errorf("unlock: %v", err)
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		t.Errorf("the lock is still there: %v", err)
+	}
+	hold()
+	time.AfterFunc(500*time.Millisecond, func() { _ = os.Remove(path) })
+	var log strings.Builder
+	if err := lock(context.Background(), tmpShell{dir: dir}, &log, "demo"); err != nil || !strings.Contains(log.String(), "waiting for the cleanup") {
+		t.Errorf("want the cleanup waited for: %v %q", err, log.String())
+	}
+	if st, err := os.Lstat(path); err != nil || !st.IsDir() {
+		t.Errorf("want the lock taken: %v", err)
+	}
+	if err := lock(context.Background(), tmpShell{dir: dir}, &log, "demo"); err == nil {
+		t.Error("a deploy's lock is not waited for")
 	}
 }

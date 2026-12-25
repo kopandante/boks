@@ -26,11 +26,10 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	if err := lock(ctx, r, cfg.App); err != nil {
+	seen, err := idle(ctx, r, cfg.App)
+	if err != nil {
 		return err
 	}
-	defer unlock(context.WithoutCancel(ctx), r, log, cfg.App)
-
 	id, snapshot, err := reproducible(ctx, r, cfg, id)
 	if err != nil {
 		return err
@@ -85,7 +84,7 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	// Everything else — stopping an app without routes before its old copy comes back, the route
 	// switch and putting the routes back on failure, the certificate checks — is what a deploy does, by the same code.
 	err = put(ctx, r, log, target, launch{
-		action: "rollback", again: "boks rollback " + id, tag: snapshot.Tag, ref: ref,
+		action: "rollback", again: "boks rollback " + id, tag: snapshot.Tag, ref: ref, seen: seen,
 		stopFirst: cfg.ReplaceMode() == config.ReplaceStopFirst,
 		start: func(ctx context.Context, name string, named bool) error {
 			// The files are the release's own copies, kept under its id, not this run's container name.
