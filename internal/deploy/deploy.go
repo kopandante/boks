@@ -410,7 +410,10 @@ func preflight(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 // the proxy's networks are settled. The switch takes it again, since the config is every app's.
 func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options,
 	op operation, adm *admission, name string, was []proxy.Route, previous []string) error {
-	err := l.start(ctx, name, false)
+	// Beside another copy the new one starts without the app's name. The first copy has it at once, as in
+	// stop-first: there is no other for the name to lead to, and its health check may ask it by that name.
+	first := len(previous) == 0
+	err := l.start(ctx, name, first)
 	if err == nil {
 		// The proxy joins before it is asked to probe the new copy, under the admission lock, like
 		// every change to the proxy's networks.
@@ -421,7 +424,7 @@ func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 		err = awaitReady(ctx, r, log, cfg, name, o.Poll)
 	}
 	// Before the routes: the copy is off its network for a moment, and nothing is sent to it yet.
-	named := err == nil
+	named := err == nil && !first
 	if named {
 		err = takeName(ctx, r, log, cfg, name, o.Poll)
 	}

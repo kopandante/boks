@@ -62,6 +62,18 @@ func TestStopFirstNamesTheCopyAtItsStartAndKeepsItOnItsNetwork(t *testing.T) {
 	}
 }
 
+// The first copy of an app has the name from its start: its health check may ask it by that name.
+func TestTheFirstCopyHasTheNameAtItsStart(t *testing.T) {
+	f := routedFake(t)
+	f.out["docker ps -a --filter label=boks.app=demo"] = ""
+	if err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v1", quick()); err != nil {
+		t.Fatal(err)
+	}
+	if !f.has("docker run -d --name demo-v1-1700000000 --network boks-demo --network-alias demo ") || f.has("rejoin ") {
+		t.Errorf("want the name at the start and no reconnect: %v", f.calls)
+	}
+}
+
 // A copy that comes back to its network under another address, and was restarted there, passes its health
 // check again before it gets the name and the routes.
 func TestACopyWhoseAddressChangedIsCheckedAgain(t *testing.T) {
