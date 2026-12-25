@@ -951,11 +951,22 @@ func unlock(ctx context.Context, r remote.Runner, log io.Writer, app string) {
 	}
 }
 
-// Unlock clears the app's deploy lock, and the server's admission lock when this app holds it: a
-// deploy that died while admitting its container leaves both behind. Admission held by another app
-// is left alone.
+// Unlock clears the app's deploy lock, and the server's admission lock when this app holds it — a
+// deploy that died while admitting its container leaves both behind — or a run outside any deploy
+// (proxyHolder) does. Admission held by another app is left alone.
 func Unlock(ctx context.Context, r remote.Runner, app string) error {
-	freed, admErr := unlockAdmission(ctx, r, app)
+	return unlockHeld(ctx, r, app, app, proxyHolder)
+}
+
+// UnlockOwn is Unlock for automation: the admission lock goes only when this app holds it. No deploy
+// takes it as proxyHolder, so one held so is someone's work on the server, and a CI job clearing up
+// after its own deploy has not checked that the work is over (boks#90).
+func UnlockOwn(ctx context.Context, r remote.Runner, app string) error {
+	return unlockHeld(ctx, r, app, app)
+}
+
+func unlockHeld(ctx context.Context, r remote.Runner, app string, holders ...string) error {
+	freed, admErr := unlockAdmission(ctx, r, holders...)
 	if admErr != nil {
 		admErr = fmt.Errorf("could not check the admission lock %s: %w", admitLock, admErr)
 	}
