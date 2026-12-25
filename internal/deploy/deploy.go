@@ -475,7 +475,7 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 		}
 	}
 	if err != nil {
-		err = errors.Join(err, revive(cleanup, r, log, stopped))
+		err = errors.Join(err, bringBack(cleanup, r, log, cfg.App, "", stopped, adm.token))
 		finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
 		return err
 	}
@@ -570,12 +570,8 @@ func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name stri
 }
 
 // swapBack removes the new copy of a stop-first run that failed and starts the stopped ones again, and
-// reports whether the new one is verifiably gone, and why it is not or which of the others are not back. The two cannot
-// overlap, so between them the app has no copy running: they are one command on the server, which goes
-// on without boks, and a second signal in the middle does not leave the app down (boks#222). The old
-// copies start only once docker says the new one is gone, and not once another run has the app
-// (swapBackScript). The stop's wait and a name another app holds are as in discard. token is this run's
-// admission lock.
+// reports whether the new one is verifiably gone, and why it is not or which of the others are not back.
+// A name another app holds is as in discard. token is this run's admission lock.
 func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string, token string) (gone bool, why error) {
 	owner, there, err := nameOwner(ctx, r, name)
 	if err != nil {
@@ -583,10 +579,29 @@ func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name str
 	}
 	if there && owner != app {
 		fmt.Fprintf(log, "%s belongs to %q, not to this deploy, and is left alone\n", name, owner)
-		return true, revive(ctx, r, log, stopped)
+		return true, bringBack(ctx, r, log, app, "", stopped, token)
 	}
-	fmt.Fprintf(log, "remove %s, restart %v\n", name, stopped)
-	script := swapBackScript(app, name, stopped, token)
+	if err = bringBack(ctx, r, log, app, name, stopped, token); err != nil {
+		if _, there, asked := nameOwner(ctx, r, name); asked != nil || there {
+			return false, err
+		}
+	}
+	return true, err
+}
+
+// bringBack starts again the copies a stop-first run stopped, once it has removed the run's own copy, if
+// name gives one, and says which of them are not running afterwards: a `docker start` that returned is
+// not a copy that is back. It is the only way boks starts an earlier copy, by the rule of bringBackScript.
+func bringBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string, token string) (err error) {
+	if name != "" {
+		fmt.Fprintf(log, "remove %s\n", name)
+	} else if len(stopped) == 0 {
+		return nil
+	}
+	if len(stopped) > 0 {
+		fmt.Fprintf(log, "restart %s\n", strings.Join(stopped, ", "))
+	}
+	script := bringBackScript(app, name, stopped, token)
 	// A failed call may be a lost connection, with the script going on: run again, it waits for the same
 	// stop and ends in the same place.
 	for range 2 {
@@ -594,43 +609,70 @@ func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name str
 		if out, err = r.Run(ctx, "sh", "-c", script); out != "" {
 			fmt.Fprintf(log, "warning: %s\n", strings.ReplaceAll(out, "\n", "; "))
 		}
-		if err == nil && strings.Contains(out, takenOver) {
-			return true, fmt.Errorf("another run of %s took the app over once its lock was cleared, so %v were left stopped", app, stopped)
-		}
 		if err == nil {
-			return true, notRunning(ctx, r, stopped)
+			if _, other, ok := strings.Cut(out, otherRuns); ok {
+				return fmt.Errorf("%s runs instead, started by another run, so %v were left stopped", other, stopped)
+			}
+			return notRunning(ctx, r, stopped)
+		}
+		if strings.Contains(err.Error(), lockBusy) {
+			break
 		}
 	}
 	fmt.Fprintf(log, "warning: %v\n", err)
-	if _, there, asked := nameOwner(ctx, r, name); asked != nil || there {
-		return false, err
-	}
-	return true, revive(ctx, r, log, stopped)
+	return err
 }
 
-// takenOver is what swapBackScript says when it left the old copies stopped for another run.
-const takenOver = "boks: another run has the app"
+// otherRuns and lockBusy are what bringBackScript says when it starts nothing.
+const (
+	otherRuns = "boks: another copy runs: "
+	lockBusy  = "boks: the app's lock was not given back"
+)
 
-// swapBackScript is swapBack's command. What docker says of a failure is its output, or its error when
-// the new copy is still there.
+// bringBackWait is how long an earlier copy waits, stopped, for the app's lock: longer than a deploy
+// holds it, whose pull may be tried again for minutes and whose copy may be waited for for more.
+var bringBackWait = 30 * time.Minute
+
+// bringBackScript is bringBack's command, one on the server: the new copy and the old ones cannot overlap,
+// so between them the app has none, and a boks gone in the middle must not leave it so (boks#222).
 //
 // It can outlive its boks by a whole stop_timeout, and the app may be unlocked and deployed again
-// meanwhile: the old copy would then start beside the new run's (boks#235). So it starts the old copies
-// holding the app: by this run's admission lock, or, once that is cleared, by the app's lock, taken for
-// the start. A lock cleared with no run after it is no reason to leave the app down.
-func swapBackScript(app, name string, stopped []string, token string) string {
-	lock := remote.Quote(lockPath(app))
-	script := remote.Unstoppable +
-		"said=$({ " + remote.Shell("docker", "stop", name) + "; " + remote.Shell("docker", "rm", "-f", "-v", name) + "; } 2>&1 >/dev/null)\n" +
-		"left=$(" + remote.Shell("docker", "ps", "-a", "--filter", "name=^"+regexp.QuoteMeta(name)+"$", "--format", "{{.Names}}") + " 2>&1) && [ -z \"$left\" ] || " +
-		"{ printf '%s\\n' \"$said\" \"$left\" >&2; exit 1; }\n" +
-		"[ -z \"$said\" ] || echo \"$said\"\n" +
-		"took=\n" +
-		"[ \"$(readlink " + admitLock + ")\" = " + remote.Quote(token) + " ] || { mkdir " + lock + " 2>/dev/null && took=1; } || { echo " + remote.Quote(takenOver) + "; exit 0; }\n"
+// meanwhile. So an earlier copy is started only by who holds the app, and only if no other copy of it
+// runs (boks#235). Who holds it: this run, while its admission lock is there, or the script itself, which
+// waits for the app's lock and takes it for the start. A lock that is held says nothing of a copy to
+// come: the run holding it may fail with nothing started, and nobody else knows of the stopped ones.
+//
+// What docker says of a failure is its output, or its error when the new copy is still there. What needs
+// a person goes to the server's log too, since boks may be gone.
+func bringBackScript(app, name string, stopped []string, token string) string {
+	script := remote.Unstoppable
+	if name != "" {
+		script += "said=$({ " + remote.Shell("docker", "stop", name) + "; " + remote.Shell("docker", "rm", "-f", "-v", name) + "; } 2>&1 >/dev/null)\n" +
+			"left=$(" + remote.Shell("docker", "ps", "-a", "--filter", "name=^"+regexp.QuoteMeta(name)+"$", "--format", "{{.Names}}") + " 2>&1) && ! printf '%s\\n' \"$left\" | grep -qxF " + remote.Quote(name) + " || " +
+			"{ printf '%s\\n' \"$said\" \"$left\" >&2; exit 1; }\n" +
+			"[ -z \"$said\" ] || echo \"$said\"\n"
+	}
+	if len(stopped) == 0 {
+		return script + "true"
+	}
+	lock, all := remote.Quote(lockPath(app)), strings.Join(stopped, " ")
+	script += "took= n=0\n" +
+		"held() { [ \"$(readlink " + admitLock + ")\" = " + remote.Quote(token) + " ] || { mkdir " + lock + " 2>/dev/null && took=1; }; }\n" +
+		"trap '[ -z \"$took\" ] || rmdir " + lockPath(app) + "' EXIT\n" +
+		"loud() { echo \"$1\" >&2; logger -t boks \"$1\" 2>/dev/null; exit 1; }\n" +
+		"until held; do\n" +
+		"  [ \"$n\" -lt " + strconv.Itoa(int(bringBackWait.Seconds())) + " ] || loud " +
+		remote.Quote(fmt.Sprintf("%s in %s, so %s of %s was not started and the app may have no copy running: "+
+			"look at `docker ps --filter label=boks.app=%s`; if nothing deploys it, `boks unlock`, then `docker start %s`",
+			lockBusy, bringBackWait, all, app, app, all)) + "\n" +
+		"  n=$((n+1)); sleep 1\n" +
+		"done\n" +
+		"up=$(" + remote.Shell("docker", "ps", "--filter", "label=boks.app="+app, "--format", "{{.Names}}") + ") || exit 1\n" +
+		"for c in $up; do case " + remote.Quote(" "+all+" ") + " in *\" $c \"*) ;; *) echo " + remote.Quote(otherRuns) + "\"$c\"; exit 0;; esac; done\n"
 	for _, c := range stopped {
 		script += remote.Shell("docker", "start", c) + " 2>&1 >/dev/null\n"
 	}
-	return script + "[ -z \"$took\" ] || rmdir " + lock
+	return script + "true"
 }
 
 // nameOwner says whether a container is named exactly name and which app labelled it. The name
@@ -688,7 +730,9 @@ func running(ctx context.Context, r remote.Runner, app string) ([]string, error)
 // or did not confirm it stopped, keeps the new one from starting. `docker stop` returns once the
 // container is down, and its state says so; an answer other than "not running" is not taken as one.
 // The copy that failed is among those returned: `docker start` of a container that is still running
-// is a no-op, so it is safe to bring back with the rest.
+// is a no-op, so it is safe to bring back with the rest. One that is gone is as stopped as can be, and there
+// is nothing of it to bring back: a cleanup that outlived its run removes the copy that run started, and
+// this one found it still stopping (bringBackScript).
 func stopAll(ctx context.Context, r remote.Runner, log io.Writer, live []string) ([]string, error) {
 	var stopped []string
 	for _, c := range live {
@@ -699,15 +743,23 @@ func stopAll(ctx context.Context, r remote.Runner, log io.Writer, live []string)
 			// and the container goes on shutting down. Bringing it back then would be a `docker start`
 			// that does nothing while it still runs, and it would die right after. Asked again, `docker
 			// stop` waits for that shutdown to end — and if it says so, the stop happened after all.
-			if _, again := r.Run(ctx, "docker", "stop", c); again != nil {
+			if _, again := r.Run(ctx, "docker", "stop", c); again != nil && !noContainer(again) {
 				return stopped, fmt.Errorf("could not stop %s, so the new version was not started: %w", c, err)
 			}
 		}
-		if up, err := isRunning(ctx, r, c); err != nil || up {
+		if up, err := isRunning(ctx, r, c); noContainer(err) {
+			fmt.Fprintf(log, "%s is gone: another run removed it\n", c)
+			stopped = stopped[:len(stopped)-1]
+		} else if err != nil || up {
 			return stopped, fmt.Errorf("%s was not confirmed stopped (%v), so the new version was not started", c, stateOf(up, err))
 		}
 	}
 	return stopped, nil
+}
+
+// noContainer says whether err is docker's answer that there is no such container.
+func noContainer(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "No such container") || strings.Contains(err.Error(), "No such object"))
 }
 
 // isRunning asks docker whether container c is running; an answer other than true or false is an error.
@@ -733,17 +785,6 @@ func stateOf(up bool, err error) string {
 		return "still running"
 	}
 	return "not running"
-}
-
-// revive restarts the containers that were stopped to make room for a deploy that then failed, and
-// says which of them are not running afterwards: one `docker start` that returned is not a copy
-// that is back.
-func revive(ctx context.Context, r remote.Runner, log io.Writer, stopped []string) error {
-	for _, c := range stopped {
-		fmt.Fprintf(log, "restart %s\n", c)
-		best(ctx, r, log, "docker", "start", c)
-	}
-	return notRunning(ctx, r, stopped)
 }
 
 // notRunning is an error naming those of the restarted containers that are not up.

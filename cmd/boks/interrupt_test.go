@@ -30,10 +30,20 @@ BOKS_TEST_SCRIPT=$script exec "$BOKS_TEST_EXE" "-test.run=^TestServerSide$"
 const fakeDocker = `#!/bin/sh
 for a in "$@"; do last=$a; done
 echo "$1 $last" >> calls
+# The second to stop a container whose stop is held returns once it is stopped; and, unless its removal is held
+# too, once it is gone, so that what it asks next is always asked of a container that is not there.
+if [ "$1" = stop ] && [ "$(cat held-stop 2>/dev/null)" = "$last" ]; then touch joined
+  while grep -q running "box/$last" 2>/dev/null; do sleep 0.05; done
+  while [ ! -e hold-rm ] && [ ! -e held-rm ] && [ -e "box/$last" ]; do sleep 0.05; done
+fi
 step=$1
 [ "$1" != login ] || echo $$ > login-pid
 case "$*" in "inspect --format {{if .State.Health}}"*) step=health;; esac
 # slow makes the step a signal is aimed at last: it says it began, and acts only after its seconds.
+# A step that is held says so and acts only once the test lets it go.
+if [ -e "hold-$step" ]; then rm "hold-$step"; echo "$last" > "held-$step"; until [ -e "go-$step" ]; do sleep 0.05; done; rm "go-$step"; fi
+# As docker does, stop waits for a stop of the same container already under way, and no container is an error.
+gone() { echo "Error response from daemon: No such container: $last" >&2; exit 1; }
 if [ -e "slow-$step" ]; then s=$(cat "slow-$step"); rm "slow-$step"; touch began; sleep "$s" >/dev/null 2>&1; trap 'touch acted' EXIT; fi
 case "$*" in
 info*) echo '{}';;
@@ -43,15 +53,16 @@ logout*) echo '{"auths":{}}' > conf/config.json;;
 "image inspect"*) echo '["CMD","true"]';;
 "inspect --type image"*) echo '[]';;
 "inspect --format"*) cat health;;
-"container inspect --format {{.State.Running}}"*) grep -q running "box/$last" && echo true || echo false;;
+"container inspect --format {{.State.Running}}"*) [ -e "box/$last" ] || gone; grep -q running "box/$last" && echo true || echo false;;
 "container inspect"*) echo 0;;
 "ps -aq"*|"volume ls"*) ;;
 "ps -a --filter name="*) for f in box/*; do n=${f#box/}; case "$*" in *"name=^$n\$"*) printf '%s\tdemo\n' "$n";; esac; done;;
 "ps -a --filter label="*) for f in box/*; do printf '%s\t[]\tstop-first\n' "${f#box/}"; done;;
 "ps --filter label="*) for f in box/*; do grep -q running "$f" && echo "${f#box/}"; done; true;;
 "run -d"*) while [ $# -gt 0 ]; do [ "$1" = --name ] && echo running > "box/$2"; shift; done;;
-stop*) echo exited > "box/$last";;
-start*) [ -e "box/$last" ] && echo running > "box/$last";;
+stop*) [ -e "box/$last" ] || gone; echo exited > "box/$last";;
+start*) [ -e "box/$last" ] || gone; echo running > "box/$last";;
+pull*) [ ! -e pull-fails ] || { echo 'Error response from daemon: manifest unknown' >&2; exit 1; };;
 rm*) rm -f "box/$last";;
 esac
 [ "$(cat box/* 2>/dev/null | grep -c running)" -lt 2 ] || touch two-copies
@@ -337,48 +348,133 @@ func TestASecondSignalMidCleanupKeepsTheAppUp(t *testing.T) {
 	}
 }
 
-// The server's cleanup outlives its boks by the stop of the new copy. Unlocked and deployed again in that
-// time, the app is the new run's, and the old copy stays down (boks#235); unlocked and left alone, it comes back.
+// let has the held step of docker go on; hold has its next call wait for that.
+func (s *signalled) let(step string)  { s.touch("go-" + step) }
+func (s *signalled) hold(step string) { s.touch("hold-" + step) }
+
+func (s *signalled) touch(name string) {
+	s.t.Helper()
+	if err := os.WriteFile(filepath.Join(s.dir, name), nil, 0o600); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// until waits for cond, for as long as a run that hangs is told from a slow one.
+func (s *signalled) until(what string, cond func() bool) {
+	s.t.Helper()
+	for end := time.Now().Add(2 * time.Minute); !cond(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			s.t.Fatalf("never %s: %s\n%s", what, s.boxes(), s.out.String())
+		}
+	}
+}
+
+// The server's cleanup outlives its boks by the stop of the new copy, and the app is unlocked meanwhile.
+// Whatever comes next, one copy runs in the end, and never two at once (boks#235, the review of boks#238).
 func TestACleanupThatOutlivesItsRunMeetsTheNextOne(t *testing.T) {
-	for _, next := range []bool{true, false} {
-		t.Run(fmt.Sprint("deployed again ", next), func(t *testing.T) {
+	const old = "demo-old-1 running"
+	v3 := setting{args: []string{"deploy", "v3"}}
+	gone := func(s *signalled) func() bool { return func() bool { return !strings.Contains(s.boxes(), "demo-v2-") } }
+	// The cleanup has removed v2 and found the app's lock held: it asks for the lock right after.
+	atLock := func(s *signalled) { s.until("v2 removed", gone(s)); time.Sleep(time.Second) }
+	health := func(s *signalled, h string) {
+		if err := os.WriteFile(filepath.Join(s.dir, "health"), []byte(h+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unlock := func(s *signalled) {
+		s.start(setting{args: []string{"unlock", "--own"}})
+		if err := s.cmd.Wait(); err != nil {
+			t.Fatalf("%v\n%s", err, s.out.String())
+		}
+	}
+	for _, c := range []struct {
+		name string
+		next func(s *signalled)
+		want string
+	}{
+		{"left alone", func(s *signalled) { unlock(s); s.let("stop") }, old},
+		{"v3 finds v2 still stopping", func(s *signalled) {
+			unlock(s)
+			health(s, "healthy")
+			s.start(v3)
+			s.until("v3 waiting for v2 to stop", func() bool { return s.has("joined") })
+			s.let("stop")
+			if err := s.cmd.Wait(); err != nil {
+				t.Errorf("v3: %v\n%s", err, s.out.String())
+			}
+		}, "demo-v3-"},
+		{"v3 does not pull", func(s *signalled) {
+			unlock(s)
+			s.touch("pull-fails")
+			s.hold("pull")
+			s.start(v3)
+			s.until("v3 pulling", func() bool { return s.has("held-pull") })
+			s.let("stop")
+			atLock(s)
+			s.let("pull")
+			if s.cmd.Wait() == nil {
+				t.Error("want v3 to fail")
+			}
+		}, old},
+		{"v3 starts first and is not healthy", func(s *signalled) {
+			unlock(s)
+			s.hold("rm")
+			s.start(v3)
+			s.until("v3 waiting for v2 to stop", func() bool { return s.has("joined") })
+			s.let("stop")
+			s.until("v3 started", func() bool { return strings.Contains(s.boxes(), "demo-v3-") })
+			s.let("rm")
+			atLock(s)
+			health(s, "unhealthy")
+			if s.cmd.Wait() == nil {
+				t.Error("want v3 to fail")
+			}
+		}, old},
+		{"v3 comes after the cleanup and is not healthy", func(s *signalled) {
+			unlock(s)
+			s.hold("pull")
+			s.start(v3)
+			s.until("v3 pulling", func() bool { return s.has("held-pull") })
+			s.let("stop")
+			atLock(s)
+			health(s, "unhealthy")
+			s.let("pull")
+			if s.cmd.Wait() == nil {
+				t.Error("want v3 to fail")
+			}
+		}, old},
+		{"between the two calls of unlock", func(s *signalled) {
+			// boks unlock's two, with the cleanup at the lock in the moment between them.
+			_ = os.Remove(filepath.Join(s.dir, "tmp/boks.admit.lock"))
+			s.let("stop")
+			atLock(s)
+			_ = os.Remove(filepath.Join(s.dir, "tmp/boks-demo.lock"))
+		}, old},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			s := deployUntil(t, "health", setting{health: "starting"})
 			s.await("acted")
-			s.slow("stop", 4)
+			s.hold("stop")
 			s.signal(syscall.SIGINT)
-			s.await("began")
+			s.until("stopping v2", func() bool { return s.has("held-stop") })
 			s.signal(syscall.SIGTERM)
 			_ = s.cmd.Wait()
-			s.start(setting{args: []string{"unlock", "--own"}})
-			if err := s.cmd.Wait(); err != nil {
-				t.Fatalf("%v\n%s", err, s.out.String())
+			c.next(s)
+			one := func() bool {
+				got := s.boxes()
+				return strings.HasPrefix(got, c.want) && strings.HasSuffix(got, " running") && !strings.Contains(got, ",")
 			}
-			want := "demo-old-1 running"
-			if next {
-				s.start(setting{args: []string{"deploy", "v3"}})
-				for end := time.Now().Add(10 * time.Second); !strings.Contains(s.boxes(), "demo-v3-"); time.Sleep(10 * time.Millisecond) {
-					if time.Now().After(end) || s.has("acted") {
-						t.Fatalf("the new run started no copy while the cleanup waited: %s\n%s", s.boxes(), s.out.String())
-					}
+			for end := time.Now().Add(15 * time.Second); !one() || s.has("tmp/boks-demo.lock"); time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("want %s alone and no lock, got %q, locked %v\n%s", c.want, s.boxes(), s.has("tmp/boks-demo.lock"), s.out.String())
 				}
 			}
-			s.await("acted")
-			time.Sleep(time.Second) // what is left of the cleanup is a few docker calls
-			if next {
-				if err := os.WriteFile(filepath.Join(s.dir, "health"), []byte("healthy\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				if err := s.cmd.Wait(); err != nil {
-					t.Errorf("the new run: %v\n%s", err, s.out.String())
-				}
-				want = "demo-v3-"
-			}
-			if got := s.boxes(); s.has("two-copies") || !strings.HasPrefix(got, want) || !strings.HasSuffix(got, " running") || strings.Contains(got, ",") {
-				t.Errorf("two copies at once %v, now %s\n%s", s.has("two-copies"), got, s.out.String())
-			}
-			if s.has("tmp/boks-demo.lock") || s.has("tmp/boks.admit.lock") {
-				t.Errorf("a lock was left\n%s", s.out.String())
+			// What a cleanup still at the lock would do, it does within its next second.
+			time.Sleep(2 * time.Second)
+			if !one() || s.has("two-copies") || s.has("tmp/boks.admit.lock") {
+				t.Errorf("two copies at once %v, now %q\n%s", s.has("two-copies"), s.boxes(), s.out.String())
 			}
 		})
 	}

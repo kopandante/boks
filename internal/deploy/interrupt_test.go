@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -138,8 +141,7 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 	has := func(p string) bool { return strings.HasPrefix(cmd, p) }
 	switch {
 	case isSwapBack(cmd):
-		return swappedBack(args[2], func(a ...string) (string, error) { return s.do(ctx, strings.Join(a, " "), a) },
-			func(token string) bool { return s.admit != token && s.locks[lockPath(s.app)] })
+		return swappedBack(args[2], func(a ...string) (string, error) { return s.do(ctx, strings.Join(a, " "), a) })
 	case has("mkdir /tmp/"):
 		if s.locks[last] {
 			return "", errors.New("exists")
@@ -544,5 +546,108 @@ func TestACopyThatWouldNotGoSaysWhy(t *testing.T) {
 	}
 	if f.has("docker start bot-v1-1") {
 		t.Errorf("the old copy started beside it: %v", f.calls)
+	}
+}
+
+// lostReplies is a server whose cleanup scripts act and lose their answers. direct is every start of a
+// container it was asked for outside such a script.
+type lostReplies struct {
+	*fake
+	direct []string
+}
+
+func (l *lostReplies) Run(ctx context.Context, args ...string) (string, error) {
+	cmd := strings.Join(args, " ")
+	if strings.HasPrefix(cmd, "docker start ") {
+		l.direct = append(l.direct, cmd)
+	}
+	out, err := l.fake.Run(ctx, args...)
+	if isSwapBack(cmd) {
+		return "", errors.New("connection lost")
+	}
+	return out, err
+}
+
+// The old copies are started by the script on the server alone, under the app's lock: a boks that lost its
+// answers does not start them on its own, beside whatever another run may have running by then.
+func TestOnlyTheScriptStartsAnEarlierCopy(t *testing.T) {
+	for name, set := range map[string]func(*fake){
+		"the new copy unhealthy": func(*fake) {},
+		"no room after the stop": func(f *fake) { f.server(900, nil) },
+	} {
+		f := routelessFake("unhealthy")
+		set(f)
+		l := &lostReplies{fake: f}
+		cfg := noPorts
+		if name != "the new copy unhealthy" {
+			cfg += "memory: 512m\n"
+			f.onRun = func(cmd string) {
+				if strings.HasPrefix(cmd, "docker stop ") {
+					f.out[memInfo] = meminfo(300)
+				}
+			}
+		}
+		err := Run(context.Background(), l, io.Discard, parse(t, cfg), "v2", quick())
+		if err == nil || !strings.Contains(err.Error(), "connection lost") {
+			t.Errorf("%s: want the lost answer said, got %v", name, err)
+		}
+		if len(l.direct) > 0 || !f.has("docker start bot-v1-1") {
+			t.Errorf("%s: started outside the script: %v; started at all: %v", name, l.direct, f.has("docker start bot-v1-1"))
+		}
+	}
+}
+
+// bringBackScript under a real shell. A lock nobody gives back ends the wait with what a person has to do,
+// in the error and in the server's log; another copy running leaves the old ones as they are; the lock it
+// took is given back.
+func TestBringBackScript(t *testing.T) {
+	was := bringBackWait
+	bringBackWait = time.Second
+	t.Cleanup(func() { bringBackWait = was })
+	for _, c := range []struct {
+		name          string
+		locked, admit bool // the app's lock is there; the admission lock is this run's
+		up            string
+		started       bool
+		says          string
+	}{
+		{name: "nothing runs", started: true},
+		{name: "this run still holds the app", locked: true, admit: true, started: true},
+		{name: "another copy runs", up: "demo-v3-3", says: otherRuns + "demo-v3-3"},
+		{name: "the lock stays", locked: true, says: "docker start demo-v1-1"},
+	} {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{"docker": "[ \"$1\" != ps ] || echo '" + c.up + "'\n[ \"$1\" != start ] || touch started", "logger": "echo \"$*\" > logged"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lock := filepath.Join(dir, "tmp/boks-demo.lock")
+		if c.locked {
+			if err := os.Mkdir(lock, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c.admit {
+			if err := os.Symlink("demo.1", filepath.Join(dir, "tmp/boks.admit.lock")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("sh", "-c", strings.ReplaceAll(bringBackScript("demo", "", []string{"demo-v1-1"}, "demo.1"), "/tmp/boks", dir+"/tmp/boks"))
+		cmd.Dir, cmd.Env = dir, []string{"PATH=" + dir + ":/usr/bin:/bin"}
+		out, err := cmd.CombinedOutput()
+		_, startErr := os.Stat(filepath.Join(dir, "started"))
+		_, lockErr := os.Stat(lock)
+		if (startErr == nil) != c.started || (lockErr == nil) != c.locked || !strings.Contains(string(out), c.says) {
+			t.Errorf("%s: started %v, lock there %v, said %q", c.name, startErr == nil, lockErr == nil, out)
+		}
+		if stays := c.name == "the lock stays"; stays != (err != nil) {
+			t.Errorf("%s: %v", c.name, err)
+		} else if logged, _ := os.ReadFile(filepath.Join(dir, "logged")); stays != strings.Contains(string(logged), "docker start demo-v1-1") {
+			t.Errorf("%s: the server's log has %q", c.name, logged)
+		}
 	}
 }

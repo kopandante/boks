@@ -365,14 +365,15 @@ const noKey = "no private key at "
 // there: Caddy itself loads the pair, in a container of its own from the proxy's image, which a stopped
 // proxy has as well as a running one.
 func CheckPair(ctx context.Context, r remote.Runner, c *config.Cert) error {
-	image, err := proxy.Image(ctx, r)
+	// By its id, and never pulled: the tag may have moved since, or be gone with the registry down.
+	image, err := r.Run(ctx, "docker", "inspect", "-f", "{{.Image}}", proxy.Container)
 	if err != nil {
 		return err
 	}
 	crt, key := ServerPaths(c)
 	probe, _ := json.Marshal(map[string]any{"admin": map[string]any{"disabled": true}, "apps": map[string]any{"tls": map[string]any{
 		"certificates": map[string]any{"load_files": []map[string]string{{"certificate": crt, "key": key}}}}}})
-	_, err = r.Pipe(ctx, probe, "docker", "run", "--rm", "-i", "--network", "none", "-v", proxy.CertsVolume+":/certs:ro",
+	_, err = r.Pipe(ctx, probe, "docker", "run", "--rm", "-i", "--pull", "never", "--network", "none", "-v", proxy.CertsVolume+":/certs:ro",
 		"--entrypoint", "caddy", image, "validate", "--config", "/dev/stdin")
 	if err == nil {
 		return nil

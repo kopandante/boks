@@ -186,7 +186,7 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	}
 	cmd := strings.Join(args, " ")
 	if isSwapBack(cmd) {
-		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) }, nil)
+		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) })
 	}
 	f.calls = append(f.calls, cmd)
 	if f.onRun != nil {
@@ -238,14 +238,16 @@ var (
 	dockerCall = regexp.MustCompile(`'docker'( '[^']*')+`)
 )
 
-// swappedBack runs swapBack's script as a shell would, each docker command of it through run. taken says
-// whether another run has the app, given this run's admission token; nil is no.
-func swappedBack(script string, run func(...string) (string, error), taken func(token string) bool) (string, error) {
-	var said []string
-	for _, line := range strings.Split(strings.TrimPrefix(script, remote.Unstoppable), "\n") {
-		if strings.Contains(line, takenOver) && taken != nil && taken(quotedArg.FindStringSubmatch(line)[1]) {
-			return strings.Join(append(said, takenOver), "\n"), nil
+// swappedBack runs bringBackScript as a shell would, each docker command of it through run, with the app's
+// lock free to take.
+func swappedBack(script string, run func(...string) (string, error)) (string, error) {
+	var said, back []string
+	for _, call := range dockerCall.FindAllString(script, -1) {
+		if c, ok := strings.CutPrefix(call, "'docker' 'start' "); ok {
+			back = append(back, strings.Trim(c, "'"))
 		}
+	}
+	for _, line := range strings.Split(strings.TrimPrefix(script, remote.Unstoppable), "\n") {
 		for _, call := range dockerCall.FindAllString(line, -1) {
 			var args []string
 			for _, m := range quotedArg.FindAllStringSubmatch(call, -1) {
@@ -255,8 +257,18 @@ func swappedBack(script string, run func(...string) (string, error), taken func(
 			if err != nil {
 				said = append(said, err.Error())
 			}
-			if strings.HasPrefix(line, "left=") && (err != nil || strings.TrimSpace(out) != "") {
+			switch {
+			case strings.HasPrefix(line, "left=") && (err != nil || slices.ContainsFunc(strings.Split(out, "\n"), func(l string) bool {
+				l, _, _ = strings.Cut(l, "\t")
+				return strings.HasSuffix(line, " grep -qxF '"+l+"' || { printf '%s\\n' \"$said\" \"$left\" >&2; exit 1; }")
+			})), strings.HasPrefix(line, "up=") && err != nil:
 				return "", errors.New("sh: exit status 1: " + strings.Join(said, "\n"))
+			case strings.HasPrefix(line, "up="):
+				for _, c := range strings.Fields(out) {
+					if !slices.Contains(back, c) {
+						return strings.Join(append(said, otherRuns+c), "\n"), nil
+					}
+				}
 			}
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kopandante/boks/internal/cert"
 	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/proxy"
 	"github.com/kopandante/boks/internal/release"
@@ -850,7 +851,7 @@ func TestRollbackServesTheRoutesOfTheRelease(t *testing.T) {
 				f.fail[cp] = errors.New("Could not find the file in container boks-proxy")
 			}
 			if c.pair != "" {
-				f.fail["docker run --rm -i --network none -v boks-certs:/certs:ro --entrypoint caddy"] = errors.New(c.pair)
+				f.fail["docker run --rm -i --pull never --network none -v boks-certs:/certs:ro --entrypoint caddy"] = errors.New(c.pair)
 			}
 			if c.held != "" {
 				f.out[cp] = c.held
@@ -973,5 +974,18 @@ func TestRollbackWithoutAProxyDoesNotAdviseACertificate(t *testing.T) {
 	_, err := CheckRollback(context.Background(), f, parse(t, "app: demo\nimage: ghcr.io/x/y\nservers: [lab]\n"), "")
 	if err == nil || strings.Contains(err.Error(), "cert issue") || !strings.Contains(err.Error(), "boks proxy boot") {
 		t.Errorf("got %v", err)
+	}
+}
+
+// The pair is asked of the image the proxy runs, by its id and never fetched: its tag may have moved, or be
+// gone from the server with the registry down.
+func TestTheCertificateIsAskedOfTheProxysOwnImage(t *testing.T) {
+	f := newFake()
+	f.out[proxyImage], f.out[proxyImageID] = "ghcr.io/x/caddy:tag", "sha256:running"
+	if err := cert.CheckPair(context.Background(), f, &config.Cert{Domains: []string{"*.example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	if at := f.callAt("docker run --rm"); at < 0 || !strings.Contains(f.calls[at], " --pull never ") || !strings.Contains(f.calls[at], " caddy sha256:running validate ") {
+		t.Errorf("got %v", f.calls)
 	}
 }

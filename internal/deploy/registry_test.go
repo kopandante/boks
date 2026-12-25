@@ -402,3 +402,31 @@ func runScript(t *testing.T, shell string, c scriptCase) {
 		}
 	}
 }
+
+// A signal that lands after the login has started and before the script has written down its pid still ends
+// that login: it must not write the token once the logout is done.
+func TestASignalRightAfterTheLoginStarts(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"flock": "exit 0",
+		"docker": `case "$1" in login) echo $$ > pid; sleep 1 >/dev/null 2>&1; echo '"registry.depot.dev":' > config.json;;
+logout) echo '{}' > config.json;; esac`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l := &Login{Registry: &config.Registry{Host: "registry.depot.dev", User: "x-token", TokenEnv: "T"}, Token: depotToken}
+	script := loginPull(l, "registry.depot.dev/p:v1")
+	cut := strings.Replace(script, "& login=$!", "& while [ ! -s pid ]; do :; done; kill -TERM $$; login=$!", 1)
+	if cut == script {
+		t.Fatal("the login is not started where this test cuts")
+	}
+	cmd := exec.Command("sh", "-c", cut)
+	cmd.Dir, cmd.Env = dir, []string{"PATH=" + dir + ":/usr/bin:/bin", "DOCKER_CONFIG=" + dir}
+	_ = cmd.Run()
+	time.Sleep(1500 * time.Millisecond) // a login left alone would have written it by now
+	if b, _ := os.ReadFile(filepath.Join(dir, "config.json")); strings.Contains(string(b), "registry.depot.dev") {
+		t.Errorf("the token is left: %s", b)
+	}
+}

@@ -158,7 +158,8 @@ func loginPull(l *Login, ref string) string {
 		// docker logout exits 0 even when it could not write the config back (a disk the pull filled),
 		// so the config is asked too: the host must be gone from it.
 		// A login under way is ended first, and waited for: it could write the token after the logout.
-		"logout() { st=$?; [ -z \"$login\" ] || { kill \"$login\"; wait \"$login\"; } 2>/dev/null; rm -f \"$said\"; [ -z \"$pull\" ] || kill \"$pull\" 2>/dev/null; [ -z \"$watch\" ] || kill \"$watch\" 2>/dev/null\n" +
+		// $! is that login from the moment it starts, before the script has written it down.
+		"logout() { st=$?; [ -n \"$login\" ] || login=$!; [ \"${login:-done}\" = done ] || { kill \"$login\"; wait \"$login\"; } 2>/dev/null; rm -f \"$said\"; [ -z \"$pull\" ] || kill \"$pull\" 2>/dev/null; [ -z \"$watch\" ] || kill \"$watch\" 2>/dev/null\n" +
 		"  docker logout " + host + " >/dev/null 2>&1 && ! grep -qF " + remote.Quote(`"`+l.Host+`":`) +
 		" \"$conf/config.json\" 2>/dev/null && return; echo " +
 		remote.Quote("boks: docker logout "+l.Host+" failed, so the token may be left in the docker config of this "+
@@ -172,7 +173,7 @@ func loginPull(l *Login, ref string) string {
 		"docker login " + host + " -u " + remote.Quote(l.User) + " --password-stdin <&3 3<&- 2>\"$said\" >/dev/null & login=$!\n" +
 		"exec 3<&-\n" +
 		"wait \"$login\" || { cat \"$said\" >&2; echo " + remote.Quote(loginRefused) + " >&2; exit 1; }\n" +
-		"login=\n" +
+		"login=done\n" +
 		"docker pull " + remote.Quote(ref) + " </dev/null >/dev/null & pull=$!\n" +
 		// A subshell takes SIGPIPE back to its default, which would end the watcher and leave the pull;
 		// ignored, the failed write is an error the watcher acts on.
