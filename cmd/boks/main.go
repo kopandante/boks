@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/kopandante/boks/internal/cert"
+	"github.com/kopandante/boks/internal/ci"
 	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/deploy"
 	"github.com/kopandante/boks/internal/proxy"
@@ -57,6 +59,9 @@ const usage = `usage: boks [-f boks.yml] <command>
                    which; a fingerprint's ban and the policy's deny stay (proxy of ban13 or later)
   unlock           clear a stale deploy lock, and the server's admission lock if this app or a
                    proxy boot left it
+  ci <ci.yml>      (on a machine that runs CI jobs) hold a runner scale set for each repository and label
+                   the file lists and start a container for each job GitHub asks for; nothing runs
+                   while there is no job. With check before the file, only check the file
   cert issue       obtain the DNS-01 certificate now, install it, reload the routes
   cert renew       same, but lego skips the run unless the certificate is due (safe in a cron)
   cert status      subject and expiry of the certificate each server currently serves
@@ -130,6 +135,14 @@ func run(args []string, out, errw io.Writer) int {
 		}
 		return 0
 	}
+	// This machine's CI dispatcher (#212): it has its own config and reaches docker here, not over ssh.
+	if fs.Arg(0) == "ci" {
+		if err := ciCmd(fs.Args()[1:], errw); err != nil {
+			fmt.Fprintln(errw, "error:", err)
+			return 1
+		}
+		return 0
+	}
 	if m, err := remote.NewMux(socketRoot); err != nil {
 		fmt.Fprintf(errw, "warning: %v; every remote call opens its own connection\n", err)
 	} else {
@@ -154,6 +167,24 @@ func run(args []string, out, errw io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+// ciCmd serves until it is told to stop; the jobs that run then are adopted by the next one.
+func ciCmd(args []string, errw io.Writer) error {
+	check := len(args) == 2 && args[0] == "check"
+	if check {
+		args = args[1:]
+	}
+	if len(args) != 1 {
+		return errors.New("ci needs exactly one <ci.yml>, or check <ci.yml>")
+	}
+	c, err := ci.Load(args[0])
+	if err != nil || check {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return ci.Run(ctx, c, slog.New(slog.NewTextHandler(errw, nil)))
 }
 
 type action func(ctx context.Context, r remote.Runner) error
