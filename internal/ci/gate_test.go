@@ -1,6 +1,7 @@
 package ci
 
 import (
+	"context"
 	"slices"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/actions/scaleset"
+	"github.com/actions/scaleset/listener"
 )
 
 func TestGateOrder(t *testing.T) {
@@ -42,7 +44,9 @@ func TestGateGivesUpAndHoldsOver(t *testing.T) {
 	up := g.hold(1)
 	second := g.hold(1) // adopted: it runs, room or not
 	quits, next := g.enter(1, false), g.enter(1, false)
-	g.leave(quits)
+	if !g.quit(quits) {
+		t.Error("a waiting one could not give up")
+	}
 	select {
 	case <-quits.gone:
 	default:
@@ -53,10 +57,18 @@ func TestGateGivesUpAndHoldsOver(t *testing.T) {
 		t.Error("over the limit")
 	}
 	g.leave(second)
+	if g.quit(next) {
+		t.Error("gave up a place it already had")
+	}
 	if !next.granted || g.used != 1 {
 		t.Errorf("next %v used %d", next.granted, g.used)
 	}
 }
+
+// taker is a session that gets every job it asks for.
+type taker struct{ listener.Client }
+
+func (taker) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) { return ids, nil }
 
 // up is how many of the sets' job containers run.
 func (h *host) up() (n int) {
@@ -152,7 +164,11 @@ func TestExpressDoesNotWaitAndHeavyDoes(t *testing.T) {
 		if h.up() != 0 {
 			t.Fatal("no room, but it runs")
 		}
-		w.hurry = 1 // what scale counts from JobAvailable
+		// The message that offers a job does not count it yet; the next one does.
+		offer := stats(1)
+		offer.JobAvailableMessages = []*scaleset.JobAvailable{{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 7, EventName: "issue_comment"}}}
+		w.scale(t.Context(), taker{}, offer)
+		synctest.Wait()
 		w.scale(t.Context(), nil, stats(2))
 		synctest.Wait()
 		if h.up() != 1 || len(w.names()) != 2 {
@@ -166,7 +182,7 @@ func TestExpressDoesNotWaitAndHeavyDoes(t *testing.T) {
 		}
 		start := func(event string) {
 			m := stats(2)
-			m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: first, JobMessageBase: scaleset.JobMessageBase{EventName: event}}}
+			m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: first, JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 3, EventName: event}}}
 			w.scale(t.Context(), nil, m)
 			synctest.Wait()
 		}
@@ -175,8 +191,8 @@ func TestExpressDoesNotWaitAndHeavyDoes(t *testing.T) {
 		if w.gate.used != 2 || h.up() != 2 {
 			t.Errorf("used %d up %d", w.gate.used, h.up())
 		}
-		if w.hurry != 1 {
-			t.Errorf("hurry %d", w.hurry)
+		if len(w.hurry) != 1 {
+			t.Errorf("hurry %v", w.hurry)
 		}
 		w.note(stats(0))
 		h.endAll()
@@ -192,14 +208,14 @@ func TestExpressThatHadRoomLetsNobodyPast(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHost()
 		w, _ := newWorker(h, Role{Image: "job", Weight: 1, Max: 4})
-		w.gate, w.express, w.hurry = &gate{slots: 1}, []string{"issue_comment"}, 1
+		w.gate, w.express, w.hurry = &gate{slots: 1}, []string{"issue_comment"}, map[int64]time.Time{7: time.Now()}
 		w.scale(t.Context(), nil, stats(1))
 		synctest.Wait()
 		m := stats(1)
-		m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: w.names()[0], JobMessageBase: scaleset.JobMessageBase{EventName: "issue_comment"}}}
+		m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: w.names()[0], JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: 7, EventName: "issue_comment"}}}
 		w.scale(t.Context(), nil, m)
-		if w.gate.used != 0 || w.hurry != 0 {
-			t.Errorf("used %d hurry %d", w.gate.used, w.hurry)
+		if w.gate.used != 0 || len(w.hurry) != 0 {
+			t.Errorf("used %d hurry %v", w.gate.used, w.hurry)
 		}
 		w.scale(t.Context(), nil, stats(3))
 		synctest.Wait()

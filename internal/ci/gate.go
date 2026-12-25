@@ -72,16 +72,27 @@ func (g *gate) pump() {
 	}
 }
 
-// leave gives the place back, or gives up waiting for one.
+// quit takes a runner out of the queue. It is false when the runner has been let in already.
+func (g *gate) quit(t *ticket) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	i := slices.Index(g.queue, t)
+	if i < 0 {
+		return false
+	}
+	g.queue = slices.Delete(g.queue, i, i+1)
+	close(t.gone)
+	g.pump()
+	return true
+}
+
+// leave gives back the place of a runner that was let in.
 func (g *gate) leave(t *ticket) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if t.granted {
 		g.used -= t.weight
 		t.weight = 0
-	} else if i := slices.Index(g.queue, t); i >= 0 {
-		g.queue = slices.Delete(g.queue, i, i+1)
-		close(t.gone)
 	}
 	g.pump()
 }

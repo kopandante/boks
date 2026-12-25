@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os/exec"
 	"slices"
 	"sort"
@@ -47,8 +48,8 @@ type worker struct {
 	hub     hub
 	runners map[string]*runner
 	desired int
-	// hurry is how many express jobs came and have not started yet.
-	hurry int
+	// hurry are the express jobs that came and have not started yet, by request, and when they came.
+	hurry map[int64]time.Time
 	wg    sync.WaitGroup
 }
 
@@ -65,6 +66,9 @@ type runner struct {
 }
 
 func (w *worker) max() int { return max(w.role.Max, 1) }
+
+// hurryFor is how long an express job may take to start before its message is held to be lost.
+const hurryFor = 10 * time.Minute
 
 // decide compares what GitHub asks for with what is up: how many runners to start and which to try to take away.
 func decide(desired, limit int, runners map[string]*runner, now time.Time) (start int, spare []string) {
@@ -94,18 +98,22 @@ func decide(desired, limit int, runners map[string]*runner, now time.Time) (star
 func (w *worker) scale(ctx context.Context, session listener.Client, m *scaleset.RunnerScaleSetMessage) error {
 	if m != nil {
 		if len(m.JobAvailableMessages) > 0 {
-			ids, hurry := make([]int64, 0, len(m.JobAvailableMessages)), 0
+			ids := make([]int64, 0, len(m.JobAvailableMessages))
 			for _, j := range m.JobAvailableMessages {
 				ids = append(ids, j.RunnerRequestID)
-				if slices.Contains(w.express, j.EventName) {
-					hurry++
-				}
 			}
 			if _, err := session.AcquireJobs(ctx, ids); err != nil {
 				return fmt.Errorf("acquire jobs: %w", err)
 			}
 			w.mu.Lock()
-			w.hurry += hurry
+			if w.hurry == nil {
+				w.hurry = map[int64]time.Time{}
+			}
+			for _, j := range m.JobAvailableMessages {
+				if slices.Contains(w.express, j.EventName) {
+					w.hurry[j.RunnerRequestID] = time.Now()
+				}
+			}
 			w.mu.Unlock()
 		}
 		w.note(m)
@@ -127,17 +135,14 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 				w.gate.weigh(r.ticket, w.role.Weight)
 			}
 		}
-		if slices.Contains(w.express, j.EventName) {
-			w.hurry--
-		}
+		delete(w.hurry, j.RunnerRequestID)
 		w.log.Info("job started", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID)
 	}
 	for _, j := range m.JobCompletedMessages {
 		if r := w.runners[j.RunnerName]; r != nil {
 			r.done = time.Now()
-		} else if j.RunnerName == "" && slices.Contains(w.express, j.EventName) { // cancelled before it started
-			w.hurry--
 		}
+		delete(w.hurry, j.RunnerRequestID) // cancelled before it started
 		w.log.Info("job completed", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID, "result", j.Result)
 	}
 	if m.Statistics != nil {
@@ -170,7 +175,9 @@ func (w *worker) reconcile(ctx context.Context) {
 				w.log.Info("no longer asked for", "runner", name, "waited", time.Since(asked).Round(time.Second).String())
 				return
 			case <-ctx.Done():
-				w.gate.leave(t)
+				if !w.gate.quit(t) {
+					w.gate.leave(t)
+				}
 				return
 			}
 			w.log.Info("launch", "runner", name, "waited", time.Since(asked).Round(time.Second).String())
@@ -220,17 +227,19 @@ func (w *worker) settle() {
 		}
 	}
 	// A missed message must not let every later job past the queue.
-	w.hurry = max(min(w.hurry, w.desired), 0)
+	maps.DeleteFunc(w.hurry, func(_ int64, came time.Time) bool { return time.Since(came) > hurryFor })
 	// The longest waiting last: the newest are the ones to go.
 	sort.Slice(waiting, func(i, j int) bool { return w.runners[waiting[i]].since.After(w.runners[waiting[j]].since) })
 	for _, name := range waiting {
 		t := w.runners[name].ticket
 		switch {
 		case alive > w.desired:
-			alive--
-			delete(w.runners, name)
-			w.gate.leave(t)
-		case w.hurry > free:
+			// The end of another set's job may have let it in since: then it is on its way up, and decide sees to it.
+			if w.gate.quit(t) {
+				alive--
+				delete(w.runners, name)
+			}
+		case len(w.hurry) > free:
 			free++
 			w.gate.weigh(t, 0)
 		}
