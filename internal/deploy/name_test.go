@@ -200,7 +200,7 @@ esac
 		calls          []string
 	}{
 		{name: "the same address", ip: "10.0.0.5", next: "10.0.0.5", aliases: demo, calls: []string{off, named}},
-		{name: "a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", aliases: demo, out: "moved", calls: []string{off, named, off, bare, restart}},
+		{name: "a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", aliases: demo, out: "moved", calls: []string{off, named, off, bare, "sleep 2", restart}},
 		{name: "the name dropped", ip: "10.0.0.5", next: "10.0.0.5", calls: []string{off, bare}},
 		{name: "the name dropped, a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", out: "moved", calls: []string{off, bare}},
 		{name: "not running", aliases: demo, out: "off"},
@@ -208,7 +208,7 @@ esac
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			for f, body := range map[string]string{"docker": docker, "ip": c.ip, "process": c.ip, "next": c.next, "calls": ""} {
+			for f, body := range map[string]string{"docker": docker, "sleep": "#!/bin/sh\necho \"sleep $*\" >> calls\n", "ip": c.ip, "process": c.ip, "next": c.next, "calls": ""} {
 				if err := os.WriteFile(filepath.Join(dir, f), []byte(body), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -228,7 +228,7 @@ esac
 			b, _ := os.ReadFile(filepath.Join(dir, "calls"))
 			var calls []string
 			for _, l := range strings.Split(string(b), "\n") {
-				if strings.HasPrefix(l, "network ") || strings.HasPrefix(l, "restart ") {
+				if strings.HasPrefix(l, "network ") || strings.HasPrefix(l, "restart ") || strings.HasPrefix(l, "sleep ") {
 					calls = append(calls, l)
 				}
 			}

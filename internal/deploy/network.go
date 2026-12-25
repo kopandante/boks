@@ -350,7 +350,9 @@ func rejoin(ctx context.Context, r remote.Runner, n config.Network, c string) (s
 // the container off its network. Connections open through the network outlive the third of a second it
 // takes, if the address stays the same; otherwise they hang, those the container opened itself for a
 // quarter of an hour. The restart is part of the command, so no container leaves it with aliases to come
-// and a process older than its address. Docker gives the lowest free address, which
+// and a process older than its address; the two seconds before it are for those who were given the new
+// address with the name, a moment before it was taken off: a connection lost in between is tried again
+// after one. Docker gives the lowest free address, which
 // is the same one unless a lower one was freed since. It cannot be asked for the address: docker 26.1
 // refuses that on a network made without a subnet, as boks's are.
 func rejoinScript(n config.Network, c string) string {
@@ -361,7 +363,7 @@ func rejoinScript(n config.Network, c string) string {
 		for _, alias := range n.Aliases {
 			args = append(args, "--alias", alias)
 		}
-		connect, unname = remote.Shell(append(args, n.Name, c)...), leave+" && "+bare+" && "+remote.Shell("docker", "restart", c)+" >/dev/null || exit 1\n"
+		connect, unname = remote.Shell(append(args, n.Name, c)...), leave+" && "+bare+" && sleep 2 && "+remote.Shell("docker", "restart", c)+" >/dev/null || exit 1\n"
 	}
 	return remote.Unstoppable +
 		"at() { " + remote.Shell("docker", "inspect", "--format",
