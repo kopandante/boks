@@ -167,8 +167,37 @@ func TestACopyWhoseAddressChangedIsCheckedAgain(t *testing.T) {
 			}
 		}
 	}
-	if want := []string{probe, take, probe, take, reloadVia}; !slices.Equal(got, want) {
+	if want := []string{probe, take, probe, take, probe, reloadVia}; !slices.Equal(got, want) {
 		t.Errorf("steps:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// An app that exits when it cannot reach its database does so while its copy is off the network, and comes
+// back under the same address. The routes wait until it answers again, and never move when it does not.
+func TestACopyThatDiedWhileItWasNamedGetsNoRoutes(t *testing.T) {
+	for name, comesBack := range map[string]bool{"comes back": true, "stays down": false} {
+		f, take := routedFake(t), rejoinCall(newCopy, "demo")
+		asked := 0
+		f.onRun = func(cmd string) {
+			switch {
+			case cmd == take:
+				f.out[probe] = "\nboks-probe 502 0"
+			case strings.HasPrefix(cmd, probe) && f.has(take):
+				if asked++; comesBack && asked == 3 {
+					f.out[probe] = "\nboks-probe 200 0"
+				}
+			}
+		}
+		err := Run(context.Background(), f, io.Discard, parse(t, onePort+"deploy_timeout: 100ms\n"), "v2", quick())
+		if comesBack {
+			if at := f.callAt(reloadVia); err != nil || asked != 3 || at < f.lastAt(probe) {
+				t.Errorf("%s: want the routes after the probe that passed: err %v, asked %d, reload %d, probe %d", name, err, asked, at, f.lastAt(probe))
+			}
+			continue
+		}
+		if err == nil || f.has(reloadVia) || !f.has("docker rm -f -v "+newCopy) || f.has("docker stop demo-v1-1") {
+			t.Errorf("%s: want no route moved, the new copy gone and the old one untouched: err %v, %v", name, err, f.calls)
+		}
 	}
 }
 

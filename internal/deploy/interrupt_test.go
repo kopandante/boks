@@ -42,7 +42,10 @@ type simServer struct {
 	single bool
 	// neighbours are the addresses other containers hold on the app's network.
 	neighbours []int
-	broken     []string // what was wrong at some moment of the run
+	// fragile is an app that exits when it cannot reach its database, as while it is off its network;
+	// docker starts it again.
+	fragile bool
+	broken  []string // what was wrong at some moment of the run
 }
 
 type simBox struct {
@@ -103,7 +106,7 @@ func (s *simServer) names() (bad []string) {
 			if b.addr != b.born {
 				bad = append(bad, fmt.Sprintf("the name leads to %s, whose process started on address %d and is on %d", n, b.born, b.addr))
 			}
-			if !s.single && !b.healthy {
+			if !s.single && !b.healthy && !s.fragile {
 				bad = append(bad, "the name leads to "+n+", which has not passed its health check")
 			}
 		}
@@ -146,6 +149,9 @@ func (s *simServer) step(ctx context.Context, cmd string, act func() (string, er
 	out, err := act()
 	if up := s.runningCopies(); s.single && len(up) > 1 {
 		s.broken = append(s.broken, fmt.Sprintf("two copies at once after %q: %v", cmd, up))
+	}
+	if to := s.served(); s.boxes[to] != nil && !s.boxes[to].healthy {
+		s.broken = append(s.broken, fmt.Sprintf("the proxy sends to %s, which has not passed its health check since it started, after %q", to, cmd))
 	}
 	if to := s.served(); !s.single && to != "" && (s.boxes[to] == nil || !s.boxes[to].running) {
 		s.broken = append(s.broken, fmt.Sprintf("the proxy sends to %s, which is not running, after %q", to, cmd))
@@ -196,8 +202,11 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 		}
 		b.addr = 0
 		if b.addr = s.address(); b.addr != b.born {
-			b.born, b.healthy = b.addr, false
+			b.born, b.healthy, s.asked = b.addr, false, 0
 			return "moved", nil
+		}
+		if s.fragile {
+			b.healthy, s.asked = false, 0
 		}
 		b.named = slices.Contains(names, s.app)
 		return "", nil
@@ -344,9 +353,10 @@ func TestAnInterruptAtEveryStepOfADeployLeavesTheSiteServed(t *testing.T) {
 	for _, c := range []struct {
 		name, yaml     string
 		routed, single bool
-		uses           bool
+		uses, fragile  bool
 	}{
 		{name: "overlap", yaml: onePort, routed: true},
+		{name: "overlap, exits without its database", yaml: onePort, routed: true, fragile: true},
 		{name: "stop-first", yaml: stopFirst, routed: true, single: true},
 		{name: "worker", yaml: worker, single: true},
 		{name: "worker with uses", yaml: worker + "uses: [db]\n", single: true, uses: true},
@@ -355,7 +365,7 @@ func TestAnInterruptAtEveryStepOfADeployLeavesTheSiteServed(t *testing.T) {
 			back, forward := 0, 0
 			for at := 1; ; at++ {
 				s := newSim(t, "demo", c.routed)
-				s.single, s.at = c.single, at
+				s.single, s.at, s.fragile = c.single, at, c.fragile
 				if c.uses {
 					s.fake.out[netOwnerQuery("boks-db")] = `{"boks.app":"db"}`
 					s.fake.out[boxes] = `{"id":"0123456789abcdef","name":"/db-1","hostname":"db","labels":{"boks.app":"db"},` +

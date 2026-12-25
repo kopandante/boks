@@ -430,6 +430,7 @@ func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 		err = joinProxy(ctx, r, log, cfg)
 	}
 	adm.release(ctx)
+	// A copy is waited for here, with the lock free for other apps; switchRoutes asks it once more.
 	if err == nil {
 		err = awaitReady(ctx, r, log, cfg, name, o.Poll)
 	}
@@ -499,9 +500,7 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	}
 	if err == nil {
 		if routed {
-			if err = awaitReady(ctx, r, log, cfg, name, o.Poll); err == nil {
-				touched, err = switchRoutes(ctx, r, log, cfg, name, o, adm)
-			}
+			touched, err = switchRoutes(ctx, r, log, cfg, name, o, adm)
 		} else {
 			err = waitHealthy(ctx, r, log, cfg, name, o.Poll)
 		}
@@ -1663,8 +1662,11 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 	}
 }
 
-// switchRoutes moves every route of the app to container name with one reload of the proxy, under
-// the server's admission lock — adm when the caller holds it. It reports whether the proxy may now run
+// switchRoutes waits for container name to pass its health checks and moves every route of the app to it
+// with one reload of the proxy, under the server's admission lock — adm when the caller holds it. The
+// check is here, the last thing before the routes and under the lock, so that nothing done to the copy
+// after an earlier one, nor the wait for the lock, comes between it and the visitors: a copy that lost its
+// database while it was taken off its network to be named may have exited since (boks#237). It reports whether the proxy may now run
 // the new routes, which a failed reload does not rule out. A reload re-reads every certificate file,
 // so it is recorded as a load of this app's certificate.
 //
@@ -1674,6 +1676,9 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 func switchRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, o Options, adm *admission) (bool, error) {
 	touched := false
 	err := underAdmission(ctx, r, log, cfg.App, o, adm, func() error {
+		if err := awaitReady(ctx, r, log, cfg, name, o.Poll); err != nil {
+			return err
+		}
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}

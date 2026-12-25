@@ -466,8 +466,10 @@ func TestRunHappyPath(t *testing.T) {
 		probe + "http://demo-v2-1700000000:3000/up" + probeEnd,
 		// Healthy, it takes the app's name.
 		rejoinCall("demo-v2-1700000000", "demo"),
-		// One reload moves every route, under the lock again: the config is every app's.
+		// One reload moves every route, under the lock again: the config is every app's. The copy is asked
+		// once more right before it, whatever was done to it since.
 		admitTake("demo"),
+		probe + "http://demo-v2-1700000000:3000/up" + probeEnd,
 		fragsRead,
 		// The gate's host rule asked again under the lock, then the policy the config is assembled with.
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
@@ -1320,7 +1322,8 @@ func TestAnUnhealthyCopyGetsNoRoute(t *testing.T) {
 }
 
 // Each port is checked where kamal-proxy checked it: its health_port when set, its path or /up, by the
-// name the route will dial; a port that answered is not asked again while another one is waited for.
+// name the route will dial; a port that answered is not asked again while another one is waited for, only
+// once more right before the routes.
 func TestTheHealthCheckOfEveryPortComesFirst(t *testing.T) {
 	f := routedFake(t)
 	const ready = probe + "http://" + newCopy + ":3002/ready"
@@ -1338,11 +1341,11 @@ func TestTheHealthCheckOfEveryPortComesFirst(t *testing.T) {
 	if err := Run(context.Background(), f, io.Discard, cfg, "v2", quick()); err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(strings.Join(f.calls, "\n"), probe+"http://"+newCopy+":3000/up"); n != 4 {
-		t.Errorf("web (3000/up) three times, actions (health_port 3000) once: %d probes %v", n, f.calls)
+	if n := strings.Count(strings.Join(f.calls, "\n"), probe+"http://"+newCopy+":3000/up"); n != 6 {
+		t.Errorf("web (3000/up) three times, actions (health_port 3000) once, and each before the routes: %d probes %v", n, f.calls)
 	}
-	if n := strings.Count(strings.Join(f.calls, "\n"), ready); n != 1 {
-		t.Errorf("admin answered at once and is not asked again: %d probes %v", n, f.calls)
+	if n := strings.Count(strings.Join(f.calls, "\n"), ready); n != 2 {
+		t.Errorf("admin answered at once and is asked again only before the routes: %d probes %v", n, f.calls)
 	}
 	if last, reload := f.lastAt(probe), f.at(reloadVia); reload < last {
 		t.Errorf("the routes move once every port answers: %v", f.calls)
