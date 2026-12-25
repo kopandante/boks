@@ -59,6 +59,8 @@ type runner struct {
 	since time.Time
 	up    bool
 	busy  bool
+	// adopted is one an earlier dispatcher started: whether it has a job is not known, GitHub does not tell it again.
+	adopted bool
 	// ticket is its place in the queue of the machine.
 	ticket *ticket
 	// done is when GitHub reported the end of its job or forgot it. It takes no other job, and its container is on
@@ -264,11 +266,12 @@ func (w *worker) drop() {
 	}
 }
 
-// pass lets a runner past the queue for every express job that no free runner is there for.
+// pass lets a runner past the queue for every express job that no free runner is there for. An adopted one is not held to
+// be free: it most likely has a job, and the express one would wait for it to end.
 func (w *worker) pass() {
 	waiting, free := w.waiting(), 0
 	for _, r := range w.runners {
-		if r.done.IsZero() && !r.busy {
+		if r.done.IsZero() && !r.busy && !r.adopted {
 			free++
 		}
 	}
@@ -426,7 +429,7 @@ func (w *worker) forget(ctx context.Context, name string) {
 // adopt takes over a job an earlier dispatcher started. One whose container never started is cleared up.
 func (w *worker) adopt(ctx context.Context, name string) {
 	w.mu.Lock()
-	w.runners[name] = &runner{since: time.Now(), up: true, ticket: w.gate.hold(w.role.Weight)}
+	w.runners[name] = &runner{since: time.Now(), up: true, adopted: true, ticket: w.gate.hold(w.role.Weight)}
 	w.mu.Unlock()
 	w.log.Info("adopted", "runner", name)
 	w.wg.Go(func() { w.watch(ctx, name) })
