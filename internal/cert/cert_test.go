@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/kopandante/boks/internal/config"
+	"github.com/kopandante/boks/internal/remote"
 )
 
 type fake struct {
@@ -510,5 +511,43 @@ func TestInstalledReportsWhatADeployWouldFind(t *testing.T) {
 	}
 	if !Installed(ctx, f, cfg) {
 		t.Error("installed certificate must be visible to a deploy")
+	}
+}
+
+// The script itself, against a docker whose `cp` gives a tar of a file or fails as docker does: the
+// certificate comes back, a missing file or key is an error, and the key is never printed.
+func TestStoredNeedsTheCertificateAndItsKey(t *testing.T) {
+	bin, vol := t.TempDir(), t.TempDir()
+	stub := "#!/bin/sh\n[ \"$1\" = cp ] && [ \"$3\" = - ] || exit 9\nf=${2#boks-proxy:/certs/boks/}\n" +
+		"[ -f \"" + vol + "/$f\" ] || { echo \"Could not find the file $f\" >&2; exit 1; }\nexec tar -C \"" + vol + "\" -cf - \"$f\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	crt, key := newPair(t)
+	c := &config.Cert{Domains: []string{"*.example.com"}}
+	put := func(name string, body []byte) {
+		if err := os.WriteFile(filepath.Join(vol, name), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Stored(context.Background(), remote.Local{Dir: vol}, c); err == nil || !strings.Contains(err.Error(), "Could not find the file _.example.com.crt") {
+		t.Errorf("no certificate: %v", err)
+	}
+	put("_.example.com.crt", crt)
+	if _, err := Stored(context.Background(), remote.Local{Dir: vol}, c); err == nil || !strings.Contains(err.Error(), "no private key at /certs/boks/_.example.com.key") {
+		t.Errorf("no key: %v", err)
+	}
+	put("_.example.com.key", nil)
+	if _, err := Stored(context.Background(), remote.Local{Dir: vol}, c); err == nil || !strings.Contains(err.Error(), "no private key") {
+		t.Errorf("an empty key: %v", err)
+	}
+	put("_.example.com.key", key)
+	if got, err := Stored(context.Background(), remote.Local{Dir: vol}, c); err != nil || got == nil {
+		t.Errorf("want the certificate: %v", err)
+	}
+	put("_.example.com.crt", []byte("junk"))
+	if _, err := Stored(context.Background(), remote.Local{Dir: vol}, c); err == nil || strings.Contains(err.Error(), "PRIVATE") {
+		t.Errorf("want junk refused, the key unsaid: %v", err)
 	}
 }

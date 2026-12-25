@@ -1862,7 +1862,7 @@ func TestDeployRecordsWhatItRan(t *testing.T) {
 	if snap.Version != release.WrittenVersion(snap) || snap.ID != "demo-v2-1700000000" || snap.App != "demo" ||
 		snap.Image != "ghcr.io/x/y" || snap.Digest != "sha256:abc" || snap.Tag != "v2" ||
 		!reflect.DeepEqual(snap.Ports, cfg.Ports) || !reflect.DeepEqual(snap.Volumes, cfg.Volumes) ||
-		!reflect.DeepEqual(snap.Networks, []config.Network{{Name: "boks-demo", Aliases: []string{"demo"}}}) || snap.Network != "" || !snap.TLS || !snap.CreatedAt.Equal(time.Unix(1700000000, 0)) ||
+		!reflect.DeepEqual(snap.Networks, []config.Network{{Name: "boks-demo", Aliases: []string{"demo"}}}) || snap.Network != "" || snap.TLS == nil || !*snap.TLS || !snap.CreatedAt.Equal(time.Unix(1700000000, 0)) ||
 		snap.EnvPath != ".boks/demo/demo-v2-1700000000.env" {
 		t.Errorf("snapshot does not describe the release: %+v", snap)
 	}
