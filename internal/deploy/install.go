@@ -591,7 +591,7 @@ func Install(ctx context.Context, r remote.Runner, fresh func() remote.Runner, l
 	if _, err := nr.Run(ctx, "docker", "info", "--format", "{{.ServerVersion}}"); err != nil {
 		return fail(fmt.Errorf("docker does not answer %s without sudo in a new login: %w", f.user, err))
 	}
-	if err := proxy.Boot(ctx, nr, log, image); err != nil {
+	if err := proxy.Boot(ctx, nr, log, image, false); err != nil {
 		return fail(err)
 	}
 	// The firewall step of `boks server apply`, so a fresh server is ready for an app that calls its own
