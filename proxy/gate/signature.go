@@ -29,6 +29,7 @@ package gate
 
 import (
 	"container/heap"
+	"container/list"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -305,8 +306,13 @@ func (h *Handler) banMatched(r *http.Request, a netip.Addr, s *Signature, now ti
 	default:
 		return
 	}
+	net := zap.Skip()
+	if k := pageKey(h.Name, a).addr; k.Is6() {
+		// All the ban closes: a neighbour refused by it is at another address of the /64 (boks#221).
+		net = zap.String("net", netip.PrefixFrom(k, 64).String())
+	}
 	h.logger.Info(msg, zap.String("group", h.Name), zap.String("signature", s.Name),
-		zap.String("ip", a.String()), zap.String("host", r.Host), zap.String("path", r.URL.Path),
+		zap.String("ip", a.String()), net, zap.String("host", r.Host), zap.String("path", r.URL.Path),
 		zap.String("user_agent", sample(r.UserAgent())), zap.String("until", until.UTC().Format(time.RFC3339)))
 }
 
@@ -314,7 +320,7 @@ func (h *Handler) banMatched(r *http.Request, a netip.Addr, s *Signature, now ti
 // every request, not on a ban alone: the last of a burst are told by whoever comes after it.
 func (h *Handler) tellEvicted(now time.Time) {
 	if n := h.banStore().untold(now); n > 0 {
-		h.logger.Error("too many addresses banned by signature: the bans nearest their end are lifted before it",
+		h.logger.Error("too many addresses banned by signature: the bans made longest ago are lifted before their end",
 			zap.Int64("evicted", n), zap.Int("max", maxBanned))
 	}
 }
@@ -355,8 +361,9 @@ type addrBans struct {
 	key    banKey
 	agents []agentBan
 	all    int64
-	end    int64 // when the last of them is over
-	at     int   // its place in the store's byEnd
+	end    int64         // when the last of them is over
+	at     int           // its place in the store's byEnd
+	made   *list.Element // its place in the store's made
 }
 
 // byEnd is a heap of the addresses, the one whose bans are over first at its root.
@@ -385,14 +392,18 @@ func (h *byEnd) Pop() any {
 
 // banStore is the clients banned by signature. No call walks it, however full it is: its mutex is also
 // every visitor's, on every site of the server (boks#216). The addresses are a heap by the end of their bans,
-// as the groups' signature_ban may differ (boks#218): a full store gives up one whose bans are over while
-// there is any, then the live one nearest its end — a bot let go that way is banned again by
-// its next match, while a new bot refused for want of room would go free on every request that does not.
+// as the groups' signature_ban may differ (boks#218), and a list by when each was last given one. A full store
+// gives up one whose bans are over while there is any, then the live one whose last ban was made longest ago —
+// a bot let go that way is banned again by its next match, while a new bot refused for want of room would go
+// free on every request that does not. By the ban's making, not by its end: a group of short bans among long
+// ones would have each new ban lift the one before it, and hold one bot at a time (boks#221). So a long ban
+// may go before a short one made after it; with one signature_ban for all, the two orders are the same.
 type banStore struct {
 	mu    sync.Mutex
 	seed  maphash.Seed // the hashes', drawn by the process: no client can write a User-Agent that has another's
 	of    map[banKey]*addrBans
 	order byEnd
+	made  *list.List // of *addrBans, the one whose last ban is the oldest first
 	max   int
 	// evicted is how many addresses lost a ban not yet over since reported, when that was last told. It is
 	// written under mu, and read without it by every request.
@@ -401,7 +412,7 @@ type banStore struct {
 }
 
 func newBanStore() *banStore {
-	return &banStore{seed: maphash.MakeSeed(), of: map[banKey]*addrBans{}, max: maxBanned}
+	return &banStore{seed: maphash.MakeSeed(), of: map[banKey]*addrBans{}, made: list.New(), max: maxBanned}
 }
 
 // banned says whether the client of a with User-Agent ua is banned in group at now.
@@ -435,23 +446,25 @@ func (s *banStore) ban(group string, a netip.Addr, ua string, until, now time.Ti
 	// Two whose bans are over go with each ban: more than a ban adds, so they do not pile up.
 	for range 2 {
 		if len(s.order) > 0 && s.order[0].end <= n {
-			s.dropFirst()
+			s.drop(s.order[0])
 		}
 	}
 	b := s.of[k]
 	if b == nil {
 		if len(s.of) >= s.max {
-			s.dropFirst()
+			s.drop(s.made.Front().Value.(*addrBans))
 			s.evicted.Add(1)
 		}
 		b = &addrBans{key: k, agents: []agentBan{{g, end}}, end: end}
 		s.of[k] = b
+		b.made = s.made.PushBack(b)
 		heap.Push(&s.order, b)
 		return banClient
 	}
 	if b.all > n {
 		return banKnown
 	}
+	s.made.MoveToBack(b.made)
 	if end > b.end {
 		b.end = end
 		heap.Fix(&s.order, b.at)
@@ -489,7 +502,9 @@ func (s *banStore) untold(now time.Time) int64 {
 	return s.evicted.Swap(0)
 }
 
-// dropFirst drops the address whose bans are over first.
-func (s *banStore) dropFirst() {
-	delete(s.of, heap.Pop(&s.order).(*addrBans).key)
+// drop drops the address of b with its bans.
+func (s *banStore) drop(b *addrBans) {
+	heap.Remove(&s.order, b.at)
+	s.made.Remove(b.made)
+	delete(s.of, b.key)
 }

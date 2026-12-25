@@ -63,9 +63,9 @@ func TestFullBanStoreBansAndDoesNotWalk(t *testing.T) {
 	}
 }
 
-// The ban nearest its end makes room in a full store, a renewed one is not it, and bans that are over go
-// before any live one.
-func TestBanStoreGivesUpTheNearestItsEnd(t *testing.T) {
+// The ban made longest ago makes room in a full store — with one term for all, the nearest its end — a
+// renewed one is not it, and bans that are over go before any live one.
+func TestBanStoreGivesUpTheOldest(t *testing.T) {
 	now := time.Now()
 	s := newBanStore()
 	s.max = 3
@@ -121,6 +121,47 @@ func TestBanStoreOfDifferentTerms(t *testing.T) {
 		if n := s.evicted.Load(); n != 0 {
 			t.Errorf("the long ban number %d: %d live bans given up", long, n)
 		}
+	}
+}
+
+// A store full of long bans keeps a group's short ones: the ban made longest ago makes room, not the one
+// nearest its end, which would be the short ban just made — each would lift the one before it (boks#221). At
+// the short ones' end they make room again, and no long ban goes for them.
+func TestFullBanStoreKeepsShortBans(t *testing.T) {
+	const size, short = 1000, 100
+	now := time.Now()
+	s := newBanStore()
+	s.max = size
+	for i := range size {
+		s.ban("long", v4(i), stormUA, now.Add(7*24*time.Hour), now)
+		now = now.Add(time.Millisecond)
+	}
+	for i := range short {
+		s.ban("short", v4(i), stormUA, now.Add(time.Minute), now)
+	}
+	held := func(group string, from, to int) (n int) {
+		for i := from; i < to; i++ {
+			if s.banned(group, v4(i), stormUA, now) {
+				n++
+			}
+		}
+		return n
+	}
+	if n := held("short", 0, short); n != short {
+		t.Errorf("%d of %d short bans held", n, short)
+	}
+	if first, rest := held("long", 0, short), held("long", short, size); first != 0 || rest != size-short {
+		t.Errorf("long bans held: %d of the %d oldest, %d of the %d others; want none and all", first, short, rest, size-short)
+	}
+	now = now.Add(time.Minute)
+	for i := range short {
+		s.ban("long", v4(size+i), stormUA, now.Add(7*24*time.Hour), now)
+	}
+	if n := s.evicted.Load(); n != short || held("long", short, size+short) != size {
+		t.Errorf("%d bans given up, want the first %d alone: the short ones were over", n, short)
+	}
+	if len(s.of) != size || len(s.order) != size || s.made.Len() != size {
+		t.Errorf("%d addresses, %d in the heap, %d in the list; want %d of each", len(s.of), len(s.order), s.made.Len(), size)
 	}
 }
 
@@ -217,6 +258,34 @@ func TestSignatureBanIPv6By64(t *testing.T) {
 	}
 	if len(h.bans.of) != 1 {
 		t.Errorf("one /64 kept as %d entries", len(h.bans.of))
+	}
+}
+
+// The journal names all a ban closes: an IPv6 address's /64, by which a neighbour's refusal is found, beside
+// the address that matched; an IPv4 address is alone in its ban (boks#221).
+func TestSignatureBanTellsTheWhole64(t *testing.T) {
+	now := time.Now()
+	h := signing(t, &now, scraperSig)
+	core, logs := observer.New(zap.InfoLevel)
+	h.logger = zap.New(core)
+	for _, c := range []struct {
+		ip  string
+		net any
+	}{{"2001:db8:1:2:aaaa::1", "2001:db8:1:2::/64"}, {"203.0.113.12", nil}} {
+		for i := range maxAgents + 1 {
+			r := browserClient(chromeUA+" "+strconv.Itoa(i), c.ip).request(h, "GET", "/api/x")
+			r.Header.Set("Accept-Encoding", scraperAE)
+			serve(t, h, r)
+		}
+		lines := logs.TakeAll()
+		if len(lines) != maxAgents+1 {
+			t.Fatalf("%s: %d lines, want %d", c.ip, len(lines), maxAgents+1)
+		}
+		for _, l := range lines {
+			if f := l.ContextMap(); f["ip"] != c.ip || f["net"] != c.net {
+				t.Errorf("%s: %s: ip %v, net %v, want net %v", c.ip, l.Message, f["ip"], f["net"], c.net)
+			}
+		}
 	}
 }
 

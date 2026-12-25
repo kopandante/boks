@@ -951,6 +951,38 @@ func TestAGatedAppsHostIsRefusedBeforeAnyChange(t *testing.T) {
 	}
 }
 
+// A group that names /api/health in gated closes it to visitors, not to the deploy (boks#110): boks asks the
+// new copy itself, by its container's name and port, past the proxy's routes and so past the gate, before
+// the routes move to it.
+func TestAGatedHealthPathStillPassesTheDeploysProbe(t *testing.T) {
+	f := routedFake(t)
+	b, err := json.Marshal(proxy.Policy{Revision: 1, Floor: 1,
+		Gate: json.RawMessage(`{"groups":[{"name":"demo","app":"demo","mode":"enforce","secret_env":"DEMO_SECRET","gated":["/api/health"]}]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.out[policyRead] = "present\n" + string(b)
+	f.out["sh -c if [ -f '.boks/_server/gate.secret' ]"] = "present\n" + `{"DEMO_SECRET":["` + strings.Repeat("s", 32) + `"]}`
+	direct := probe + "http://" + newCopy + ":3000/api/health" + probeEnd
+	f.out[probe] = "\nboks-probe 401 0" // any other address, the site's host through the gate among them
+	f.out[direct] = "\nboks-probe 200 0"
+	cfg := parse(t, strings.Replace(onePort, "health_path: /up", "health_path: /api/health", 1))
+	if err := Run(context.Background(), f, io.Discard, cfg, "v2", quick()); err != nil {
+		t.Fatal(err)
+	}
+	asked, moved := f.callAt(direct), f.callAt(reloadVia)
+	if asked < 0 || moved < asked {
+		t.Errorf("want the new copy asked directly (call %d) before the routes move (call %d): %v", asked, moved, f.calls)
+	}
+	gated := false
+	for _, u := range f.uploads {
+		gated = gated || strings.Contains(u, `"boks_gate"`) && strings.Contains(u, `/api/health`)
+	}
+	if !gated {
+		t.Error("the config applied has no gate that names /api/health: the test proves nothing")
+	}
+}
+
 // The legacy-volume refusal holds on the path without routes too.
 func TestRoutelessRefusesWhenDataStillSitsUnderTheOldVolumeName(t *testing.T) {
 	f := routelessFake("healthy")

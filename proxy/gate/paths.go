@@ -86,6 +86,13 @@ func underPrefix(p, prefix string) bool {
 	return strings.HasPrefix(p, prefix) || p == strings.TrimSuffix(prefix, "/")
 }
 
+// gatesHealth says whether the group's gated names the probe itself, as pakim's site keeps it closed
+// (boks#110). A wider prefix, /api/, does not: a group that has one keeps its probe open to the monitors that
+// ask it from outside. boks's own check at a deploy asks the container, not the proxy, and meets no gate.
+func (h *Handler) gatesHealth() bool {
+	return slices.ContainsFunc(h.Gated, func(g string) bool { return strings.TrimSuffix(g, "/") == healthPath })
+}
+
 // exempted says whether a request on p goes without a token. A gated prefix wins over every exemption.
 func (h *Handler) exempted(p, method string) bool {
 	if slices.ContainsFunc(h.Gated, func(g string) bool { return underPrefix(p, g) }) {
