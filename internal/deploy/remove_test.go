@@ -95,11 +95,14 @@ exec cp "$1" "$HOME/cron"
 	s.put(".boks/_proxy/caddy.json", string(conf))
 	s.caddy = string(conf)
 	for _, app := range []string{"demo", "demo-web"} {
-		d, id := ".boks/"+app+"/", app+"-v1-1"
+		d, id := ".boks/"+app+"/", app+"-v1-1700000001"
 		s.put(d+"releases/"+id+".json", `{"version":12,"id":"`+id+`","app":"`+app+`"}`)
 		s.put(d+id+".env", "SECRET=1\n")
+		s.put(d+app+"-v0-1690000000.env.tmp", "SECRET=0\n") // an upload cut before its rename
 		s.put(d+"files/"+id+"/app.conf", "x")
 		s.put(d+"jobs/"+id+"/tick.sh", "true")
+		s.put(d+"jobs/tick.log", "ran\n")
+		s.put(d+"jobs/tick.lock", "")
 		s.put(d+"current", id+"\n")
 		s.put(d+"serving", id+" "+id+"\n")
 		s.put(d+"boks-job", runner)
@@ -108,9 +111,26 @@ exec cp "$1" "$HOME/cron"
 		s.put(d+"crontab", rmCron(app))
 		s.put(".boks/_server/apps/"+app+"/env", "SECRET=1\n")
 	}
-	s.put(".boks/demo/pgdata/PG_VERSION", "18") // the operator's own
+	for _, f := range rmOperators {
+		s.put(f, "the operator's own")
+	}
 	s.put("cron", "0 1 * * * backup\n"+rmCron("demo-web")+rmCron("demo"))
 	return s
+}
+
+// rmOperators are the operator's own files among boks's: names that only resemble boks's, and a directory
+// where boks has a file.
+var rmOperators = []string{
+	".boks/demo/pgdata/PG_VERSION",
+	".boks/demo/demo-prod.env",
+	".boks/demo/demo-backup.env/dump.sql",
+	".boks/demo/demo-dir-1700000001.env/dump.sql",
+	".boks/demo/demo-v1-1700000001.env.bak",
+	".boks/demo/demo-web-1700000001",
+	".boks/demo/releases/notes.json",
+	".boks/demo/files/uploads/a.png",
+	".boks/demo/jobs/other.log",
+	".boks/_server/apps/demo/notes",
 }
 
 func rmCron(app string) string {
@@ -146,6 +166,12 @@ func (s *rmServer) Pipe(ctx context.Context, in []byte, args ...string) (string,
 	if now {
 		s.hit = strings.Join(args, " ")
 		s.dead = strings.HasPrefix(s.fault, "cut")
+		if s.fault == "cut half" { // the server went down in the middle of an rm
+			if args[0] == "rm" {
+				_, _ = s.act(ctx, in, args[:2+(len(args)-2)/2])
+			}
+			return "", errRmCut
+		}
 		if strings.HasSuffix(s.fault, "before") {
 			return "", errRmCut
 		}
@@ -307,8 +333,8 @@ func (s *rmServer) state() map[string]string {
 func (s *rmServer) checkRemoved(before map[string]string) []string {
 	bad := slices.Clone(s.broken)
 	after := s.state()
-	ours := regexp.MustCompile(`^(container demo-v|network boks-demo$|\.boks/_proxy/routes/demo\.json$|\.boks/_server/apps/demo/|` +
-		`\.boks/demo/(releases|files|jobs|current|serving|crontab|boks-job|demo-))`)
+	ours := regexp.MustCompile(`^(container demo-v|network boks-demo$|\.boks/_proxy/routes/demo\.json$|\.boks/_server/apps/demo/env$|` +
+		`\.boks/demo/(releases/demo-|files/demo-|jobs/demo-|jobs/tick\.|current$|serving$|crontab|boks-job$|demo-v[01]-[0-9]{10}\.env(\.tmp)?$))`)
 	changed := map[string]bool{"caddy": true, "cron": true, "container boks-proxy": true, ".boks/_proxy/caddy.json": true,
 		".boks/demo/journal.jsonl": true, ".boks/crontab.lock": true, ".boks/_proxy/caddy.next.json": true}
 	for k, v := range before {
@@ -358,7 +384,8 @@ func TestRemoveTakesTheAppAndNothingElse(t *testing.T) {
 	if want := "  docker volume rm '0a1b2c' 'demo-old' 'demo.data' 'demo.unused'\n"; strings.Count(log.String(), want) != 2 {
 		t.Errorf("want %q before the first change and at the end:\n%s", want, log.String())
 	}
-	if !strings.Contains(log.String(), "left in .boks/demo: images.jsonl, journal.jsonl, pgdata\n") {
+	if !strings.Contains(log.String(), "left in .boks/demo: .boks/_server/apps/demo/notes, demo-backup.env, demo-dir-1700000001.env, "+
+		"demo-prod.env, demo-v1-1700000001.env.bak, demo-web-1700000001, files/uploads, images.jsonl, jobs/other.log, journal.jsonl, pgdata, releases/notes.json\n") {
 		t.Errorf("what stays is not named:\n%s", log.String())
 	}
 	// Again: nothing to do, and nothing done.
@@ -377,7 +404,7 @@ func TestRemoveTakesTheAppAndNothingElse(t *testing.T) {
 // runs. The proxy never sends to a copy that is down, the locks are given back while there is a
 // connection to do it over, and a run after it ends where an uncut one does.
 func TestRemoveCutAnywhereIsFinishedByTheNextRun(t *testing.T) {
-	for _, fault := range []string{"fail before", "fail after", "cut before", "cut after", "interrupt"} {
+	for _, fault := range []string{"fail before", "fail after", "cut before", "cut after", "cut half", "interrupt"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			for at := 1; ; at++ {
@@ -473,6 +500,32 @@ func TestRemoveLeavesAnotherAppsAdmissionAlone(t *testing.T) {
 	}
 }
 
+// Without anything of the operator's, no directory of boks's is left, and only the two files kept on
+// purpose.
+func TestRemoveLeavesNoEmptyDirectories(t *testing.T) {
+	s := newRmServer(t)
+	for _, f := range rmOperators {
+		if err := os.RemoveAll(filepath.Join(s.home, f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range []string{"pgdata", "demo-backup.env", "demo-dir-1700000001.env", "files/uploads"} {
+		if err := os.Remove(filepath.Join(s.home, ".boks/demo", d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Remove(context.Background(), s, io.Discard, parse(t, rmYaml), rmOptions(1700000100)); err != nil {
+		t.Fatal(err)
+	}
+	left, _ := filepath.Glob(filepath.Join(s.home, ".boks/demo/*"))
+	if len(left) != 2 {
+		t.Errorf("left: %v", left)
+	}
+	if _, err := os.Stat(filepath.Join(s.home, ".boks/_server/apps/demo")); !os.IsNotExist(err) {
+		t.Errorf("the server's files of demo: %v", err)
+	}
+}
+
 // The look before a removal changes nothing and names all that would go.
 func TestCheckRemoveOnlyLooks(t *testing.T) {
 	s := newRmServer(t)
@@ -485,12 +538,12 @@ func TestCheckRemoveOnlyLooks(t *testing.T) {
 		t.Error("the look changed the server")
 	}
 	for _, want := range []string{"route demo.example → demo-v2-2:3000", "cron: the jobs of demo", "container demo-v1-1", "container demo-v2-2",
-		"network boks-demo", ".boks/demo/demo-v1-1.env", ".boks/demo/releases", ".boks/_server/apps/demo", "take demo out of server.yml"} {
+		"network boks-demo", ".boks/demo/demo-v1-1700000001.env", ".boks/demo/releases/demo-v1-1700000001.json", ".boks/_server/apps/demo/env", "take demo out of server.yml"} {
 		if !strings.Contains(log.String(), want+"\n") && !strings.Contains(log.String(), want+" as well") {
 			t.Errorf("not named: %s\n%s", want, log.String())
 		}
 	}
-	if strings.Contains(log.String(), "demo-web") {
+	if strings.Contains(strings.ReplaceAll(log.String(), "demo-web-1700000001,", ""), "demo-web") {
 		t.Errorf("another app's things are named:\n%s", log.String())
 	}
 }

@@ -168,6 +168,12 @@ func JobsDir(app, id string) string { return path.Join(Dir(app), "jobs", id) }
 // a rollback restores a release under its old id in a container of a new name.
 func ServingPath(app string) string { return path.Join(Dir(app), "serving") }
 
+// IDForm is the name a deploy gives a release of app: <app>-<tag>-<unix seconds>. What a removal finds by
+// name goes only when the whole of it has this form: other files may lie in the app's directory.
+func IDForm(app string) *regexp.Regexp {
+	return regexp.MustCompile("^" + regexp.QuoteMeta(app) + "-[A-Za-z0-9_.-]*-[0-9]{10}$")
+}
+
 // SetServing records that release id serves from container.
 func SetServing(ctx context.Context, r remote.Runner, app, id, container string) error {
 	return remote.UploadAtomic(ctx, r, []byte(id+" "+container+"\n"), ServingPath(app))
@@ -365,7 +371,7 @@ func Sweep(ctx context.Context, r remote.Runner, app, serving, container string)
 	if err != nil {
 		return nil, err
 	}
-	named := regexp.MustCompile("^" + regexp.QuoteMeta(app) + "-.*-[0-9]{10}$")
+	named := IDForm(app)
 	var ids []string
 	for _, p := range strings.Split(out, "\n") {
 		id := strings.TrimSuffix(path.Base(p), ".env")
