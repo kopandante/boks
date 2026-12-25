@@ -47,9 +47,11 @@ type worker struct {
 	hub     hub
 	runners map[string]*runner
 	desired int
-	// hurry are the express jobs that came and have not started yet, by request, and when they came.
-	hurry map[int64]time.Time
-	wg    sync.WaitGroup
+	// hurry are the express jobs that came and have not started yet, by job, and when they came.
+	hurry map[string]time.Time
+	// surplus is since when more runners are there than asked for; zero when not so.
+	surplus time.Time
+	wg      sync.WaitGroup
 }
 
 type runner struct {
@@ -68,6 +70,9 @@ func (w *worker) max() int { return max(w.role.Max, 1) }
 
 // hurryFor is how long an express job may take to start before its message is held to be lost.
 const hurryFor = 10 * time.Minute
+
+// keepFor is how long a runner nobody asks for keeps its place in the queue.
+const keepFor = time.Minute
 
 // decide compares what GitHub asks for with what is up: how many runners to start and which to try to take away.
 func decide(desired, limit int, runners map[string]*runner, now time.Time) (start int, spare []string) {
@@ -101,20 +106,9 @@ func (w *worker) scale(ctx context.Context, session listener.Client, m *scaleset
 			for _, j := range m.JobAvailableMessages {
 				ids = append(ids, j.RunnerRequestID)
 			}
-			got, err := session.AcquireJobs(ctx, ids)
-			if err != nil {
+			if _, err := session.AcquireJobs(ctx, ids); err != nil {
 				return fmt.Errorf("acquire jobs: %w", err)
 			}
-			w.mu.Lock()
-			if w.hurry == nil {
-				w.hurry = map[int64]time.Time{}
-			}
-			for _, j := range m.JobAvailableMessages {
-				if slices.Contains(w.express, j.EventName) && slices.Contains(got, j.RunnerRequestID) {
-					w.hurry[j.RunnerRequestID] = time.Now()
-				}
-			}
-			w.mu.Unlock()
 		}
 		w.note(m)
 	}
@@ -125,6 +119,26 @@ func (w *worker) scale(ctx context.Context, session listener.Client, m *scaleset
 func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	for _, j := range m.JobCompletedMessages {
+		if r := w.runners[j.RunnerName]; r != nil {
+			r.done = time.Now()
+		}
+		if j.RunnerName == "" {
+			w.surplus = time.Now() // each job taken back has its own minute to come again
+		}
+		delete(w.hurry, j.JobID)
+		w.log.Info("job completed", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID, "result", j.Result)
+	} // Told of every job that comes, by itself or acquired. One that waits for five minutes GitHub takes back and gives
+	// again: that is "completed" with no runner, and "assigned" after it, at times in one message.
+	for _, j := range m.JobAssignedMessages {
+		if slices.Contains(w.express, j.EventName) {
+			if w.hurry == nil {
+				w.hurry = map[string]time.Time{}
+			}
+			w.hurry[j.JobID] = time.Now()
+		}
+		w.log.Info("job assigned", "event", j.EventName, "id", j.JobID, "job", j.JobDisplayName, "run", j.WorkflowRunID)
+	}
 	for _, j := range m.JobStartedMessages {
 		if r := w.runners[j.RunnerName]; r != nil {
 			r.busy = true
@@ -135,16 +149,10 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 				w.gate.weigh(r.ticket, w.role.Weight)
 			}
 		}
-		delete(w.hurry, j.RunnerRequestID)
+		delete(w.hurry, j.JobID)
 		w.log.Info("job started", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID)
 	}
-	for _, j := range m.JobCompletedMessages {
-		if r := w.runners[j.RunnerName]; r != nil {
-			r.done = time.Now()
-		}
-		delete(w.hurry, j.RunnerRequestID) // cancelled before it started
-		w.log.Info("job completed", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID, "result", j.Result)
-	}
+
 	if m.Statistics != nil {
 		w.desired = m.Statistics.TotalAssignedJobs
 	}
@@ -154,6 +162,9 @@ func (w *worker) reconcile(ctx context.Context) {
 	w.mu.Lock()
 	w.drop()
 	start, spare := decide(w.desired, w.max(), w.runners, time.Now())
+	if !w.surplus.IsZero() { // one in the queue goes before one that is up, only not yet
+		spare = spare[:max(len(spare)-len(w.waiting()), 0)]
+	}
 	if start > 0 || len(spare) > 0 {
 		w.log.Info("scale", "asked", w.desired, "up", len(w.runners), "start", start, "spare", len(spare))
 	}
@@ -222,7 +233,8 @@ func (w *worker) waiting() (names []string) {
 	return names
 }
 
-// drop takes out of the queue the runners nobody asks for any more.
+// drop takes out of the queue the runners nobody asks for any more. Not at once: a job GitHub takes back to give it again
+// is not asked for in between, and its runner would go to the end of the queue every five minutes.
 func (w *worker) drop() {
 	alive := 0
 	for _, r := range w.runners {
@@ -230,12 +242,25 @@ func (w *worker) drop() {
 			alive++
 		}
 	}
+	if alive <= w.desired {
+		w.surplus = time.Time{}
+		return
+	}
+	if w.surplus.IsZero() {
+		w.surplus = time.Now()
+	}
+	if time.Since(w.surplus) < keepFor {
+		return
+	}
 	for _, name := range w.waiting() {
 		// The end of another set's job may have let it in since: then it is on its way up, and decide sees to it.
 		if alive > w.desired && w.gate.quit(w.runners[name].ticket) {
 			alive--
 			delete(w.runners, name)
 		}
+	}
+	if alive <= w.desired {
+		w.surplus = time.Time{}
 	}
 }
 
