@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -158,22 +159,20 @@ func (s SSH) exec(ctx context.Context, stdin []byte, label, script string) (stri
 	} else if s.Alone {
 		args = append(args, "-o", "ControlMaster=no", "-o", "ControlPath=none")
 	}
-	if ctx.Err() != nil {
-		return "", fmt.Errorf("%s: not started: %w", label, context.Cause(ctx))
-	}
-	call, done := outlast(ctx)
-	defer done()
-	cmd := exec.CommandContext(call, "ssh", append(args, s.Host, script)...)
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
 	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	// A cancelled call ends at its context even when something else holds its output open: a
-	// ControlMaster keeps the descriptors of a session whose remote command still runs, and without
-	// this bound a call cut off by its deadline would wait for that command to finish.
-	cmd.WaitDelay = waitDelay
-	if err := run(cmd); err != nil {
+	err := Exec(ctx, func(cmd *exec.Cmd) {
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		// The ssh has nothing to undo; what a ProxyCommand started goes with it.
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		// A cancelled call ends at its context even when something else holds its output open: a
+		// ControlMaster keeps the descriptors of a session whose remote command still runs, and without
+		// this bound a call cut off by its deadline would wait for that command to finish.
+		cmd.WaitDelay = waitDelay
+	}, "ssh", append(args, s.Host, script)...)
+	if err != nil {
 		return "", fmt.Errorf("%s: %w: %s", label, err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil

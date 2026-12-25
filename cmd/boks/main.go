@@ -97,8 +97,8 @@ environment boks runs in, under the name registry.token_env; deploy and rollback
 The server is logged in for the pull only and logged out after it.
 
 Interrupted (Ctrl-C, SIGTERM, SIGHUP), boks lets the command under way on the server finish, undoes what
-it began — or records the new version, if it already serves — and gives its locks back. A second
-signal exits at once and may leave the app down and the locks held.
+it began — or completes it, once the routes or the proxy are being switched — and gives its locks
+back. A second signal exits at once and may leave the locks held.
 `
 
 func main() {

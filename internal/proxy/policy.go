@@ -555,7 +555,11 @@ func SetPolicy(ctx context.Context, r remote.Runner, log io.Writer, p Policy) er
 		back := context.WithoutCancel(ctx)
 		undo := replaceTogether(back, r, prior)
 		_, backErr := converge(back, r, log, fs, true, "the previous policy")
-		return fmt.Errorf("the policy was not applied; the previous one is back: %w", errors.Join(err, undo, backErr))
+		if undo != nil || backErr != nil {
+			return fmt.Errorf("the policy was not applied, and putting the previous one back failed too, so the proxy may run either; "+
+				"apply again: %w", errors.Join(err, undo, backErr))
+		}
+		return fmt.Errorf("the policy was not applied; the previous one is back: %w", err)
 	}
 	// The proxy runs the policy: an interrupt no longer undoes it, and only its record is left.
 	ctx = context.WithoutCancel(ctx)

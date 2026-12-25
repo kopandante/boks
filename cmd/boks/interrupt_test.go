@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -11,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kopandante/boks/internal/remote"
 )
 
 // The server of these tests is a directory: ssh runs the script it is given in it, with /tmp turned into
@@ -26,13 +30,18 @@ BOKS_TEST_SCRIPT=$script exec "$BOKS_TEST_EXE" "-test.run=^TestServerSide$"
 const fakeDocker = `#!/bin/sh
 for a in "$@"; do last=$a; done
 echo "$1 $last" >> calls
-# slow makes the step a signal is aimed at last: it says it began, and acts only after a while.
-if [ -e "slow-$1" ]; then rm "slow-$1"; touch began; sleep 1; trap 'touch acted' EXIT; fi
+step=$1
+case "$*" in "inspect --format {{if .State.Health}}"*) step=health;; esac
+# slow makes the step a signal is aimed at last: it says it began, and acts only after its seconds.
+if [ -e "slow-$step" ]; then s=$(cat "slow-$step"); rm "slow-$step"; touch began; sleep "$s" >/dev/null 2>&1; trap 'touch acted' EXIT; fi
 case "$*" in
+info*) echo '{}';;
+login*) cat >/dev/null; mkdir -p conf; echo '{"auths":{"ghcr.io":{"auth":"dG9rZW4="}}}' > conf/config.json;;
+logout*) echo '{"auths":{}}' > conf/config.json;;
 "network inspect"*) echo '{"boks.app":"demo"}';;
 "image inspect"*) echo '["CMD","true"]';;
 "inspect --type image"*) echo '[]';;
-"inspect --format"*) echo healthy;;
+"inspect --format"*) cat health;;
 "container inspect --format {{.State.Running}}"*) grep -q running "box/$last" && echo true || echo false;;
 "container inspect"*) echo 0;;
 "ps -aq"*|"volume ls"*) ;;
@@ -46,6 +55,14 @@ rm*) rm -f "box/$last";;
 esac
 `
 
+// fakeLego takes a second over its certificate, and says so when it is told to stop.
+const fakeLego = `#!/bin/sh
+trap 'touch "$BOKS_TEST_SERVER/lego-cut"; exit 1' INT TERM HUP
+touch "$BOKS_TEST_SERVER/began"
+sleep 1 & wait $!
+touch "$BOKS_TEST_SERVER/acted"
+`
+
 // signalled is a boks deploying in a process group of its own, as a shell runs it, against the server
 // in dir.
 type signalled struct {
@@ -55,7 +72,22 @@ type signalled struct {
 	out bytes.Buffer
 }
 
-func deployUntil(t *testing.T, step string) *signalled {
+// setting is what a test changes of the deploy: local has boks run on the server itself, as deploy-hook
+// does; takes is how many seconds the step does, one if unset; health is what docker says of a new copy;
+// wrap runs boks under a command.
+type setting struct {
+	local        bool
+	takes        int
+	health, yaml string
+	args, wrap   []string
+	stderr       *os.File
+}
+
+const demoYAML = "app: demo\nimage: ghcr.io/x/demo\nservers: [a]\n"
+
+// deployUntil starts the deploy and returns once docker's step is under way; with no step it
+// returns at once.
+func deployUntil(t *testing.T, step string, c setting) *signalled {
 	t.Helper()
 	dir := t.TempDir()
 	for _, d := range []string{"bin", "tmp", "box", "ssh"} {
@@ -63,25 +95,71 @@ func deployUntil(t *testing.T, step string) *signalled {
 			t.Fatal(err)
 		}
 	}
-	for name, body := range map[string]string{"ssh/ssh": fakeSSH, "bin/docker": fakeDocker, "box/demo-old-1": "running\n", "slow-" + step: "",
-		"boks.yml": "app: demo\nimage: ghcr.io/x/demo\nservers: [a]\n"} {
+	if c.health == "" {
+		c.health = "healthy"
+	}
+	if c.yaml == "" {
+		c.yaml = demoYAML
+	}
+	if c.args == nil {
+		c.args = []string{"deploy", "v2"}
+	}
+	for name, body := range map[string]string{"ssh/ssh": fakeSSH, "ssh/lego": fakeLego, "bin/docker": fakeDocker,
+		"box/demo-old-1": "running\n", "health": c.health + "\n", "boks.yml": c.yaml} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	s := &signalled{t: t, dir: dir, cmd: exec.Command(os.Args[0], "-test.run=^TestInterruptedBoks$")}
-	s.cmd.Env = append(os.Environ(), "BOKS_TEST_SERVER="+dir, "BOKS_TEST_EXE="+os.Args[0],
+	s := &signalled{t: t, dir: dir}
+	if step != "" {
+		s.slow(step, max(c.takes, 1))
+	}
+	argv := append(c.wrap, os.Args[0], "-test.run=^TestInterruptedBoks$")
+	s.cmd = exec.Command(argv[0], argv[1:]...)
+	path := dir + "/ssh:" + os.Getenv("PATH")
+	if c.local {
+		path = dir + "/bin:" + path
+	}
+	s.cmd.Env = append(os.Environ(), "BOKS_TEST_SERVER="+dir, "BOKS_TEST_EXE="+os.Args[0], "BOKS_TEST_LOCAL="+strconv.FormatBool(c.local),
+		"BOKS_TEST_ARGS="+strings.Join(c.args, " "), "DOCKER_CONFIG="+dir+"/conf", "SHOP_TOKEN=t0ken",
 		// Under -race a process sleeps a second as it exits, and every ssh here is one.
-		"GORACE=atexit_sleep_ms=0", "PATH="+dir+"/ssh:"+os.Getenv("PATH"))
+		"GORACE=atexit_sleep_ms=0", "PATH="+path)
 	s.cmd.Stdout, s.cmd.Stderr = &s.out, &s.out
+	if c.stderr != nil {
+		s.cmd.Stderr = c.stderr
+	}
 	s.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	s.cmd.WaitDelay = 5 * time.Second
 	if err := s.cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL) })
-	s.await("began")
+	if step != "" {
+		s.await("began")
+	}
 	return s
+}
+
+// slow has docker's next call of step take seconds.
+func (s *signalled) slow(step string, seconds int) {
+	s.t.Helper()
+	for _, f := range []string{"began", "acted"} {
+		_ = os.Remove(filepath.Join(s.dir, f))
+	}
+	if err := os.WriteFile(filepath.Join(s.dir, "slow-"+step), []byte(strconv.Itoa(seconds)), 0o600); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// cleanedUp is what a signal must leave: no lock, and the old copy running alone.
+func (s *signalled) cleanedUp() {
+	s.t.Helper()
+	if s.has("tmp/boks-demo.lock") || s.has("tmp/boks.admit.lock") {
+		s.t.Errorf("a lock was left\n%s", s.out.String())
+	}
+	if got := s.boxes(); got != "demo-old-1 running" {
+		s.t.Errorf("containers: %s\n%s", got, s.out.String())
+	}
 }
 
 // await waits for the slow docker command to say it began, or that it acted.
@@ -123,7 +201,25 @@ func TestInterruptedBoks(t *testing.T) {
 		t.Skip("run by the tests of signals")
 	}
 	socketRoot = dir
-	os.Exit(run([]string{"-f", filepath.Join(dir, "boks.yml"), "deploy", "v2"}, os.Stdout, os.Stderr))
+	if os.Getenv("BOKS_TEST_LOCAL") == "true" {
+		connect = func(string) remote.Runner { return onServer{dir} }
+	}
+	os.Exit(run(append([]string{"-f", filepath.Join(dir, "boks.yml")}, strings.Fields(os.Getenv("BOKS_TEST_ARGS"))...), os.Stdout, os.Stderr))
+}
+
+// onServer is the runner of a boks on the server itself, with /tmp turned as fakeSSH turns it.
+type onServer struct{ dir string }
+
+func (o onServer) Run(ctx context.Context, args ...string) (string, error) {
+	return o.Pipe(ctx, nil, args...)
+}
+
+func (o onServer) Pipe(ctx context.Context, content []byte, args ...string) (string, error) {
+	moved := make([]string, len(args))
+	for i, a := range args {
+		moved[i] = strings.ReplaceAll(a, "/tmp/boks", o.dir+"/tmp/boks")
+	}
+	return remote.Local{Dir: o.dir}.Pipe(ctx, content, moved...)
 }
 
 // TestServerSide is sshd and what it runs, for fakeSSH: killing the ssh that waits for it does not stop it.
@@ -147,34 +243,167 @@ func TestServerSide(t *testing.T) {
 // command under way finishes on the server, the new copy goes, the old one runs again, and both locks
 // are given back (boks#54). The signals are real and go to the whole process group.
 func TestASignalMidDeployCleansUp(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
-		for _, step := range []string{"pull", "stop", "run"} {
-			t.Run(sig.String()+" during "+step, func(t *testing.T) {
-				t.Parallel()
-				s := deployUntil(t, step)
-				s.signal(sig)
-				if sig == syscall.SIGHUP {
-					s.signal(sig) // the kernel's and the shell's
-				}
-				err := s.cmd.Wait()
-				s.await("acted")
-				if s.cmd.ProcessState.ExitCode() != 1 {
-					t.Errorf("want boks to end by itself with 1, got %v\n%s", err, s.out.String())
-				}
-				if s.has("tmp/boks-demo.lock") || s.has("tmp/boks.admit.lock") {
-					t.Errorf("a lock was left\n%s", s.out.String())
-				}
-				if got := s.boxes(); got != "demo-old-1 running" {
-					t.Errorf("containers: %s\n%s", got, s.out.String())
-				}
-			})
+	for _, local := range []bool{false, true} {
+		for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP} {
+			for _, step := range []string{"pull", "stop", "run"} {
+				t.Run(fmt.Sprintf("%s during %s, on the server %v", sig, step, local), func(t *testing.T) {
+					t.Parallel()
+					s := deployUntil(t, step, setting{local: local})
+					s.signal(sig)
+					if sig == syscall.SIGHUP {
+						s.signal(sig) // the kernel's and the shell's
+					}
+					err := s.cmd.Wait()
+					if step != "pull" { // a pull is cut
+						s.await("acted")
+					}
+					if s.cmd.ProcessState.ExitCode() != 1 {
+						t.Errorf("want boks to end by itself with 1, got %v\n%s", err, s.out.String())
+					}
+					s.cleanedUp()
+				})
+			}
 		}
+	}
+}
+
+// GNU timeout, which CI runs boks under, sends its signal to the process and then to the group: that is
+// one signal, and the cleanup runs to its end. BOKS_TEST_TIMEOUTS runs the real one more times.
+func TestATimeoutIsOneSignal(t *testing.T) {
+	t.Run("twice in a row", func(t *testing.T) {
+		t.Parallel()
+		s := deployUntil(t, "health", setting{health: "starting"})
+		_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGTERM)
+		time.Sleep(50 * time.Millisecond)
+		s.signal(syscall.SIGTERM)
+		_ = s.cmd.Wait()
+		if s.cmd.ProcessState.ExitCode() != 1 {
+			t.Errorf("exit %d\n%s", s.cmd.ProcessState.ExitCode(), s.out.String())
+		}
+		s.cleanedUp()
+	})
+	timeout, err := exec.LookPath("timeout")
+	if err != nil {
+		t.Skip("no timeout on this machine")
+	}
+	times, _ := strconv.Atoi(os.Getenv("BOKS_TEST_TIMEOUTS"))
+	for i := range max(times, 2) {
+		t.Run(fmt.Sprint("timeout ", i), func(t *testing.T) {
+			t.Parallel()
+			s := deployUntil(t, "", setting{health: "starting", wrap: []string{timeout, "--signal=TERM", "2"}})
+			_ = s.cmd.Wait()
+			if s.cmd.ProcessState.ExitCode() != 124 || !strings.Contains(s.out.String(), "finishing the step under way") {
+				t.Errorf("want the timeout to end the run, got %d\n%s", s.cmd.ProcessState.ExitCode(), s.out.String())
+			}
+			if !strings.Contains(s.out.String(), "run demo-v2-") {
+				t.Errorf("the timeout came before the new copy ran\n%s", s.out.String())
+			}
+			s.cleanedUp()
+		})
+	}
+}
+
+// A second signal while the new copy of a stop-first deploy is being stopped, as a cancelled GitHub job
+// sends it: boks is gone, and the server still puts the old copy back (boks#222).
+func TestASecondSignalMidCleanupKeepsTheAppUp(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprint("on the server ", local), func(t *testing.T) {
+			t.Parallel()
+			s := deployUntil(t, "health", setting{health: "starting", local: local})
+			s.await("acted")
+			s.slow("stop", 2)
+			s.signal(syscall.SIGINT)
+			s.await("began")
+			s.signal(syscall.SIGTERM)
+			_ = s.cmd.Wait()
+			if s.has("acted") || s.cmd.ProcessState.ExitCode() != 130 {
+				t.Errorf("want boks gone with 130 before the stop ended, got %d\n%s", s.cmd.ProcessState.ExitCode(), s.out.String())
+			}
+			for end := time.Now().Add(10 * time.Second); s.boxes() != "demo-old-1 running"; time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("containers: %s\n%s", s.boxes(), s.out.String())
+				}
+			}
+		})
+	}
+}
+
+// deploy-hook's pull runs on the server beside boks: told to stop, by one signal or two, it logs out of
+// the registry before it goes.
+func TestASignalMidPullLeavesNoToken(t *testing.T) {
+	for _, sigs := range [][]syscall.Signal{{syscall.SIGTERM}, {syscall.SIGINT, syscall.SIGTERM}} {
+		t.Run(fmt.Sprint(sigs), func(t *testing.T) {
+			t.Parallel()
+			s := deployUntil(t, "pull", setting{local: true, takes: 15, yaml: demoYAML + "registry: {host: ghcr.io, token_env: SHOP_TOKEN}\n"})
+			token := func() bool {
+				b, err := os.ReadFile(filepath.Join(s.dir, "conf/config.json"))
+				return err != nil || strings.Contains(string(b), "ghcr.io")
+			}
+			if !token() {
+				t.Fatal("the pull is not logged in")
+			}
+			for _, sig := range sigs {
+				_ = syscall.Kill(s.cmd.Process.Pid, sig)
+			}
+			_ = s.cmd.Wait()
+			for end := time.Now().Add(5 * time.Second); token(); time.Sleep(20 * time.Millisecond) {
+				if len(sigs) == 1 || time.Now().After(end) {
+					t.Fatalf("the token is left on the server\n%s", s.out.String())
+				}
+			}
+		})
+	}
+}
+
+// An interrupted cert run lets lego finish the certificate, and does not blame the DNS token.
+func TestASignalLetsLegoFinish(t *testing.T) {
+	s := deployUntil(t, "", setting{args: []string{"cert", "renew"}, yaml: demoYAML + "ports: [{name: web, port: 80, host: a.lab.example.com}]\n" +
+		"cert: {domains: ['*.lab.example.com'], dns: cloudflare, email: a@b.c}\n"})
+	s.await("began")
+	s.signal(syscall.SIGINT)
+	_ = s.cmd.Wait()
+	if !s.has("acted") || s.has("lego-cut") {
+		t.Errorf("lego was cut\n%s", s.out.String())
+	}
+	if out := s.out.String(); s.cmd.ProcessState.ExitCode() != 1 || strings.Contains(out, "token") || !strings.Contains(out, "interrupted") {
+		t.Errorf("exit %d\n%s", s.cmd.ProcessState.ExitCode(), out)
+	}
+}
+
+// A reader of stderr that hangs with its pipe full does not hold up the signals.
+func TestASecondSignalWithStderrStuck(t *testing.T) {
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+	_ = write.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	for err == nil {
+		_, err = write.Write(make([]byte, 4096))
+	}
+	s := deployUntil(t, "run", setting{stderr: write})
+	s.signal(syscall.SIGINT)
+	s.signal(syscall.SIGTERM)
+	gone := make(chan struct{})
+	go func() { _ = s.cmd.Wait(); close(gone) }()
+	select {
+	case <-gone:
+		if s.cmd.ProcessState.ExitCode() != 130 {
+			t.Errorf("exit %d", s.cmd.ProcessState.ExitCode())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second signal did not end boks")
 	}
 }
 
 // The second signal ends boks at once, its ssh with it, and says what may be left.
 func TestASecondSignalExitsAtOnce(t *testing.T) {
-	s := deployUntil(t, "run")
+	s := deployUntil(t, "health", setting{health: "starting"})
+	s.await("acted")
+	s.slow("stop", 4)
+	s.signal(syscall.SIGINT)
+	s.await("began")
 	children := func() []string {
 		out, _ := exec.Command("pgrep", "-P", strconv.Itoa(s.cmd.Process.Pid)).Output()
 		return strings.Fields(string(out))
@@ -183,8 +412,7 @@ func TestASecondSignalExitsAtOnce(t *testing.T) {
 	if len(ssh) == 0 {
 		t.Fatal("no ssh under way")
 	}
-	s.signal(syscall.SIGINT)
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(repeatWindow + 200*time.Millisecond) // sooner, it would be the first one again
 	s.signal(syscall.SIGINT)
 	_ = s.cmd.Wait()
 	if s.has("acted") || s.cmd.ProcessState.ExitCode() != 130 {

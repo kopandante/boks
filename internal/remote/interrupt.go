@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -42,18 +43,31 @@ func outlast(ctx context.Context) (context.Context, context.CancelFunc) {
 	return call, func() { stop(); release() }
 }
 
-// running are the sessions of the commands under way, by the pid that leads each.
+// running are the commands under way.
 var running = struct {
 	sync.Mutex
-	pids map[int]bool
+	cmds map[*exec.Cmd]bool
 	over bool
-}{pids: map[int]bool{}}
+}{cmds: map[*exec.Cmd]bool{}}
 
-// run runs cmd in a session of its own: Ctrl-C in a terminal signals the whole foreground group, and
-// an ssh in it would die under the very command an interrupt lets finish. A session rather than a
-// group: a background group that reads the terminal is stopped, and the run would hang on it.
-func run(cmd *exec.Cmd) error {
+// Exec runs a command of this machine under ctx as Runner says: none starts once ctx is cancelled, and
+// an interrupt lets the one under way finish. set completes the command before it starts; its Cancel
+// is how the command is told to stop, by ctx and by StopAll alike — SIGTERM unless set changes it, so a
+// command that has something to undo can.
+//
+// It runs in a session of its own: Ctrl-C in a terminal signals the whole foreground group, and the
+// command would die under an interrupt that lets it finish. A session rather than a group: a
+// background group that reads the terminal is stopped, and the run would hang on it.
+func Exec(ctx context.Context, set func(*exec.Cmd), name string, args ...string) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("not started: %w", context.Cause(ctx))
+	}
+	call, done := outlast(ctx)
+	defer done()
+	cmd := exec.CommandContext(call, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	set(cmd)
 	running.Lock()
 	if running.over {
 		running.Unlock()
@@ -61,7 +75,7 @@ func run(cmd *exec.Cmd) error {
 	}
 	err := cmd.Start()
 	if err == nil {
-		running.pids[cmd.Process.Pid] = true
+		running.cmds[cmd] = true
 	}
 	running.Unlock()
 	if err != nil {
@@ -69,19 +83,24 @@ func run(cmd *exec.Cmd) error {
 	}
 	defer func() {
 		running.Lock()
-		delete(running.pids, cmd.Process.Pid)
+		delete(running.cmds, cmd)
 		running.Unlock()
 	}()
 	return cmd.Wait()
 }
 
-// KillAll ends every command under way and lets no other start, for a run about to exit without its
-// cleanup: in sessions of their own, they would outlive it.
-func KillAll() {
+// StopAll tells every command under way to stop and lets no other start, for a run about to exit
+// without its cleanup: in sessions of their own, they would outlive it.
+func StopAll() {
 	running.Lock()
 	defer running.Unlock()
 	running.over = true
-	for pid := range running.pids {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	for cmd := range running.cmds {
+		_ = cmd.Cancel()
 	}
 }
+
+// Unstoppable begins a script that, once started on a server, runs to its end whatever becomes of the
+// boks that started it: neither a lost connection nor StopAll ends it. Its steps must not print to the
+// connection past the last thing boks reads.
+const Unstoppable = "trap '' HUP INT PIPE TERM\n"

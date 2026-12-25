@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"github.com/kopandante/boks/internal/proxy/attachsim"
+	"github.com/kopandante/boks/internal/remote"
+	"io"
 	"maps"
 	"regexp"
 	"slices"
@@ -434,5 +436,52 @@ func TestUpgradeStopsTheOldProxyIn3Seconds(t *testing.T) {
 	s.upgrade(t)
 	if i := s.at("docker stop " + Container); i < 0 || s.calls[i] != "docker stop "+Container {
 		t.Errorf("want the put-back stop with docker's own wait:\n%s", strings.Join(s.calls, "\n"))
+	}
+}
+
+// signalledSwap is a swap server whose run is interrupted while call number at is under way.
+type signalledSwap struct {
+	*swap
+	n, at  int
+	signal context.CancelCauseFunc
+}
+
+func (s *signalledSwap) Run(ctx context.Context, args ...string) (string, error) {
+	if ctx.Err() != nil {
+		return "", context.Cause(ctx)
+	}
+	if s.n++; s.n == s.at {
+		s.signal(remote.ErrInterrupted)
+	}
+	return s.swap.Run(ctx, args...)
+}
+
+// Interrupted at any call, an upgrade leaves one proxy running and none aside; once the old one is
+// stopped it goes on to the new one rather than turn back, which would take every site down twice.
+func TestAnInterruptedUpgradeLeavesOneProxyRunning(t *testing.T) {
+	before, after := 0, 0
+	for at := 1; ; at++ {
+		s := &signalledSwap{swap: newSwap(oldImage), at: at}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		s.signal = cancel
+		err := Upgrade(ctx, s, io.Discard, newImage, false, func(string) error { return nil })
+		if s.n < at {
+			break
+		}
+		b := s.boxes[Container]
+		if b.state != "running" || len(s.boxes) != 1 {
+			t.Fatalf("interrupted at call %d (%s): %v", at, s.calls[at-1], s.boxes)
+		}
+		if stopped := s.swap.at("docker stop") >= 0; stopped != (b.image == newImage) || stopped != (err == nil) {
+			t.Errorf("interrupted at call %d (%s): runs %s, stopped %v, err %v", at, s.calls[at-1], b.image, stopped, err)
+		}
+		if b.image == newImage {
+			after++
+		} else {
+			before++
+		}
+	}
+	if before == 0 || after == 0 {
+		t.Errorf("%d before the swap, %d after", before, after)
 	}
 }

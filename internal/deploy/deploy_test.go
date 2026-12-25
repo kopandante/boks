@@ -7,6 +7,7 @@ import (
 	"github.com/kopandante/boks/internal/proxy/attachsim"
 	"io"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/proxy"
 	"github.com/kopandante/boks/internal/release"
+	"github.com/kopandante/boks/internal/remote"
 )
 
 type fake struct {
@@ -183,6 +185,9 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return attachsim.Run(func(a ...string) (string, error) { return f.Run(ctx, a...) }, args)
 	}
 	cmd := strings.Join(args, " ")
+	if isSwapBack(cmd) {
+		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) })
+	}
 	f.calls = append(f.calls, cmd)
 	if f.onRun != nil {
 		f.onRun(cmd)
@@ -224,6 +229,33 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return map[bool]string{true: "false", false: "true"}[f.stopped[c]], nil
 	}
 	return "", nil
+}
+
+func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable) }
+
+var quotedArg = regexp.MustCompile(`'([^']*)'`)
+
+// swappedBack runs swapBack's script as a shell would, each docker command of it through run.
+func swappedBack(script string, run func(...string) (string, error)) (string, error) {
+	var said []string
+	for _, line := range strings.Split(strings.TrimPrefix(script, remote.Unstoppable), "\n") {
+		var args []string
+		for _, m := range quotedArg.FindAllStringSubmatch(line, -1) {
+			args = append(args, m[1])
+		}
+		if len(args) == 0 {
+			continue
+		}
+		out, err := run(args...)
+		if strings.HasPrefix(line, "left=") {
+			if err != nil || strings.TrimSpace(out) != "" {
+				return strings.Join(said, "\n"), errors.New("exit status 1")
+			}
+		} else if err != nil {
+			said = append(said, err.Error())
+		}
+	}
+	return strings.Join(said, "\n"), nil
 }
 
 func longest[V any](answers map[string]V, cmd string) (V, bool) {

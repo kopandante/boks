@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,6 +17,10 @@ import (
 // longest part is putting the routes back behind another deploy, which waits for the admission lock
 // up to five minutes; the rest is stops of up to 30s each and starts.
 const cleanupLimit = 7 * time.Minute
+
+// repeatWindow is how soon after the first a signal of the same kind is that one again: GNU timeout,
+// which CI runs boks under, signals the process and then its whole group.
+const repeatWindow = time.Second
 
 // interruptible is the context a command that reaches servers runs under. The first SIGINT, SIGTERM or
 // SIGHUP cancels it with remote.ErrInterrupted: the command under way finishes, no other starts, and
@@ -36,39 +41,61 @@ func interruptible(errw io.Writer) (context.Context, func()) {
 	}
 	ctx, cancel := context.WithCancelCause(context.Background())
 	done := make(chan struct{})
+	// Held for good by abandon: the run it gave up on must not end the process first, as a plain failure.
+	var ending sync.Mutex
+	abandon := func(why string) {
+		ending.Lock()
+		remote.StopAll()
+		said := say(errw, "%s: exiting before the cleanup ended. The app may be down and its locks held: look at `boks ps`, "+
+			"then `boks unlock` and deploy again\n", why)
+		select {
+		case <-said:
+		case <-time.After(time.Second):
+		}
+		os.Exit(130)
+	}
 	go func() {
 		var limit <-chan time.Time
+		var first os.Signal
+		var at time.Time
 		for {
 			select {
 			case <-done:
 				return
 			case s := <-sigs:
-				if limit == nil {
+				if first == nil {
+					first, at = s, time.Now()
 					cancel(remote.ErrInterrupted)
 					limit = time.After(cleanupLimit)
-					fmt.Fprintf(errw, "%s: finishing the step under way and cleaning up, up to %s; a second signal exits at once\n", s, cleanupLimit)
+					say(errw, "%s: finishing the step under way and cleaning up, up to %s; a second signal exits at once\n", s, cleanupLimit)
 					continue
 				}
 				// A closed terminal sends SIGHUP twice, from the kernel and from the shell: no one asked twice.
-				if s != syscall.SIGHUP {
-					abandon(errw, s.String()+" again")
+				if s == syscall.SIGHUP || s == first && time.Since(at) < repeatWindow {
+					continue
 				}
+				abandon(s.String() + " after " + first.String())
 			case <-limit:
-				abandon(errw, "the cleanup did not end within "+cleanupLimit.String())
+				abandon("the cleanup did not end within " + cleanupLimit.String())
 			}
 		}
 	}()
 	return ctx, func() {
+		ending.Lock()
+		defer ending.Unlock()
 		signal.Stop(sigs)
 		close(done)
 		cancel(nil)
 	}
 }
 
-// abandon exits without the cleanup.
-func abandon(errw io.Writer, why string) {
-	remote.KillAll()
-	fmt.Fprintf(errw, "%s: exiting before the cleanup ended. The app may be down and its locks held: look at `boks ps`, "+
-		"then `boks unlock` and deploy again\n", why)
-	os.Exit(130)
+// say prints without waiting for the reader: one that hangs with its pipe full must not hold up the
+// signals.
+func say(w io.Writer, format string, a ...any) <-chan struct{} {
+	said := make(chan struct{})
+	go func() {
+		defer close(said)
+		fmt.Fprintf(w, format, a...)
+	}()
+	return said
 }

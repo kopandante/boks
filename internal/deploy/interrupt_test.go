@@ -30,6 +30,9 @@ type simServer struct {
 	n, at  int
 	hit    string // the call the signal came at
 	signal context.CancelCauseFunc
+	// kill is the call boks is gone at: that call acts to its end, and no other comes.
+	kill int
+	dead bool
 	// slow is how many times a new copy is asked before it is healthy.
 	slow  int
 	asked int
@@ -84,6 +87,15 @@ func (s *simServer) step(ctx context.Context, cmd string, act func() (string, er
 		return "", fmt.Errorf("not started: %w", context.Cause(ctx))
 	}
 	s.n++
+	if s.dead {
+		return "", errors.New("boks is gone")
+	}
+	if s.n == s.kill {
+		_, _ = act()
+		s.dead = true
+		s.signal(remote.ErrInterrupted)
+		return "", errors.New("boks is gone")
+	}
 	now := s.n == s.at
 	if now {
 		s.hit = cmd
@@ -123,6 +135,8 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 	last := args[len(args)-1]
 	has := func(p string) bool { return strings.HasPrefix(cmd, p) }
 	switch {
+	case isSwapBack(cmd):
+		return swappedBack(args[2], func(a ...string) (string, error) { return s.do(ctx, strings.Join(a, " "), a) })
 	case has("mkdir /tmp/"):
 		if s.locks[last] {
 			return "", errors.New("exists")
@@ -321,6 +335,61 @@ func TestAnInterruptAtEveryStepOfADeployLeavesTheSiteServed(t *testing.T) {
 			}
 			if back == 0 || forward == 0 {
 				t.Errorf("the signals must fall on both sides of the switch: %d back, %d forward", back, forward)
+			}
+		})
+	}
+}
+
+// A second signal ends boks wherever the cleanup is, and must leave the app no worse than the first
+// alone would have without any cleanup: where a boks gone at the first signal leaves a copy serving, so
+// does one gone at any call after it (boks#222).
+func TestASecondSignalNeverTakesTheAppDown(t *testing.T) {
+	const worker = "\napp: demo\nimage: ghcr.io/x/y\nservers: [lab]\n"
+	for _, c := range []struct {
+		name, yaml string
+		routed     bool
+	}{{"overlap", onePort, true}, {"stop-first", stopFirst, true}, {"worker", worker, false}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			// gone is the server left by a boks signalled at call at and gone at call kill.
+			gone := func(at, kill int) (s *simServer, alive bool) {
+				s = newSim(t, "demo", c.routed)
+				s.single, s.at, s.kill = c.yaml != onePort, at, kill
+				ctx, cancel := context.WithCancelCause(context.Background())
+				defer cancel(nil)
+				s.signal = cancel
+				_ = Run(ctx, s, io.Discard, parse(t, c.yaml), "v2",
+					Options{Now: func() time.Time { return time.Unix(1700000000, 0) }, Poll: time.Microsecond})
+				up := s.runningCopies()
+				if c.routed {
+					return s, slices.Contains(up, s.served())
+				}
+				return s, len(up) > 0
+			}
+			pairs, down := 0, 0
+			for at := 1; ; at++ {
+				first, alive := gone(0, at)
+				if !first.dead {
+					break
+				}
+				for kill := at + 1; ; kill++ {
+					s, still := gone(at, kill)
+					if !s.dead {
+						break
+					}
+					pairs++
+					if !still {
+						down++
+					}
+					if alive && !still {
+						t.Fatalf("signals at calls %d (%.120s) and %d: running %v, the proxy sends to %q; without a cleanup a copy serves",
+							at, s.hit, kill, s.runningCopies(), s.served())
+					}
+				}
+			}
+			t.Logf("%d pairs of signals, %d in the time no copy runs with one signal either", pairs, down)
+			if pairs == 0 {
+				t.Error("no pair of signals was tried")
 			}
 		})
 	}

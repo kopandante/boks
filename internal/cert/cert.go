@@ -19,6 +19,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -84,10 +85,16 @@ func Obtain(ctx context.Context, log io.Writer, cfg *config.Config, force bool) 
 		args = append(args, "--renew-force")
 	}
 	fmt.Fprintf(log, "lego %s\n", args[0])
-	cmd := exec.CommandContext(ctx, "lego", args...)
-	cmd.Env = os.Environ() // the DNS provider reads its credentials from the environment
-	cmd.Stdout, cmd.Stderr = log, log
-	if err := cmd.Run(); err != nil {
+	// An interrupt lets it finish: cut mid-issue, it could lose a certificate the CA already counted, or
+	// leave its _acme-challenge record in the zone.
+	err := remote.Exec(ctx, func(cmd *exec.Cmd) {
+		cmd.Env = os.Environ() // the DNS provider reads its credentials from the environment
+		cmd.Stdout, cmd.Stderr = log, log
+	}, "lego", args...)
+	if errors.Is(err, remote.ErrInterrupted) {
+		return fmt.Errorf("lego: %w", err)
+	}
+	if err != nil {
 		return fmt.Errorf("lego: %w (is the DNS provider's token exported?)", err)
 	}
 	return nil
