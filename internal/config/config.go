@@ -798,6 +798,25 @@ func (c *Config) validateRegistry() error {
 	if r == nil {
 		return nil
 	}
+	if err := r.CheckLogin(c.Image); err != nil {
+		return err
+	}
+	if !envNameRe.MatchString(r.TokenEnv) {
+		return fmt.Errorf("registry.token_env: %q must name an environment variable (%s), e.g. DEPOT_TOKEN — the token itself never goes in boks.yml",
+			r.TokenEnv, envNameRe)
+	}
+	// The proxy is booted by `docker run`, which pulls without the login. boks's own image is public on
+	// ghcr.io, where many apps' private images are too.
+	if r.Logs(c.ProxyImage) && c.ProxyImage != DefaultProxyImage {
+		return fmt.Errorf("proxy_image: %s is on the private registry %s, and the proxy is pulled without a login; use a public proxy image",
+			c.ProxyImage, r.Host)
+	}
+	return nil
+}
+
+// CheckLogin checks where a pull of image logs in and as whom. It is exported for a rollback, whose
+// snapshot names both and comes from the server, which may have been tampered with.
+func (r *Registry) CheckLogin(image string) error {
 	switch {
 	case r.Host == "":
 		return errors.New("registry.host is required, e.g. registry.depot.dev")
@@ -825,22 +844,12 @@ func (c *Config) validateRegistry() error {
 		return fmt.Errorf("registry.host: %q is Docker Hub, whose logout by host name leaves the token on the server; "+
 			"boks does not log in to it — use a registry such as registry.depot.dev", r.Host)
 	}
-	if !envNameRe.MatchString(r.TokenEnv) {
-		return fmt.Errorf("registry.token_env: %q must name an environment variable (%s), e.g. DEPOT_TOKEN — the token itself never goes in boks.yml",
-			r.TokenEnv, envNameRe)
-	}
 	if !registryUserRe.MatchString(r.User) {
 		return fmt.Errorf("registry.user: %q must match %s", r.User, registryUserRe)
 	}
 	// The login is to one host; an image elsewhere would be pulled without it and fail on the server.
-	if h := ImageHost(c.Image); h != r.Host {
-		return fmt.Errorf("image: %s is on %s, not on registry.host %s; boks logs in to %s only", c.Image, h, r.Host, r.Host)
-	}
-	// The proxy is booted by `docker run`, which pulls without the login. boks's own image is public on
-	// ghcr.io, where many apps' private images are too.
-	if r.Logs(c.ProxyImage) && c.ProxyImage != DefaultProxyImage {
-		return fmt.Errorf("proxy_image: %s is on the private registry %s, and the proxy is pulled without a login; use a public proxy image",
-			c.ProxyImage, r.Host)
+	if h := ImageHost(image); h != r.Host {
+		return fmt.Errorf("image: %s is on %s, not on registry.host %s; boks logs in to %s only", image, h, r.Host, r.Host)
 	}
 	return nil
 }

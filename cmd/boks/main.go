@@ -36,6 +36,8 @@ const usage = `usage: boks [-f boks.yml] <command>
                    on the app's network, and fail if the proxy does not answer
   rollback [id]    return to a recorded release (the previous one by default), reproducing the
                    image by digest, the ports, volumes and environment it actually ran with.
+                   With --token-env <NAME> a pruned private image is pulled with the token
+                   in that variable: needed when boks.yml has no registry for the release's host
                    The ids are what "boks releases" prints. Then asks each TLS host as deploy does
   ps               containers and proxy routes of this app on every server
   releases         releases recorded on each server, newest last
@@ -240,20 +242,30 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		// does not stop the deploy of the next, and every one of them is named.
 		return everyServer(cfg.Servers, out, "hairpin", func(r remote.Runner) error { return deploy.CheckHairpin(ctx, r, out, cfg) })
 	case "rollback":
-		if len(rest) > 1 {
-			return fmt.Errorf("rollback takes at most one release id; `boks releases` lists them")
+		tokenEnv := ""
+		if i := slices.Index(rest, "--token-env"); i >= 0 {
+			if i+1 == len(rest) || strings.HasPrefix(rest[i+1], "-") {
+				return fmt.Errorf("--token-env needs the name of the variable that holds the registry's token")
+			}
+			tokenEnv = rest[i+1]
+			rest = slices.Delete(slices.Clone(rest), i, i+2)
+		}
+		if len(rest) > 1 || len(rest) == 1 && strings.HasPrefix(rest[0], "-") {
+			return fmt.Errorf("rollback takes at most one release id and --token-env <NAME>; `boks releases` lists the ids")
 		}
 		id := ""
 		if len(rest) == 1 {
 			id = rest[0]
 		}
 		// A rollback pulls only an image the server no longer has: without a token it goes on only when
-		// every server says it has the image, asked before anything changes.
-		login := deploy.RollbackLogin(cfg, lookupEnv)
-		if len(cfg.Servers) > 1 || login.Missing() {
-			if err := sameRollback(ctx, cfg, id, login); err != nil {
-				return err
-			}
+		// every server says it has the image, asked before anything changes. One server is asked too: which
+		// registry the release came from, and so whether there is a token for it, only its snapshot says.
+		login, err := deploy.RollbackLogin(cfg, lookupEnv, tokenEnv)
+		if err != nil {
+			return err
+		}
+		if err := sameRollback(ctx, cfg, id, login); err != nil {
+			return err
 		}
 		stamp := now()
 		if err := each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error {
