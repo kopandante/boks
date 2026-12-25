@@ -11,7 +11,6 @@ import (
 
 	"github.com/kopandante/boks/internal/cert"
 	"github.com/kopandante/boks/internal/config"
-	"github.com/kopandante/boks/internal/proxy"
 	"github.com/kopandante/boks/internal/release"
 	"github.com/kopandante/boks/internal/remote"
 )
@@ -43,12 +42,10 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	if o.Login.unused(ref) {
 		fmt.Fprintf(log, "warning: --token-env is not used: neither release %s nor today's config names a private registry for %s\n", id, ref)
 	}
-	if cfg.TLS && len(target.Ports) > 0 && !target.TLS {
-		fmt.Fprintf(log, "warning: release %s served its hosts over plain HTTP, without the tls of today's config, and so it does again\n", id)
-	}
-	if target.Cert != cfg.Cert {
-		fmt.Fprintf(log, "warning: release %s is served with the certificate it was deployed with (%s), which today's config does not renew\n",
-			id, strings.Join(target.Cert.Domains, ", "))
+	if target.TLS && !cfg.TLS && target.Cert != nil {
+		crt, _ := cert.ServerPaths(target.Cert)
+		fmt.Fprintf(log, "warning: release %s is served with the certificate it was deployed with, %s: "+
+			"nothing renews it unless a config has the `cert:` block for it\n", id, crt)
 	}
 	if snapshot.Version < 3 {
 		fmt.Fprintf(log, "warning: release %s was recorded when every app shared one network; it comes back on %s under the alias %s, "+
@@ -110,17 +107,16 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 // restored is what a rollback to snapshot runs with.
 func restored(cfg *config.Config, snapshot *release.Snapshot) *config.Config {
 	// The snapshot owns what belonged to the release; the current config still owns the server
-	// side of things — which proxy image runs, how long a deploy may take.
+	// side of things — which proxy image runs, how long a deploy may take, which certificate the
+	// hosts are served with.
 	target := *cfg
 	target.Image = snapshot.Image
 	target.Ports = snapshot.Ports
-	// The routes are the release's, TLS included: today's config may have lost its ports, and tls with
-	// them, and the site would come back over plain HTTP (boks#223). A snapshot that does not say is
-	// served with today's TLS, or refused (reproducible).
-	if snapshot.TLS != nil {
-		target.TLS = *snapshot.TLS
+	// TLS is today's, and with it the certificate — unless today's config has lost it, with the ports or
+	// alone: the release would then come back over plain HTTP and be called restored (boks#223).
+	if !cfg.TLS && snapshot.TLS != nil && *snapshot.TLS {
+		target.TLS, target.Cert = true, wildcardCert(snapshot)
 	}
-	target.Cert = restoredCert(cfg.Cert, snapshot)
 	target.Volumes = snapshot.Volumes
 	// The networks are the release's: it comes back where it was, not where today's config would put
 	// it. A snapshot from before version 3 ran on the network every app shared then; it comes back on
@@ -166,40 +162,39 @@ func restored(cfg *config.Config, snapshot *release.Snapshot) *config.Config {
 	return &target
 }
 
-// restoredCert is the certificate the release's hosts are served with: today's, which is the one renewed,
-// unless it leaves out a host that the release's own certificate served.
-func restoredCert(today *config.Cert, snapshot *release.Snapshot) *config.Cert {
+// wildcardCert is the release's own certificate, for its wildcard hosts alone; nil when it has none. Any
+// other host is left to the proxy's automatic HTTPS, which renews: the file may have expired since, or
+// have been issued again without the host. The first domain stays, for it names the file.
+func wildcardCert(snapshot *release.Snapshot) *config.Cert {
 	own := &config.Cert{Domains: snapshot.CertDomains}
+	var wildcards []string
 	for _, p := range snapshot.Ports {
-		if own.Covers(p.Host) && !today.Covers(p.Host) {
-			return own
+		if strings.HasPrefix(p.Host, "*.") && own.Covers(p.Host) {
+			wildcards = append(wildcards, p.Host)
 		}
 	}
-	return today
+	if len(wildcards) == 0 {
+		return nil
+	}
+	return &config.Cert{Domains: append([]string{own.Domains[0]}, wildcards...)}
 }
 
-// checkRestoredCert refuses a release whose own certificate, which today's config no longer renews, is
-// gone from the server or has expired. A proxy that is down cannot be asked: put boots it, and refuses a
-// missing file then.
-func checkRestoredCert(ctx context.Context, r remote.Runner, cfg, target *config.Config) error {
-	if !target.TLS || target.Cert == cfg.Cert {
-		return nil
-	}
-	state, kind, err := proxy.State(ctx, r)
-	if err != nil {
-		return err
-	}
-	if state != "running" || kind != proxy.Kind {
-		return nil
-	}
+// checkOwnCert refuses a release whose own certificate, which nothing may have renewed since, cannot
+// serve the hosts target routes at it.
+func checkOwnCert(ctx context.Context, r remote.Runner, target *config.Config) error {
 	crt, _ := cert.ServerPaths(target.Cert)
-	const again = "today's config has no certificate for its hosts: put the `cert:` block back and run `boks cert issue`"
-	held, err := cert.Read(ctx, r, target)
+	held, err := cert.Stored(ctx, r, target.Cert)
 	if err != nil {
-		return fmt.Errorf("its certificate %s cannot be read on this server (%w), and %s", crt, err, again)
+		return fmt.Errorf("its certificate %s cannot be used: %w", crt, err)
 	}
-	if end := held.Cert.NotAfter; time.Now().After(end) {
-		return fmt.Errorf("its certificate %s expired on %s, and %s", crt, end.Format(time.DateOnly), again)
+	if time.Now().After(held.NotAfter) {
+		return fmt.Errorf("its certificate %s expired on %s", crt, held.NotAfter.Format(time.DateOnly))
+	}
+	names := &config.Cert{Domains: held.DNSNames}
+	for _, p := range target.Ports {
+		if target.Cert.Covers(p.Host) && !names.Covers(p.Host) {
+			return fmt.Errorf("its certificate %s is for %s and not for %s", crt, strings.Join(held.DNSNames, ", "), p.Host)
+		}
 	}
 	return nil
 }
@@ -262,8 +257,11 @@ func reproducible(ctx context.Context, r remote.Runner, cfg *config.Config, id s
 	if err := restored(cfg, snapshot).CheckWildcards(); err != nil {
 		return "", nil, fmt.Errorf("release %s cannot be served with TLS: %w", id, err)
 	}
-	if err := checkRestoredCert(ctx, r, cfg, restored(cfg, snapshot)); err != nil {
-		return "", nil, fmt.Errorf("release %s cannot be served as it was: %w", id, err)
+	if target := restored(cfg, snapshot); target.TLS && !cfg.TLS && target.Cert != nil {
+		if err := checkOwnCert(ctx, r, target); err != nil {
+			return "", nil, fmt.Errorf("release %s cannot be served with TLS: %w\n"+
+				"put its `ports`, `tls: true` and `cert:` back into boks.yml and run `boks cert issue`", id, err)
+		}
 	}
 	// The release's publications meet today's servers here: an address belongs to one of them. And
 	// they are checked as a deploy would check them, so a snapshot that names a public address —

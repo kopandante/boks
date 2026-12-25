@@ -35,7 +35,7 @@ const usage = `usage: boks [-f boks.yml] <command>
                    previous version once it has drained; then ask each TLS host from a container
                    on the app's network, and fail if the proxy does not answer
   rollback [id]    return to a recorded release (the previous one by default), reproducing the
-                   image by digest, the ports, TLS, volumes and environment it actually ran with.
+                   image by digest, the ports, volumes and environment it actually ran with.
                    With --token-env <NAME> a pruned private image is pulled with the token
                    in that variable: needed when boks.yml has no registry for the release's host
                    The ids are what "boks releases" prints. Then asks each TLS host as deploy does

@@ -359,8 +359,8 @@ func TestProxyAnswered(t *testing.T) {
 	}
 }
 
-// After a rollback the hosts asked for are the restored release's — its ports and TLS — not today's
-// config's, which may have lost both; a release served without TLS is asked nothing.
+// After a rollback the hosts asked for are the restored release's — its ports, and its TLS when
+// today's config has lost it — not today's config's; one served without TLS is asked nothing.
 func TestCheckRolledBackHairpinAsksTheRestoredHosts(t *testing.T) {
 	f := hairpinFake(hairpinMark + "https://old.example.com/\n  HTTP/1.1 200 OK\n")
 	f.out["sh -c cat '.boks/web/current'"] = "web-v1-1\n"
@@ -380,13 +380,13 @@ func TestCheckRolledBackHairpinAsksTheRestoredHosts(t *testing.T) {
 		!strings.Contains(err.Error(), "reading the restored release for the hairpin check") || f.callAt("docker run") >= 0 {
 		t.Errorf("want an error before any probe: %v %v", err, f.calls)
 	}
-	for _, tls := range []bool{true, false} {
+	for _, c := range []struct{ release, today, asked bool }{{true, false, true}, {false, true, true}, {false, false, false}} {
 		f = hairpinFake(hairpinMark + "https://old.example.com/\n  HTTP/1.1 200 OK\n")
 		f.out["sh -c cat '.boks/web/current'"] = "web-v1-1\n"
 		f.out["cat .boks/web/releases/web-v1-1.json"] = fmt.Sprintf(`{"id":"web-v1-1","app":"web","image":"ghcr.io/x/web","tag":"v1",`+
-			`"tls":%v,"ports":[{"name":"web","port":3000,"host":"old.example.com"}]}`, tls)
-		if err := CheckRolledBackHairpin(context.Background(), f, &strings.Builder{}, hairpinConfig(t, !tls, "new.example.com")); err != nil || f.has(hairpinRun) != tls {
-			t.Errorf("release with tls %v under a config with tls %v: %v %v", tls, !tls, err, f.calls)
+			`"tls":%v,"ports":[{"name":"web","port":3000,"host":"old.example.com"}]}`, c.release)
+		if err := CheckRolledBackHairpin(context.Background(), f, &strings.Builder{}, hairpinConfig(t, c.today, "new.example.com")); err != nil || f.has(hairpinRun) != c.asked {
+			t.Errorf("%+v: %v %v", c, err, f.calls)
 		}
 	}
 }

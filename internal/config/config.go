@@ -995,7 +995,7 @@ func (c *Config) validateLists() error {
 
 // CheckWildcards refuses a wildcard host served with TLS outside the certificate of `cert:`: HTTP-01,
 // which serves every other TLS host, cannot issue a wildcard. A rollback asks it too, for it serves
-// the ports of the release with a certificate that may be today's.
+// the ports of the release with a certificate of today's config, or its own.
 func (c *Config) CheckWildcards() error {
 	for _, p := range c.Ports {
 		if strings.HasPrefix(p.Host, "*.") && c.TLS && !c.Cert.Covers(p.Host) {
