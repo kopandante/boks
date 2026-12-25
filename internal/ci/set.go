@@ -123,6 +123,9 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 		if r := w.runners[j.RunnerName]; r != nil {
 			r.done = time.Now()
 		}
+		if j.RunnerName == "" {
+			w.surplus = time.Now() // each job taken back has its own minute to come again
+		}
 		delete(w.hurry, j.JobID)
 		w.log.Info("job completed", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID, "result", j.Result)
 	} // Told of every job that comes, by itself or acquired. One that waits for five minutes GitHub takes back and gives
@@ -151,9 +154,6 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 	}
 
 	if m.Statistics != nil {
-		if m.Statistics.TotalAssignedJobs < w.desired {
-			w.surplus = time.Now() // each job taken back has its own minute to come again
-		}
 		w.desired = m.Statistics.TotalAssignedJobs
 	}
 }

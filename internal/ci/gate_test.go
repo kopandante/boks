@@ -360,9 +360,9 @@ func TestEachJobTakenBackHasItsOwnMinute(t *testing.T) {
 		w.gate = &gate{slots: 1}
 		w.gate.hold(1)
 		w.scale(t.Context(), nil, stats(3))
-		w.scale(t.Context(), nil, stats(2)) // cancelled for good
+		w.scale(t.Context(), nil, takenBack(2, "1")) // cancelled for good
 		time.Sleep(keepFor - time.Second)
-		w.scale(t.Context(), nil, stats(1)) // taken back
+		w.scale(t.Context(), nil, takenBack(1, "2"))
 		time.Sleep(10 * time.Second)
 		w.scale(t.Context(), nil, stats(2)) // and given again
 		if len(w.names()) != 3 {
