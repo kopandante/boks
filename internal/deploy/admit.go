@@ -197,10 +197,9 @@ func removeAdmitLock(ctx context.Context, r remote.Runner, log io.Writer, token 
 	best(ctx, r, log, "sh", "-c", "[ \"$(readlink "+admitLock+")\" = "+remote.Quote(token)+" ] && rm -f "+admitLock+" || true")
 }
 
-// unlockAdmission removes the admission lock when app holds it, or a proxy boot outside any deploy
-// left it, and reports whether it did.
-func unlockAdmission(ctx context.Context, r remote.Runner, app string) (bool, error) {
-	out, err := r.Run(ctx, "sh", "-c", "case \"$(readlink "+admitLock+" 2>/dev/null)\" in "+app+".*|"+proxyHolder+".*) rm -f "+admitLock+" && echo freed;; esac")
+// unlockAdmission removes the admission lock when one of holders has it, and reports whether it did.
+func unlockAdmission(ctx context.Context, r remote.Runner, holders ...string) (bool, error) {
+	out, err := r.Run(ctx, "sh", "-c", "case \"$(readlink "+admitLock+" 2>/dev/null)\" in "+strings.Join(holders, ".*|")+".*) rm -f "+admitLock+" && echo freed;; esac")
 	return strings.TrimSpace(out) == "freed", err
 }
 
