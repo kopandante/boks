@@ -31,7 +31,8 @@ func TestDecide(t *testing.T) {
 		"asked":                         {1, 2, nil, 1, nil},
 		"up to the limit":               {5, 2, nil, 2, nil},
 		"one is on its way":             {1, 2, map[string]*runner{"a": {since: fresh}}, 0, nil},
-		"a finished one takes no job":   {1, 1, map[string]*runner{"a": {since: old, busy: true, done: true}}, 1, nil},
+		"a finished one takes no job":   {1, 2, map[string]*runner{"a": {since: old, busy: true, done: now}}, 1, nil},
+		"it still holds its place":      {1, 1, map[string]*runner{"a": {since: old, busy: true, done: now}}, 0, nil},
 		"cancelled before it started":   {0, 2, map[string]*runner{"a": {since: old}}, 0, []string{"a"}},
 		"a fresh spare is kept":         {0, 2, map[string]*runner{"a": {since: fresh}}, 0, nil},
 		"a busy one is not spare":       {0, 2, map[string]*runner{"a": {since: old, busy: true}}, 0, nil},
@@ -238,7 +239,7 @@ func TestJobLeavesNothing(t *testing.T) {
 	})
 }
 
-func TestNextJobDoesNotWaitForTheLastContainer(t *testing.T) {
+func TestNextJobStartsOnceThereIsRoom(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHost()
 		w, _ := newWorker(h, Role{Image: "job"})
@@ -249,8 +250,13 @@ func TestNextJobDoesNotWaitForTheLastContainer(t *testing.T) {
 		m.JobCompletedMessages = []*scaleset.JobCompleted{{RunnerName: first}}
 		w.scale(t.Context(), nil, m)
 		synctest.Wait()
-		if len(w.names()) != 2 {
-			t.Errorf("runners %v", w.names())
+		if n := w.names(); !slices.Equal(n, []string{first}) {
+			t.Errorf("over the limit: %v", n)
+		}
+		time.Sleep(doneAfter + 5*time.Second) // the container does not end by itself, and no message comes
+		synctest.Wait()
+		if n := w.names(); len(n) != 1 || n[0] == first {
+			t.Errorf("runners %v, the first was %s", n, first)
 		}
 		for _, n := range w.names() {
 			h.set(n, "exited")
@@ -295,6 +301,70 @@ func TestDeadSidecarStopsTheJob(t *testing.T) {
 			t.Errorf("left: %v", got)
 		}
 	})
+}
+
+func TestAdoptedJobIsNotHeldToTheNewRole(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHost()
+		ctx, stop := context.WithCancel(t.Context())
+		w, _ := newWorker(h, withPG)
+		w.scale(ctx, nil, stats(1))
+		synctest.Wait()
+		n := w.names()[0]
+		stop()
+		w.wg.Wait()
+		role := withPG
+		role.Sidecars = append(slices.Clone(role.Sidecars), Sidecar{Name: "redis", Image: "redis"})
+		next, _ := newWorker(h, role)
+		next.adopt(t.Context(), n)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if len(h.left()) != 3 {
+			t.Errorf("the job was taken down: %v", h.left())
+		}
+		h.set(n+"-pg", "exited") // its own sidecar still counts
+		next.wg.Wait()
+		if got := h.left(); len(got) != 0 {
+			t.Errorf("left: %v", got)
+		}
+	})
+}
+
+func TestRemovalIsTriedUntilItWorks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHost()
+		w, _ := newWorker(h, withPG)
+		w.scale(t.Context(), nil, stats(1))
+		synctest.Wait()
+		h.mu.Lock()
+		h.fail = "rm"
+		h.mu.Unlock()
+		h.set(w.names()[0], "exited")
+		time.Sleep(10 * time.Minute)
+		if len(w.names()) != 1 {
+			t.Error("forgotten with its containers up")
+		}
+		h.mu.Lock()
+		h.fail = ""
+		h.mu.Unlock()
+		w.wg.Wait()
+		if got := h.left(); len(got) != 0 {
+			t.Errorf("left: %v", got)
+		}
+	})
+}
+
+func TestSetThatNeverConnectedIsInTheMetric(t *testing.T) {
+	p := &polls{last: map[Set]time.Time{}}
+	p.seen(Set{Repo: "app", Label: "ci"})
+	f := filepath.Join(t.TempDir(), "ci.prom")
+	if err := p.write(f); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(f)
+	if !strings.Contains(string(b), `boks_ci_poll_timestamp_seconds{repo="app",label="ci"} `) {
+		t.Errorf("%s", b)
+	}
 }
 
 func TestFailedStartLeavesNothingAndIsTriedAgain(t *testing.T) {
@@ -408,8 +478,9 @@ machine: m
 owner: o
 app: {id_file: /id, key_file: /key, installation: 1}
 probe: [/probe]
+mounts: [/files]
 roles:
-  check: {image: job, run: [--cpus, "1.5", --network, ci]}
+  check: {image: job, run: [--cpus, "1.5", --network, ci, -v, "/files:/files:ro", -v, "locks:/locks"]}
 sets:
   - {repo: app, label: ci, role: check}
 `
@@ -433,7 +504,16 @@ func TestLoad(t *testing.T) {
 		"twice":         {"sets:", "sets:\n  - {repo: app, label: ci, role: check}"},
 		"privileged":    {"--cpus, \"1.5\"", "--privileged"},
 		"privileged=":   {"--cpus, \"1.5\"", "--privileged=true"},
-		"docker.sock":   {"--cpus, \"1.5\"", "-v, /var/run/docker.sock:/s"},
+		"docker.sock":   {"--cpus, \"1.5\"", "-v, \"/var/run/docker.sock:/s\""},
+		"root":          {"--cpus, \"1.5\"", "-v, \"/:/host:ro\""},
+		"writable":      {"--cpus, \"1.5\"", "-v, \"/files:/files\""},
+		"mount":         {"--cpus, \"1.5\"", "--mount, \"type=bind,src=/,dst=/h\""},
+		"device":        {"--cpus, \"1.5\"", "--device, /dev/sda"},
+		"capability":    {"--cpus, \"1.5\"", "--cap-add, ALL"},
+		"no value":      {"--network, ci", "--network"},
+		"name=host":     {"--network, ci", "--network, name=host"},
+		"bind volume":   {"image: job,", "image: job, volumes: {v: [--opt, type=none, --opt, o=bind, --opt, device=/]},"},
+		"part's name":   {"image: job,", "image: job, sidecars: [{name: job, image: x}],"},
 		"host network":  {"--network, ci", "--network, host"},
 		"host network=": {"--network, ci", "--network=host"},
 		"option name":   {"repo: app", "repo: --rm"},

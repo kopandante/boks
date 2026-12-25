@@ -2,7 +2,6 @@ package ci
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -27,10 +26,16 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 		return err
 	}
 	d := docker(dockerCLI)
-	log.Info("building the images")
-	if err := d.build(ctx, c.Images); err != nil {
-		log.Error("images", "err", err)
+	build := func() {
+		log.Info("building the images")
+		// Bounded: until the first build ends no set is served.
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
+		defer cancel()
+		if err := d.build(ctx, c.Images); err != nil {
+			log.Error("images", "err", err)
+		}
 	}
+	build()
 
 	workers := map[string]*worker{}
 	for _, s := range c.Sets {
@@ -51,6 +56,9 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	}
 
 	polls := &polls{last: map[Set]time.Time{}}
+	for _, s := range c.Sets { // a set that never connects must grow old in the metric, not be absent from it
+		polls.seen(s)
+	}
 	var wg sync.WaitGroup
 	for i, s := range c.Sets {
 		w := workers[s.String()]
@@ -64,9 +72,7 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	}
 	wg.Go(func() {
 		for sleep(ctx, 24*time.Hour) {
-			if err := d.build(ctx, c.Images); err != nil {
-				log.Error("images", "err", err)
-			}
+			build()
 		}
 	})
 	if c.Metrics != "" {
@@ -110,11 +116,7 @@ func (w *worker) serve(ctx context.Context, c *Config, appID, key string, p *pol
 		if time.Since(began) > last {
 			wait = first
 		}
-		if errors.Is(err, scaleset.ConflictError) {
-			w.log.Warn("the session of an earlier dispatcher is still open, waiting", "err", err)
-		} else {
-			w.log.Error("session lost", "err", err, "again in", wait.String())
-		}
+		w.log.Error("session lost", "err", err, "again in", wait.String())
 		sleep(ctx, wait+rand.N(wait/2))
 		wait = min(wait*2, last)
 	}

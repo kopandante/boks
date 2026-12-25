@@ -17,8 +17,12 @@ import (
 // docker runs one docker command; tests put a fake in its place.
 type docker func(ctx context.Context, stdin io.Reader, args ...string) (string, error)
 
+// waitDelay bounds the wait for the children of a command that was cut off: they hold its output open.
+const waitDelay = 10 * time.Second
+
 func dockerCLI(ctx context.Context, stdin io.Reader, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd.WaitDelay = waitDelay
 	var out, errOut bytes.Buffer
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, &out, &errOut
 	if err := cmd.Run(); err != nil {
@@ -33,7 +37,9 @@ const (
 	labelJob  = "boks.ci.job"
 	labelSet  = "boks.ci.set"
 	labelPart = "boks.ci.part"
-	partJob   = "job"
+	// The parts besides the sidecars, which go by their own names.
+	partJob    = "job"
+	partVolume = "volume"
 )
 
 // jitFile is where the job container finds the config of its runner. A file and not an option: the options of a
@@ -53,7 +59,7 @@ func labels(name, set, part string) []string {
 
 // volumeArgs, sidecarArgs and jobArgs are the whole command lines of a job, so a test can hold them to a pattern.
 func volumeArgs(name string, set Set, suffix string, opts []string) []string {
-	a := append([]string{"volume", "create"}, labels(name, set.String(), "volume")...)
+	a := append([]string{"volume", "create"}, labels(name, set.String(), partVolume)...)
 	return append(append(a, expand(name, opts)...), name+"-"+suffix)
 }
 
@@ -138,6 +144,12 @@ func (d docker) start(ctx context.Context, name string, set Set, r Role, jit str
 	if _, err := d(ctx, &b, "cp", "-a", "-", name+":"+home); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Not cut off by a stop: docker may have started the job by then, and it would be taken for one that failed.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
 	_, err := d(ctx, nil, "start", name)
 	return err
 }

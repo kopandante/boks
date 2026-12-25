@@ -34,7 +34,9 @@ type Config struct {
 	// Metrics is a node_exporter textfile; empty writes none.
 	Metrics string `yaml:"metrics"`
 	// Probe must succeed on the host before each job: the check that the network guard is in force.
-	Probe  []string        `yaml:"probe"`
+	Probe []string `yaml:"probe"`
+	// Mounts are the paths of the host a job may see, read-only.
+	Mounts []string        `yaml:"mounts"`
 	Images []Image         `yaml:"images"`
 	Roles  map[string]Role `yaml:"roles"`
 	Sets   []Set           `yaml:"sets"`
@@ -55,7 +57,7 @@ type Role struct {
 	Image string            `yaml:"image"`
 	Run   []string          `yaml:"run"`
 	Env   map[string]string `yaml:"env"`
-	// Max is how many jobs of one set run at once; 1 when absent.
+	// Max is how many containers of one set are up at once; 1 when absent.
 	Max int `yaml:"max"`
 	// Volumes are created for the job and removed with it: the suffix of the name -> options of docker volume create.
 	Volumes map[string][]string `yaml:"volumes"`
@@ -122,20 +124,25 @@ func (c *Config) validate() error {
 		if r.Max < 0 {
 			bad("roles.%s: max is negative", name)
 		}
-		if err := forbidden(r.Run); err != nil {
+		if err := c.checkRun(r.Run); err != nil {
 			bad("roles.%s: %w", name, err)
 		}
+		parts := map[string]bool{partJob: true, partVolume: true}
 		for _, s := range r.Sidecars {
-			if !nameRE.MatchString(s.Name) || s.Image == "" {
-				bad("roles.%s: a sidecar needs a name and an image", name)
+			if !nameRE.MatchString(s.Name) || s.Image == "" || parts[s.Name] {
+				bad("roles.%s: a sidecar needs an image and a name of its own, not %q", name, s.Name)
 			}
-			if err := forbidden(s.Run); err != nil {
+			parts[s.Name] = true
+			if err := c.checkRun(s.Run); err != nil {
 				bad("roles.%s.%s: %w", name, s.Name, err)
 			}
 		}
-		for v := range r.Volumes {
+		for v, opts := range r.Volumes {
 			if !nameRE.MatchString(v) {
 				bad("roles.%s: volume %q is not a name", name, v)
+			}
+			if err := checkVolume(opts); err != nil {
+				bad("roles.%s.%s: %w", name, v, err)
 			}
 		}
 	}
@@ -155,21 +162,54 @@ func (c *Config) validate() error {
 	return errors.Join(errs...)
 }
 
-// forbidden refuses the options that would hand a job the host: a job runs the code of a pull request.
-func forbidden(run []string) error {
-	for i, a := range run {
-		name, value, eq := strings.Cut(a, "=")
-		if !eq && i+1 < len(run) {
-			value = run[i+1]
+// allowed are the options of docker run a role may use, each with a value. A list of what is allowed and not of what is
+// not: a job runs the code of a pull request, and docker has more ways to hand it the host than a list would name.
+var allowed = map[string]bool{
+	"--cpus": true, "--memory": true, "--pids-limit": true, "--shm-size": true, "--cgroup-parent": true,
+	"--network": true, "--dns": true, "--tmpfs": true, "-v": true, "-e": true, "--group-add": true, "--security-opt": true,
+}
+
+func (c *Config) checkRun(run []string) error {
+	for i := 0; i < len(run); i++ {
+		name, value, eq := strings.Cut(run[i], "=")
+		if !allowed[name] {
+			return fmt.Errorf("option %q is not allowed", run[i])
 		}
-		switch {
-		case name == "--privileged":
-			return errors.New("--privileged gives a job the host")
-		case strings.Contains(a, "docker.sock"):
-			return errors.New("docker.sock gives a job the host")
-		case slices.Contains([]string{"--network", "--net", "--pid", "--ipc", "--userns", "--uts"}, name) && value == "host":
-			return fmt.Errorf("%s host gives a job the host", name)
+		if !eq {
+			if i++; i == len(run) {
+				return fmt.Errorf("option %s has no value", name)
+			}
+			value = run[i]
 		}
+		value = strings.ReplaceAll(value, "{job}", "job")
+		switch name {
+		case "--network":
+			if n := strings.TrimPrefix(value, "container:"); value == "host" || !nameRE.MatchString(n) {
+				return fmt.Errorf("network %q is not allowed", value)
+			}
+		case "-v":
+			src, _, _ := strings.Cut(value, ":")
+			if !nameRE.MatchString(src) && !(slices.Contains(c.Mounts, src) && strings.HasSuffix(value, ":ro")) {
+				return fmt.Errorf("mount %q: neither a named volume nor a path of mounts with :ro", value)
+			}
+		}
+	}
+	return nil
+}
+
+// checkVolume takes a plain volume or one in memory; the local driver can also bind a path of the host.
+func checkVolume(opts []string) error {
+	for i, o := range opts {
+		if i%2 == 0 && o == "--opt" && i+1 < len(opts) {
+			continue
+		}
+		if i%2 == 1 && (o == "type=tmpfs" || o == "device=tmpfs" || strings.HasPrefix(o, "o=") && !strings.Contains(o, "bind")) {
+			continue
+		}
+		return fmt.Errorf("volume option %q is not allowed", o)
+	}
+	if len(opts) > 0 && !slices.Contains(opts, "type=tmpfs") {
+		return errors.New("a volume with options is one of type=tmpfs")
 	}
 	return nil
 }

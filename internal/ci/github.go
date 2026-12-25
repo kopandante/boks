@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/actions/scaleset"
 	"github.com/actions/scaleset/listener"
@@ -23,7 +24,10 @@ type hub interface {
 	Remove(ctx context.Context, name string) error
 }
 
-var errBusy = errors.New("the runner is running a job")
+var (
+	errBusy         = errors.New("the runner is running a job")
+	errSessionTaken = errors.New("another dispatcher, or this one before its restart, still holds the session")
+)
 
 // scaleSet talks to GitHub for one scale set.
 type scaleSet struct {
@@ -60,7 +64,7 @@ func connect(ctx context.Context, c *Config, set Set, appID, key string, log *sl
 		GitHubConfigURL: "https://github.com/" + c.Owner + "/" + set.Repo,
 		GitHubAppAuth:   scaleset.GitHubAppAuth{ClientID: appID, InstallationID: c.App.Installation, PrivateKey: key},
 		SystemInfo:      scaleset.SystemInfo{System: "boks", Subsystem: "ci"},
-	}, scaleset.WithHTTPClient(&http.Client{Transport: narrow{repo: set.Repo, next: scaleset.DefaultTransport()}}),
+	}, scaleset.WithHTTPClient(&http.Client{Timeout: time.Minute, Transport: narrow{repo: set.Repo, next: scaleset.DefaultTransport()}}),
 		scaleset.WithLogger(log))
 	if err != nil {
 		return nil, err
@@ -101,11 +105,18 @@ func sameLabels(a, b []scaleset.Label) bool {
 // listen holds the session of the set until ctx ends or the session fails.
 func (s *scaleSet) listen(ctx context.Context, owner string, max int, scale func(context.Context, listener.Client, *scaleset.RunnerScaleSetMessage) error) error {
 	session, err := s.MessageSessionClient(ctx, s.id, owner)
+	if errors.Is(err, scaleset.ConflictError) {
+		return errSessionTaken
+	}
 	if err != nil {
 		return fmt.Errorf("open the session: %w", err)
 	}
 	// A session left open keeps the next one out with 409, so it is closed even when ctx has ended.
-	defer session.Close(context.WithoutCancel(ctx))
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		session.Close(ctx)
+	}()
 	l, err := listener.New(session, listener.Config{ScaleSetID: s.id, MaxRunners: max})
 	if err != nil {
 		return err

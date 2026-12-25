@@ -17,9 +17,15 @@ import (
 	"github.com/actions/scaleset/listener"
 )
 
-// spareAfter is how long a runner nobody asked for any more is kept: GitHub takes a job back and gives it again
-// within that time, and the runner is still there for it.
-const spareAfter = 2 * time.Minute
+const (
+	// spareAfter is how long a runner nobody asked for any more is kept: GitHub takes a job back and gives it again
+	// within that time, and the runner is still there for it.
+	spareAfter = 2 * time.Minute
+	// doneAfter is how long a container may outlive the job GitHub calls ended.
+	doneAfter = time.Minute
+	// launchIn bounds a launch: one that hangs would count as a runner for good.
+	launchIn = 10 * time.Minute
+)
 
 // worker keeps as many runners of one set as GitHub asks for.
 type worker struct {
@@ -41,8 +47,9 @@ type worker struct {
 type runner struct {
 	since time.Time
 	busy  bool
-	// done: GitHub reported the end of its job, and the container is on its way out. It takes no other job.
-	done bool
+	// done is when GitHub reported the end of its job or forgot it. It takes no other job, and its container is on
+	// its way out, but holds its place under the limit until it is gone: some roles share a volume between jobs.
+	done time.Time
 }
 
 func (w *worker) max() int { return max(w.role.Max, 1) }
@@ -51,7 +58,7 @@ func (w *worker) max() int { return max(w.role.Max, 1) }
 func decide(desired, limit int, runners map[string]*runner, now time.Time) (start int, spare []string) {
 	alive := 0
 	for name, r := range runners {
-		if r.done {
+		if !r.done.IsZero() {
 			continue
 		}
 		alive++
@@ -61,7 +68,7 @@ func decide(desired, limit int, runners map[string]*runner, now time.Time) (star
 	}
 	want := min(desired, limit)
 	if alive <= want {
-		return want - alive, nil
+		return max(min(want-alive, limit-len(runners)), 0), nil
 	}
 	sort.Slice(spare, func(i, j int) bool { return runners[spare[i]].since.Before(runners[spare[j]].since) })
 	return 0, spare[:min(len(spare), alive-want)]
@@ -96,7 +103,7 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 	}
 	for _, j := range m.JobCompletedMessages {
 		if r := w.runners[j.RunnerName]; r != nil {
-			r.done = true
+			r.done = time.Now()
 		}
 		w.log.Info("job completed", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID, "result", j.Result)
 	}
@@ -123,7 +130,7 @@ func (w *worker) reconcile(ctx context.Context) {
 		w.wg.Go(func() {
 			if err := w.launch(ctx, h, name); err != nil {
 				w.log.Error("runner not started", "runner", name, "err", err)
-				w.finish(name)
+				w.finish(ctx, name)
 				return
 			}
 			w.watch(ctx, name)
@@ -133,11 +140,12 @@ func (w *worker) reconcile(ctx context.Context) {
 		// GitHub refuses to forget a runner that has a job; only then is it known to be free to stop.
 		switch err := h.Remove(ctx, name); {
 		case errors.Is(err, errBusy):
-			w.mark(name)
+			w.mark(name, func(r *runner) { r.busy = true })
 		case err != nil:
 			w.log.Error("spare runner not removed", "runner", name, "err", err)
 		default:
 			w.log.Info("spare runner removed", "runner", name)
+			w.mark(name, func(r *runner) { r.done = time.Now() })
 			if _, err := w.docker(ctx, nil, "kill", name); err != nil {
 				w.log.Warn("spare runner's container", "runner", name, "err", err)
 			}
@@ -145,11 +153,11 @@ func (w *worker) reconcile(ctx context.Context) {
 	}
 }
 
-func (w *worker) mark(name string) {
+func (w *worker) mark(name string, set func(*runner)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if r := w.runners[name]; r != nil {
-		r.busy = true
+		set(r)
 	}
 }
 
@@ -161,8 +169,12 @@ func runnerName(machine, repo string) string {
 }
 
 func (w *worker) launch(ctx context.Context, h hub, name string) error {
+	ctx, cancel := context.WithTimeout(ctx, launchIn)
+	defer cancel()
 	if len(w.probe) > 0 {
-		out, err := exec.CommandContext(ctx, w.probe[0], w.probe[1:]...).CombinedOutput()
+		cmd := exec.CommandContext(ctx, w.probe[0], w.probe[1:]...)
+		cmd.WaitDelay = waitDelay
+		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("probe: %w: %s", err, strings.TrimSpace(string(out)))
 		}
@@ -181,57 +193,95 @@ func (w *worker) launch(ctx context.Context, h hub, name string) error {
 // watch waits for the job's container to end and clears up. A sidecar that died takes the job with it: a check whose
 // database is gone would only wait for its timeout. When ctx ends the job goes on, for the next dispatcher to adopt.
 func (w *worker) watch(ctx context.Context, name string) {
-	missing := 0
-	for {
-		select {
-		case <-ctx.Done():
+	// What the job came up with, not what its role lists now: an adopted job may be of an earlier config.
+	sidecars := map[string]bool{}
+	for down := 0; down < 2; {
+		if !sleep(ctx, w.poll) {
 			return
-		case <-time.After(w.poll):
 		}
-		parts, err := w.docker.parts(ctx, name)
+		ask, cancel := context.WithTimeout(ctx, time.Minute)
+		parts, err := w.docker.parts(ask, name)
+		cancel()
 		if err != nil {
-			w.log.Warn("docker does not answer", "runner", name, "err", err)
+			if ctx.Err() == nil {
+				w.log.Warn("docker does not answer", "runner", name, "err", err)
+			}
 			continue
 		}
-		if parts[partJob] != "running" {
+		if parts[partJob] != "running" || w.overdue(name) {
 			break
 		}
-		if missing = w.missing(name, parts, missing); missing > 1 {
+		for p := range parts {
+			sidecars[p] = true
+		}
+		before := down
+		for p := range sidecars {
+			if parts[p] != "running" {
+				w.log.Warn("sidecar is down", "runner", name, "sidecar", p)
+				down = before + 1
+			}
+		}
+		if down == before {
+			down = 0
+		}
+	}
+	w.finish(ctx, name)
+}
+
+func (w *worker) overdue(name string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r := w.runners[name]
+	return r != nil && !r.done.IsZero() && time.Since(r.done) > doneAfter
+}
+
+// finish removes what is left of a runner, and tries until it is gone: nobody else knows of it before the next start.
+func (w *worker) finish(ctx context.Context, name string) {
+	for wait := w.poll; ; wait = min(2*wait, time.Minute) {
+		// A stop does not cut it off, or it would leave more behind.
+		rm, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		err := w.docker.remove(rm, name)
+		cancel()
+		if err == nil {
 			break
 		}
-	}
-	w.finish(name)
-}
-
-// missing counts the polls in a row with a sidecar down.
-func (w *worker) missing(name string, parts map[string]string, before int) int {
-	for _, s := range w.role.Sidecars {
-		if parts[s.Name] != "running" {
-			w.log.Warn("sidecar is down", "runner", name, "sidecar", s.Name)
-			return before + 1
-		}
-	}
-	return 0
-}
-
-// finish removes what is left of a runner. It does not take the dispatcher's ctx: a stop in the middle would leave
-// containers behind.
-func (w *worker) finish(name string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if err := w.docker.remove(ctx, name); err != nil {
 		w.log.Error("containers left", "runner", name, "err", err)
+		if !sleep(ctx, wait) {
+			return
+		}
 	}
 	w.mu.Lock()
-	h := w.hub
+	told := w.runners[name] != nil && !w.runners[name].done.IsZero()
 	delete(w.runners, name)
 	w.mu.Unlock()
-	if h != nil {
-		if err := h.Remove(ctx, name); err != nil && !errors.Is(err, errBusy) {
-			w.log.Warn("registration left", "runner", name, "err", err)
+	w.log.Info("runner gone", "runner", name)
+	// The end of its job is in w.desired already, so what is still asked for had no place until now. A runner GitHub
+	// has not reported on yet would be counted there still; its message comes and starts the next.
+	if told && ctx.Err() == nil {
+		w.reconcile(ctx)
+	}
+	w.forget(ctx, name)
+}
+
+// forget unregisters a runner that ended without a job. After a start the set may not be connected yet.
+func (w *worker) forget(ctx context.Context, name string) {
+	for range 24 {
+		w.mu.Lock()
+		h := w.hub
+		w.mu.Unlock()
+		if h != nil {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			if err := h.Remove(ctx, name); err != nil && !errors.Is(err, errBusy) {
+				w.log.Warn("registration left", "runner", name, "err", err)
+			}
+			return
+		}
+		if w.set.Label == "" || !sleep(ctx, 5*time.Second) {
+			return
 		}
 	}
-	w.log.Info("runner gone", "runner", name)
+	w.log.Warn("registration left: the set did not connect", "runner", name)
 }
 
 // adopt takes over a job an earlier dispatcher started. One whose container never started is cleared up.
