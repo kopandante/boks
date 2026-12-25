@@ -583,8 +583,8 @@ func TestDeployToOneServerAsksNoCheckFirst(t *testing.T) {
 	if err := dispatch(context.Background(), cfg, []string{"deploy", "v2"}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	if first := a.calls[0]; !strings.HasPrefix(first, "sh -c [ ! -d /tmp/boks-bot.lock ]") {
-		t.Errorf("want the deploy itself to come first, got %s", first)
+	if len(a.calls) < 2 || !strings.HasPrefix(a.calls[0], "docker ps -a --filter label=boks.app=bot ") || !strings.HasPrefix(a.calls[1], "sh -c [ ! -d /tmp/boks-bot.lock ]") {
+		t.Errorf("want the deploy itself to come first, got %v", a.calls)
 	}
 }
 

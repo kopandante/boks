@@ -43,9 +43,18 @@ func Upload(ctx context.Context, r Runner, content []byte, remotePath string) er
 // run something that never existed. The rename also waits for the byte count: a connection that
 // drops mid-transfer ends `cat` with a plain end of input, which it reports as success.
 func UploadAtomic(ctx context.Context, r Runner, content []byte, remotePath string) error {
+	return UploadAtomicUnder(ctx, r, content, remotePath, "")
+}
+
+// UploadAtomicUnder is UploadAtomic that runs the shell step before, if there is one, between the check of the
+// content, by then in <remotePath>.tmp, and the rename. What it opens stays open until the rename is done.
+func UploadAtomicUnder(ctx context.Context, r Runner, content []byte, remotePath, before string) error {
+	if before != "" {
+		before = " && " + before
+	}
 	tmp := Quote(remotePath + ".tmp")
 	script := "umask 077 && mkdir -p " + Quote(path.Dir(remotePath)) + " && cat > " + tmp +
-		" && { [ $(($(wc -c < " + tmp + "))) -eq " + strconv.Itoa(len(content)) + " ] || { rm -f " + tmp + "; exit 1; }; }" +
+		" && { [ $(($(wc -c < " + tmp + "))) -eq " + strconv.Itoa(len(content)) + " ] || { rm -f " + tmp + "; exit 1; }; }" + before +
 		" && mv " + tmp + " " + Quote(remotePath)
 	if _, err := r.Pipe(ctx, content, "sh", "-c", script); err != nil {
 		return fmt.Errorf("write %s: %w", remotePath, err)
@@ -58,8 +67,17 @@ func UploadAtomic(ctx context.Context, r Runner, content []byte, remotePath stri
 // ending mid-line; the new content then starts on a line of its own instead of being glued to that
 // fragment, which would make a reader skip both.
 func Append(ctx context.Context, r Runner, content []byte, remotePath string) error {
+	return AppendUnder(ctx, r, content, remotePath, "")
+}
+
+// AppendUnder is Append that runs the shell step lock, if there is one, once the file's directory is there and
+// before the file is touched. What it opens stays open until the line is written.
+func AppendUnder(ctx context.Context, r Runner, content []byte, remotePath, lock string) error {
 	q := Quote(remotePath)
-	script := "umask 077 && mkdir -p " + Quote(path.Dir(remotePath)) +
+	if lock != "" {
+		lock = " && " + lock
+	}
+	script := "umask 077 && mkdir -p " + Quote(path.Dir(remotePath)) + lock +
 		" && { if [ -s " + q + " ] && [ -n \"$(tail -c 1 " + q + ")\" ]; then echo >> " + q + "; fi; } && cat >> " + q
 	if _, err := r.Pipe(ctx, content, "sh", "-c", script); err != nil {
 		return fmt.Errorf("append %s: %w", remotePath, err)

@@ -99,12 +99,12 @@ func Run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	seen, err := idle(ctx, r, cfg.App)
+	seen, copies, err := idle(ctx, r, cfg.App)
 	if err != nil {
 		return err
 	}
 	return put(ctx, r, log, cfg, launch{
-		action: "deploy", again: "boks deploy " + tag, tag: tag, ref: cfg.Image + ":" + tag, pull: true, seen: seen,
+		action: "deploy", again: "boks deploy " + tag, tag: tag, ref: cfg.Image + ":" + tag, pull: true, seen: seen, copies: copies,
 		start: func(ctx context.Context, name, image string, named bool, g *guard) error {
 			return start(ctx, r, log, cfg, name, tag, image, named, g, o.Env, o.Files)
 		},
@@ -127,6 +127,8 @@ type launch struct {
 	ref   string // the image asked for; what runs is what it meant once it was on the server (pinned)
 	pull  bool
 	seen  string // what served when the operation began (idle)
+	// copies are the app's containers, by name, when the operation began (idle).
+	copies []string
 	// stopFirst is a vote for stop-first from outside the release being put in place: today's
 	// config, for a rollback to a release that recorded overlap.
 	stopFirst bool
@@ -248,6 +250,12 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	old, err := containers(ctx, r, cfg.App)
 	if err != nil {
 		return err
+	}
+	// A run may put its copy up and fail to record it: the record of what serves is then as it was, and only
+	// the copy tells (boks#243). One that does not run was left by a run that failed, and is retired as ever.
+	if i := slices.IndexFunc(old, func(c container) bool { return c.up() && !slices.Contains(l.copies, c.name) }); i >= 0 {
+		return fmt.Errorf("another run started %s, a copy of %s, while this one was getting its image, and did not record it as serving; "+
+			"nothing of the app was changed: run `%s` if this version is still the one wanted", old[i].name, cfg.App, l.again)
 	}
 	// An app that drops its routes on a server still on kamal-proxy: its routes there are kamal-proxy's,
 	// which this boks does not touch, and retiring the copies they dial would leave them answering 502
@@ -1196,16 +1204,23 @@ func inProgress(app string) error {
 	return fmt.Errorf("another deploy of %s seems to be in progress (run `boks unlock` to clear %s)", app, lockPath(app))
 }
 
-// idle refuses while another run holds the app's lock, before anything is pulled, and says what serves now.
-func idle(ctx context.Context, r remote.Runner, app string) (string, error) {
+// idle refuses while another run holds the app's lock, before anything is pulled, and says what serves now and
+// which containers the app has. Those are listed before the lock is looked at: a copy started since is then
+// either not among them or under a lock that is seen.
+func idle(ctx context.Context, r remote.Runner, app string) (seen string, copies []string, err error) {
+	cs, err := containers(ctx, r, app)
+	if err != nil {
+		return "", nil, err
+	}
 	out, err := r.Run(ctx, "sh", "-c", "[ ! -d "+lockPath(app)+" ] || echo held")
 	if err != nil {
-		return "", fmt.Errorf("looking for another deploy of %s: %w", app, err)
+		return "", nil, fmt.Errorf("looking for another deploy of %s: %w", app, err)
 	}
 	if strings.TrimSpace(out) == "held" {
-		return "", inProgress(app)
+		return "", nil, inProgress(app)
 	}
-	return servingNow(ctx, r, app)
+	seen, err = servingNow(ctx, r, app)
+	return seen, names(cs), err
 }
 
 // servingNow is the record of the release and the copy that serve, "" when there is none.
@@ -1938,7 +1953,7 @@ func retire(ctx context.Context, r remote.Runner, log io.Writer, old []string) {
 // never goes. What is still there afterwards — named by a release, used by a container, a failed
 // removal — stays on the list for the next deploy. A failure costs disk, not the operation.
 func prune(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, current string) {
-	imgs, err := release.Images(ctx, r, cfg.App)
+	imgs, read, err := release.Images(ctx, r, cfg.App)
 	if err != nil {
 		fmt.Fprintf(log, "warning: could not read the app's images: %v\n", err)
 		return
@@ -1982,7 +1997,7 @@ func prune(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Conf
 			left = append(left, img)
 		}
 	}
-	if err := release.SetImages(ctx, r, cfg.App, left); err != nil {
+	if err := release.SetImages(ctx, r, cfg.App, left, read); err != nil {
 		fmt.Fprintf(log, "warning: could not update the app's images: %v\n", err)
 	}
 }

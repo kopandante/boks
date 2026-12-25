@@ -444,36 +444,44 @@ type Image struct {
 // an image this app's to remove; a repository many apps share says nothing about whose a tag is.
 func ImagesPath(app string) string { return path.Join(Dir(app), "images.jsonl") }
 
+// lockList is the shell step that keeps the app's list of images to one writer: a run refused the app's lock adds
+// the image it pulled while the holder of that lock rewrites the list (boks#243). The lock is on the app's
+// directory, so it leaves no file. Without flock on the server a line can still be lost.
+func lockList(app string) string {
+	return "exec 9<" + remote.Quote(Dir(app)) + " && { ! command -v flock >/dev/null || flock -w 60 9; }"
+}
+
 // AddImage adds img to the app's images.
 func AddImage(ctx context.Context, r remote.Runner, app string, img Image) error {
 	line, err := json.Marshal(img)
 	if err != nil {
 		return err
 	}
-	return remote.Append(ctx, r, append(line, '\n'), ImagesPath(app))
+	return remote.AppendUnder(ctx, r, append(line, '\n'), ImagesPath(app), lockList(app))
 }
 
 // Images reads the app's images, each once. A line that does not parse is skipped: an append cut
-// short leaves one, and the rest of the list is still good.
-func Images(ctx context.Context, r remote.Runner, app string) ([]Image, error) {
+// short leaves one, and the rest of the list is still good. read is how much of the list this was, for SetImages.
+func Images(ctx context.Context, r remote.Runner, app string) (imgs []Image, read int, err error) {
 	// Absent is an empty list; a list that is there and cannot be read is an error, not one.
 	q := remote.Quote(ImagesPath(app))
 	out, err := r.Run(ctx, "sh", "-c", "if [ -e "+q+" ]; then cat "+q+"; fi")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	var imgs []Image
+	out = strings.TrimSpace(out)
 	for _, line := range strings.Split(out, "\n") {
 		var img Image
 		if json.Unmarshal([]byte(line), &img) == nil && img.Image != "" && !slices.Contains(imgs, img) {
 			imgs = append(imgs, img)
 		}
 	}
-	return imgs, nil
+	return imgs, len(out), nil
 }
 
-// SetImages replaces the app's images with imgs.
-func SetImages(ctx context.Context, r remote.Runner, app string, imgs []Image) error {
+// SetImages replaces with imgs the part of the app's list that Images read; the lines added since stay. The
+// caller holds the app's lock, so nobody else replaces the list.
+func SetImages(ctx context.Context, r remote.Runner, app string, imgs []Image, read int) error {
 	var body []byte
 	for _, img := range imgs {
 		line, err := json.Marshal(img)
@@ -482,7 +490,10 @@ func SetImages(ctx context.Context, r remote.Runner, app string, imgs []Image) e
 		}
 		body = append(append(body, line...), '\n')
 	}
-	return remote.UploadAtomic(ctx, r, body, ImagesPath(app))
+	list := ImagesPath(app)
+	// Past what was read there is its line's end, and then what was added.
+	added := "tail -c +" + strconv.Itoa(read+2) + " " + remote.Quote(list)
+	return remote.UploadAtomicUnder(ctx, r, body, list, lockList(app)+" && "+added+" >> "+remote.Quote(list+".tmp"))
 }
 
 // claimsDir holds the repositories that runs are getting an image from, a file a run. A run pulls without

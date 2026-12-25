@@ -107,16 +107,22 @@ func TestRunnerSkipsWithAReason(t *testing.T) {
 	}
 }
 
-// While a deploy of the app holds its lock the serving copy is about to change: skip.
-func TestRunnerSkipsDuringADeploy(t *testing.T) {
+// While a deploy of the app holds its lock, a directory, or the cleanup of a cut one does, a file, the
+// serving copy is about to change: skip.
+func TestRunnerSkipsWhileTheLockIsHeld(t *testing.T) {
 	lock := "/tmp/boks-rjob3.lock"
-	if err := os.Mkdir(lock, 0o755); err != nil {
-		t.Skip("cannot create the deploy lock: ", err)
-	}
-	defer os.Remove(lock)
-	out := runRunner(t, "rjob3", func(home, _ string) { serve(home, "rjob3", "r-1", "c", "true") })
-	if !strings.Contains(out, "skip: a deploy of rjob3 is in progress") || strings.Contains(out, "exec in") {
-		t.Errorf("want a skip during the deploy:\n%s", out)
+	for holder, take := range map[string]func() error{
+		"deploy":  func() error { return os.Mkdir(lock, 0o755) },
+		"cleanup": func() error { return os.WriteFile(lock, []byte("token 1\n"), 0o600) },
+	} {
+		if err := take(); err != nil {
+			t.Skip("cannot create the deploy lock: ", err)
+		}
+		out := runRunner(t, "rjob3", func(home, _ string) { serve(home, "rjob3", "r-1", "c", "true") })
+		os.Remove(lock)
+		if !strings.Contains(out, "skip: a deploy of rjob3 is in progress") || strings.Contains(out, "exec in") {
+			t.Errorf("%s: want a skip:\n%s", holder, out)
+		}
 	}
 }
 

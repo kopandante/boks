@@ -207,7 +207,7 @@ func TestRollbackRefusesNetworksThatDoNotMatchTheUses(t *testing.T) {
 	} {
 		f := demoReleases(t, `{"version":4,`+v1Release+`,`+body+`}`)
 		err := Rollback(context.Background(), f, io.Discard, parse(t, onePort), "", fixed)
-		if err == nil || !strings.Contains(err.Error(), "cannot be reproduced") || f.has("docker") {
+		if err == nil || !strings.Contains(err.Error(), "cannot be reproduced") || f.touched() {
 			t.Errorf("%s: want a refusal before anything changes, got %v", name, err)
 		}
 	}
