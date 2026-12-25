@@ -15,7 +15,9 @@ package gate
 // offices share one, and a bot behind it closed the site to its neighbours for a day (kopandante/todo#505).
 // Nor the address with the signature: a request that matches again is refused without a ban, and the bot's
 // other requests, whose headers are clean, would pass. So a bot that changes its User-Agent leaves its ban,
-// not the signature; and a neighbour whose User-Agent is the bot's to the letter shares its ban. An address
+// not the signature; and a neighbour whose User-Agent is the bot's to the letter shares its ban. An IPv6
+// address is its /64 here, as page_first's and static_rhythm's: a line is given the whole of it, so a bot
+// left its ban by taking the next address (boks#217). An address
 // that matched under more than maxAgents User-Agents is a bot making them up, and is banned whole. An
 // enforced signature that matches is the verdict whatever signature in log matches too. The bans are asked while the group has signature_ban and one signature
 // at least in enforce: a reload that moves them all to log or off, or drops signature_ban, lifts the
@@ -26,7 +28,7 @@ package gate
 // partner's read with a valid Bearer are never matched nor banned.
 
 import (
-	"container/list"
+	"container/heap"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -35,6 +37,7 @@ import (
 	"regexp"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -79,8 +82,8 @@ const (
 	// maxBanned bounds the addresses with a ban at once over every group: a day of the scraper is about
 	// 1 500 addresses, and an entry is under a kilobyte at most.
 	maxBanned = 200_000
-	// maxAgents is how many User-Agents of an address are banned one by one; the next to match bans the
-	// address whole. Only requests an enforced signature matches count, which no browser of the visitors
+	// maxAgents is how many User-Agents of an address, or of an IPv6 /64, are banned one by one; the next
+	// to match bans the address whole. Only requests an enforced signature matches count, which no browser of the visitors
 	// sends: a bot that makes up its User-Agent gets there in as many requests, and the neighbours of an
 	// operator's address do not, were a signature to take a browser of theirs by mistake, until so many
 	// different ones of them matched within one signature_ban. A bot with fewer names has each of them banned.
@@ -224,8 +227,11 @@ func (h *Handler) signed(r *http.Request, p, ip string) (decision, bool) {
 		return decision{}, false
 	}
 	now, noBan := h.now(), h.noBan(a)
-	if h.SignatureBan != 0 && !noBan && h.enforces() && h.banStore().banned(h.Name, a, r.UserAgent(), now) {
-		return deny("signature_ban", forbidden), true
+	if h.SignatureBan != 0 && h.enforces() {
+		h.tellEvicted(now)
+		if !noBan && h.banStore().banned(h.Name, a, r.UserAgent(), now) {
+			return deny("signature_ban", forbidden), true
+		}
 	}
 	s := h.matching(r, p, a)
 	if s == nil {
@@ -290,13 +296,8 @@ func (h *Handler) banMatched(r *http.Request, a netip.Addr, s *Signature, now ti
 		return
 	}
 	until := now.Add(time.Duration(h.SignatureBan))
-	did, evicted := h.banStore().ban(h.Name, a, r.UserAgent(), until, now)
-	if evicted > 0 {
-		h.logger.Error("too many addresses banned by signature: the oldest bans end before their time",
-			zap.Int("evicted", evicted), zap.Int("max", maxBanned))
-	}
 	var msg string
-	switch did {
+	switch h.banStore().ban(h.Name, a, r.UserAgent(), until, now) {
 	case banClient:
 		msg = "client banned by signature: this User-Agent from this address"
 	case banAddress:
@@ -307,6 +308,15 @@ func (h *Handler) banMatched(r *http.Request, a netip.Addr, s *Signature, now ti
 	h.logger.Info(msg, zap.String("group", h.Name), zap.String("signature", s.Name),
 		zap.String("ip", a.String()), zap.String("host", r.Host), zap.String("path", r.URL.Path),
 		zap.String("user_agent", sample(r.UserAgent())), zap.String("until", until.UTC().Format(time.RFC3339)))
+}
+
+// tellEvicted writes how many bans the full store gave up, once a banReportEvery at most. It is asked on
+// every request, not on a ban alone: the last of a burst are told by whoever comes after it.
+func (h *Handler) tellEvicted(now time.Time) {
+	if n := h.banStore().untold(now); n > 0 {
+		h.logger.Error("too many addresses banned by signature: the bans nearest their end are lifted before it",
+			zap.Int64("evicted", n), zap.Int("max", maxBanned))
+	}
 }
 
 func (h *Handler) banStore() *banStore {
@@ -339,48 +349,70 @@ type agentBan struct {
 	until int64 // Unix nanoseconds
 }
 
-// addrBans are the bans of one address in a group: of its User-Agents, no more than maxAgents, or of the
+// addrBans are the bans of one address in a group: of its User-Agents, no more than maxAgents, and of the
 // whole address until all.
 type addrBans struct {
 	key    banKey
 	agents []agentBan
 	all    int64
+	end    int64 // when the last of them is over
+	at     int   // its place in the store's byEnd
 }
 
-// over says whether every ban of the address is over at now.
-func (b *addrBans) over(now int64) bool {
-	return b.all <= now && !slices.ContainsFunc(b.agents, func(g agentBan) bool { return g.until > now })
+// byEnd is a heap of the addresses, the one whose bans are over first at its root.
+type byEnd []*addrBans
+
+func (h byEnd) Len() int           { return len(h) }
+func (h byEnd) Less(i, j int) bool { return h[i].end < h[j].end }
+func (h byEnd) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].at, h[j].at = i, j
+}
+
+func (h *byEnd) Push(x any) {
+	b := x.(*addrBans)
+	b.at = len(*h)
+	*h = append(*h, b)
+}
+
+func (h *byEnd) Pop() any {
+	last := len(*h) - 1
+	b := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return b
 }
 
 // banStore is the clients banned by signature. No call walks it, however full it is: its mutex is also
-// every visitor's, on every site of the server (boks#216). The addresses are linked in the order of their
-// last ban, and a full store gives up the oldest for a new one — a bot let go that way is banned again by
+// every visitor's, on every site of the server (boks#216). The addresses are a heap by the end of their bans,
+// as the groups' signature_ban may differ (boks#218): a full store gives up one whose bans are over while
+// there is any, then the live one nearest its end — a bot let go that way is banned again by
 // its next match, while a new bot refused for want of room would go free on every request that does not.
 type banStore struct {
 	mu    sync.Mutex
 	seed  maphash.Seed // the hashes', drawn by the process: no client can write a User-Agent that has another's
-	of    map[banKey]*list.Element
-	order *list.List // of *addrBans, the one banned longest ago first
+	of    map[banKey]*addrBans
+	order byEnd
 	max   int
-	// evicted is how many addresses lost a ban not yet over since reported, when that was last told.
-	evicted  int
+	// evicted is how many addresses lost a ban not yet over since reported, when that was last told. It is
+	// written under mu, and read without it by every request.
+	evicted  atomic.Int64
 	reported time.Time
 }
 
 func newBanStore() *banStore {
-	return &banStore{seed: maphash.MakeSeed(), of: map[banKey]*list.Element{}, order: list.New(), max: maxBanned}
+	return &banStore{seed: maphash.MakeSeed(), of: map[banKey]*addrBans{}, max: maxBanned}
 }
 
 // banned says whether the client of a with User-Agent ua is banned in group at now.
 func (s *banStore) banned(group string, a netip.Addr, ua string, now time.Time) bool {
-	g, n := maphash.String(s.seed, ua), now.UnixNano()
+	k, g, n := pageKey(group, a), maphash.String(s.seed, ua), now.UnixNano()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e := s.of[banKey{group, a}]
-	if e == nil {
+	b := s.of[k]
+	if b == nil {
 		return false
 	}
-	b := e.Value.(*addrBans)
 	return b.all > n || slices.ContainsFunc(b.agents, func(x agentBan) bool { return x.agent == g && x.until > n })
 }
 
@@ -394,49 +426,70 @@ const (
 )
 
 // ban bans the client of a with User-Agent ua in group until then, and the whole address when maxAgents
-// others of it are banned already. evicted, when not 0, is how many addresses the full store gave up
-// before their time since it last said so, once a banReportEvery at most.
-func (s *banStore) ban(group string, a netip.Addr, ua string, until, now time.Time) (did banResult, evicted int) {
-	k, g, n, end := banKey{group, a}, maphash.String(s.seed, ua), now.UnixNano(), until.UnixNano()
+// others of it are banned already. It ends no ban of the address before its time: until may be nearer than
+// theirs, a reload having made signature_ban shorter.
+func (s *banStore) ban(group string, a netip.Addr, ua string, until, now time.Time) banResult {
+	k, g, n, end := pageKey(group, a), maphash.String(s.seed, ua), now.UnixNano(), until.UnixNano()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Two of the oldest whose bans are over go with each ban: more than a ban adds, so they do not pile up.
+	// Two whose bans are over go with each ban: more than a ban adds, so they do not pile up.
 	for range 2 {
-		if e := s.order.Front(); e != nil && e.Value.(*addrBans).over(n) {
-			s.drop(e)
+		if len(s.order) > 0 && s.order[0].end <= n {
+			s.dropFirst()
 		}
 	}
-	e := s.of[k]
-	if e == nil {
+	b := s.of[k]
+	if b == nil {
 		if len(s.of) >= s.max {
-			s.drop(s.order.Front())
-			s.evicted++
+			s.dropFirst()
+			s.evicted.Add(1)
 		}
-		s.of[k] = s.order.PushBack(&addrBans{key: k, agents: []agentBan{{g, end}}})
-		if s.evicted > 0 && now.Sub(s.reported) >= banReportEvery {
-			evicted, s.evicted, s.reported = s.evicted, 0, now
-		}
-		return banClient, evicted
+		b = &addrBans{key: k, agents: []agentBan{{g, end}}, end: end}
+		s.of[k] = b
+		heap.Push(&s.order, b)
+		return banClient
 	}
-	b := e.Value.(*addrBans)
 	if b.all > n {
-		return banKnown, 0
+		return banKnown
+	}
+	if end > b.end {
+		b.end = end
+		heap.Fix(&s.order, b.at)
 	}
 	b.agents = slices.DeleteFunc(b.agents, func(x agentBan) bool { return x.until <= n })
-	s.order.MoveToBack(e)
 	if i := slices.IndexFunc(b.agents, func(x agentBan) bool { return x.agent == g }); i >= 0 {
-		b.agents[i].until = end
-		return banKnown, 0
+		b.agents[i].until = max(b.agents[i].until, end)
+		return banKnown
 	}
 	if len(b.agents) >= maxAgents {
-		b.agents, b.all = nil, end
-		return banAddress, 0
+		b.all = end
+		// Those the address's ban does not outlast stay, for the rest of their time after it.
+		b.agents = slices.DeleteFunc(b.agents, func(x agentBan) bool { return x.until <= end })
+		if len(b.agents) == 0 {
+			b.agents = nil
+		}
+		return banAddress
 	}
 	b.agents = append(b.agents, agentBan{g, end})
-	return banClient, 0
+	return banClient
 }
 
-func (s *banStore) drop(e *list.Element) {
-	delete(s.of, e.Value.(*addrBans).key)
-	s.order.Remove(e)
+// untold is how many addresses the full store gave up before their time since it last said so, 0 within
+// banReportEvery of that.
+func (s *banStore) untold(now time.Time) int64 {
+	if s.evicted.Load() == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.Sub(s.reported) < banReportEvery {
+		return 0
+	}
+	s.reported = now
+	return s.evicted.Swap(0)
+}
+
+// dropFirst drops the address whose bans are over first.
+func (s *banStore) dropFirst() {
+	delete(s.of, heap.Pop(&s.order).(*addrBans).key)
 }
