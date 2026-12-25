@@ -1258,10 +1258,11 @@ func ValidAppName(name string) bool { return nameRe.MatchString(name) && name !=
 
 // maxStopTimeout bounds stop_timeout. A stop-first deploy stops the old copies under the server's admission
 // lock, which other deploys there wait for at most five minutes (deploy.defaultAdmitWait), so every second
-// over docker's 10s is a second they may wait too. 30s covers the drain it exists for (edge kocars: 22s)
-// and adds at most 20s per stopped copy. The lock's other waits (deploy_timeout per port) are not bounded
-// by boks at all; that is older than this field.
-const maxStopTimeout = 30 * time.Second
+// over docker's 10s is a second they may wait too. 45s is what the longest drain needs (mail: its worker
+// takes 35s to finish an SMTP send, boks#91). A failed deploy stops two copies, the old and the new: 90s,
+// which with the default deploy_timeout of 60s is half of that wait. The lock's other waits (deploy_timeout
+// per port) are not bounded by boks at all (boks#53).
+const maxStopTimeout = 45 * time.Second
 
 // ValidateStopTimeout checks stop_timeout as a deploy and a rollback take it.
 func (c *Config) ValidateStopTimeout() error {
