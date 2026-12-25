@@ -71,7 +71,7 @@ func TestRunSharesConnectionsAndClosesThem(t *testing.T) {
 
 // cert pull goes through the same connections, and a command that fails still closes them.
 func TestCertPullSharesTheConnectionAndAFailureClosesIt(t *testing.T) {
-	cfg := "app: demo\nimage: x\nservers: [a, b]\ncert: {domains: ['*.x.y'], dns: cloudflare, email: a@b.c}\n"
+	cfg := "app: demo\nimage: x\nservers: [a, b]\ncert: {domains: ['*.x.y'], dns: cloudflare, email: a@b.c}\nports: [{name: web, port: 80, host: a.x.y}]\n"
 	rc, calls, _ := runWithFakeSSH(t, cfg, "1", "cert", "pull")
 	if rc != 1 {
 		t.Fatalf("want cert pull to fail on a server that refuses, got %d", rc)

@@ -515,8 +515,8 @@ func TestRollbackAsksTheHairpinOnEveryServer(t *testing.T) {
 // A CPU cap one server cannot give is found before any server changes: b has 2 CPUs, and a is not
 // even pulled to.
 func TestDeployAsksEveryServerForTheCPUsFirst(t *testing.T) {
-	a := &recorder{server: server{"docker info --format {{.NCPU}}": "8"}}
-	b := &recorder{server: server{"docker info --format {{.NCPU}}": "2"}}
+	a := &recorder{server: server{"docker info --format {{.NCPU}}": "8", noNetwork: "absent"}}
+	b := &recorder{server: server{"docker info --format {{.NCPU}}": "2", noNetwork: "absent"}}
 	fleet(t, map[string]*recorder{"a": a, "b": b}, time.Now)
 	cfg := parseConfig(t, twoServers+"cpus: 4\n")
 	err := dispatch(context.Background(), cfg, []string{"deploy", "v2"}, io.Discard)
@@ -525,6 +525,66 @@ func TestDeployAsksEveryServerForTheCPUsFirst(t *testing.T) {
 	}
 	if a.ran("docker pull") || a.ran("mkdir") || b.ran("docker pull") {
 		t.Errorf("no server may change: a %v, b %v", a.calls, b.calls)
+	}
+}
+
+// What b would refuse for — memory, a name taken on the app's network, an app it uses that is not
+// there — is found before a, which refuses nothing, is touched (boks#57).
+func TestDeployAsksEveryServerBeforeTheFirstChanges(t *testing.T) {
+	const boxes = "sh -c ids=$(docker ps -aq --no-trunc)"
+	box := func(owner, network, alias string) string {
+		return `{"id":"0123456789abcdef","name":"/` + owner + `-v1-1","hostname":"h","labels":{"boks.app":"` + owner + `"},"networks":{"` + network +
+			`":{"Aliases":["` + alias + `"],"DNSNames":null}},"running":true,"health":"healthy"}`
+	}
+	healthy := func() *recorder {
+		return &recorder{server: server{"docker inspect --type image": "[]", "docker image inspect": `["CMD","true"]`, "docker inspect --format": "healthy",
+			"cat /proc/meminfo": "MemAvailable: 8000000 kB"}}
+	}
+	for name, c := range map[string]struct {
+		cfg, want string
+		a, b      map[string]string
+	}{
+		"memory": {"memory: 1g\n", "b: preliminary memory check: bot needs 1g",
+			map[string]string{noNetwork: "absent"}, map[string]string{noNetwork: "absent", "cat /proc/meminfo": "MemAvailable: 500000 kB"}},
+		"network": {"", "b: other-v1-1 answers to bot",
+			map[string]string{noNetwork: "absent"}, map[string]string{noNetwork: "absent", boxes: box("other", "boks-bot", "bot")}},
+		"uses": {"uses: [cache]\n", "b: uses: cache: network boks-cache does not exist",
+			map[string]string{boxes: box("cache", "boks-cache", "cache"), noNetwork + " --format '{{json .Labels}}' 'boks-bot'": "absent",
+				noNetwork + " --format '{{json .Labels}}' 'boks-cache'": `{"boks.app":"cache"}`}, map[string]string{noNetwork: "absent"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, b := healthy(), healthy()
+			for k, v := range c.a {
+				a.server[k] = v
+			}
+			for k, v := range c.b {
+				b.server[k] = v
+			}
+			fleet(t, map[string]*recorder{"a": a, "b": b}, time.Now)
+			err := dispatch(context.Background(), parseConfig(t, twoServers+c.cfg), []string{"deploy", "v2"}, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "no server was deployed") {
+				t.Errorf("want %q and no server deployed, got %v", c.want, err)
+			}
+			for n, s := range map[string]*recorder{"a": a, "b": b} {
+				if s.ran("mkdir") || s.ran("docker pull") || s.ran("docker run") || s.ran("docker create") || len(s.stdin) > 0 {
+					t.Errorf("server %s must be left alone: %v", n, s.calls)
+				}
+			}
+		})
+	}
+}
+
+// One server has none before it to protect: its deploy asks nothing twice, and takes no longer.
+func TestDeployToOneServerAsksNoCheckFirst(t *testing.T) {
+	a := &recorder{server: server{"docker inspect --type image": "[]", "docker image inspect": `["CMD","true"]`, "docker inspect --format": "healthy",
+		noNetwork: "absent", "cat /proc/meminfo": "MemAvailable: 8000000 kB"}}
+	fleet(t, map[string]*recorder{"a": a}, time.Now)
+	cfg := parseConfig(t, strings.Replace(twoServers, "[a, b]", "[a]", 1)+"memory: 1g\n")
+	if err := dispatch(context.Background(), cfg, []string{"deploy", "v2"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if first := a.calls[0]; !strings.HasPrefix(first, "mkdir") {
+		t.Errorf("want the deploy itself to come first, got %s", first)
 	}
 }
 

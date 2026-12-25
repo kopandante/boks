@@ -211,11 +211,9 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 			return err
 		}
 		o := deploy.Options{Env: env, Files: files, Login: login, Stamp: now()}
-		// A CPU cap one server cannot give is asked of every server first: refused halfway through
-		// the list, the deploy would leave the app on two versions.
-		if len(cfg.Servers) > 1 && cfg.CPUs != "" {
+		if len(cfg.Servers) > 1 {
 			for _, s := range cfg.Servers {
-				if err := deploy.CheckCPUs(ctx, connect(s), cfg); err != nil {
+				if err := deploy.CheckDeploy(ctx, connect(s), cfg, rest[0], o); err != nil {
 					return fmt.Errorf("%s: %w\nno server was deployed", s, err)
 				}
 			}
