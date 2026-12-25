@@ -265,7 +265,7 @@ func TestRollbackToAnExplicitRelease(t *testing.T) {
 	}
 	// A release recorded before networks were (no version, a shared network named) comes back on the
 	// app's own network under its alias, not on the shared network it ran on.
-	if run >= 0 && !strings.Contains(f.calls[run], "--network boks-demo --network-alias demo ") {
+	if run >= 0 && !strings.Contains(f.calls[run], "--network boks-demo ") {
 		t.Errorf("want the app's own network, got %s", f.calls[run])
 	}
 	if next := f.uploads[".boks/_proxy/caddy.next.json"]; !strings.Contains(next, `"dial": "demo-v1-1700000000:4000"`) || !strings.Contains(next, `"old.example.com"`) {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/proxy"
@@ -117,7 +118,7 @@ func inventory(ctx context.Context, r remote.Runner) ([]box, error) {
 // Docker gives one name to as many containers as ask for it and answers it with all of them, so
 // whoever reaches the app by name would land on either at random: a name the new container brings
 // (its own, its alias) must not be one that a container of another owner answers to there. The
-// app's own copies are not in the way — overlap runs two under one alias on purpose. A routed app is
+// app's own copies are not in the way — overlap has two healthy ones under one alias for a moment. A routed app is
 // joined there by the proxy too, with the names it already has. The network itself must be this
 // app's, or one boks has yet to make: another's network under its name would put the app among
 // containers it was never meant to see. An empty name is not checked: a fleet rollback asks before
@@ -276,6 +277,78 @@ func makeNetwork(ctx context.Context, r remote.Runner, log io.Writer, cfg *confi
 	fmt.Fprintf(log, "creating network %s\n", n)
 	_, err := r.Run(ctx, "docker", "network", "create", "--label", "boks.app="+cfg.App, n)
 	return err
+}
+
+// takeName gives the new copy, once it is healthy, the names whoever uses the app reaches it by.
+func takeName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string) error {
+	n := cfg.Networks()[0]
+	fmt.Fprintf(log, "name %s → %s\n", strings.Join(n.Aliases, ", "), name)
+	off, err := rejoin(ctx, r, log, n, name)
+	if err == nil && off {
+		err = fmt.Errorf("it is not running on %s", n.Name)
+	}
+	if err != nil {
+		return fmt.Errorf("giving %s the name of the app: %w", name, err)
+	}
+	return nil
+}
+
+// namePause is how long a copy goes on answering after it lost the app's name.
+var namePause = time.Second
+
+// dropName takes the app's names off copies about to be stopped, so that no new connection comes to a
+// copy shutting down; the requests they hold go on. The pause is for a client that had asked for the
+// address just before. A failure is reported: the copy goes all the same.
+func dropName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, copies []string) {
+	n := cfg.Networks()[0]
+	dropped := false
+	for _, c := range copies {
+		off, err := rejoin(ctx, r, log, config.Network{Name: n.Name}, c)
+		if err != nil {
+			fmt.Fprintf(log, "warning: %s may keep the name %s until it stops: %v\n", c, cfg.App, err)
+		}
+		dropped = dropped || !off
+	}
+	if dropped {
+		select {
+		case <-ctx.Done():
+		case <-time.After(namePause):
+		}
+	}
+}
+
+// rejoin puts container c back on network n with n's aliases and no others; off is a container that is
+// stopped or not on n. Docker changes the aliases of a running container in no other way.
+func rejoin(ctx context.Context, r remote.Runner, log io.Writer, n config.Network, c string) (off bool, err error) {
+	out, err := r.Run(ctx, "sh", "-c", rejoinScript(n, c))
+	if err == nil && out == "moved" {
+		fmt.Fprintf(log, "warning: %s came back to %s under another address: connections it had open there are lost\n", c, n.Name)
+	}
+	return out == "off", err
+}
+
+// rejoinScript is rejoin's command: one on the server, so that a boks gone in the middle does not leave
+// the container off its network. Connections open through the network outlive the third of a second it
+// takes, if the address stays the same (docker 29.10, 2026-12-25); without a connect they hang. Docker
+// gives the lowest free address, which is the same one unless a lower one was freed since. Only then is
+// the address asked for: docker keeps an asked one in the container's config, and after a reboot the
+// container does not start if another took it first. A docker that refuses to be asked gives what it has.
+func rejoinScript(n config.Network, c string) string {
+	connect := []string{"docker", "network", "connect"}
+	for _, alias := range n.Aliases {
+		connect = append(connect, "--alias", alias)
+	}
+	plain, leave := remote.Shell(append(connect, n.Name, c)...), remote.Shell("docker", "network", "disconnect", n.Name, c)
+	return remote.Unstoppable +
+		"at() { " + remote.Shell("docker", "inspect", "--format",
+		`{{if .State.Running}}{{with index .NetworkSettings.Networks "`+n.Name+`"}}{{.IPAddress}}{{end}}{{end}}`, c) + "; }\n" +
+		"ip=$(at) || exit 1\n" +
+		"[ -n \"$ip\" ] || { echo off; exit 0; }\n" +
+		leave + " || exit 1\n" +
+		plain + " && [ \"$(at)\" = \"$ip\" ] && exit 0\n" +
+		leave + "\n" +
+		remote.Shell(connect...) + " --ip \"$ip\" " + remote.Shell(n.Name, c) + " && exit 0\n" +
+		plain + " && echo moved"
 }
 
 // joinProxy puts the proxy on the app's network once the new copy runs: the proxy probes it and then

@@ -46,6 +46,8 @@ type simServer struct {
 type simBox struct {
 	app, ports, replace string
 	running             bool
+	// named is a copy the app's name leads to; healthy, one that has passed its health check.
+	named, healthy bool
 }
 
 const oldCopy = "demo-v1-1"
@@ -54,7 +56,7 @@ func newSim(t *testing.T, app string, routed bool) *simServer {
 	s := &simServer{fake: newFake(), t: t, app: app, boxes: map[string]*simBox{}, locks: map[string]bool{}, slow: 2}
 	s.fake.out["docker inspect -f {{json .Config.Healthcheck"] = ""
 	s.fake.out["docker image inspect --format {{if .Config.Healthcheck}}"] = `["CMD","true"]`
-	s.boxes[oldCopy] = &simBox{app: app, ports: "[]", replace: "stop-first", running: true}
+	s.boxes[oldCopy] = &simBox{app: app, ports: "[]", replace: "stop-first", running: true, named: true, healthy: true}
 	if routed {
 		s.boxes[oldCopy].ports, s.boxes[oldCopy].replace = ports(t, webPort), "overlap"
 		s.files[".boks/_proxy/routes/"+app+".json"] = fragment(t, app, oldCopy, webPort)
@@ -72,6 +74,24 @@ func (s *simServer) runningCopies() []string {
 	}
 	slices.Sort(up)
 	return up
+}
+
+// names are what is wrong with where the app's name leads: to a copy that has not passed its health
+// check, or, when copies overlap, to none.
+func (s *simServer) names() (bad []string) {
+	reached := false
+	for n, b := range s.boxes {
+		if b.running && b.named {
+			reached = true
+			if !b.healthy {
+				bad = append(bad, "the name leads to "+n+", which has not passed its health check")
+			}
+		}
+	}
+	if !s.single && !reached {
+		bad = append(bad, "the name leads nowhere")
+	}
+	return bad
 }
 
 var dialRe = regexp.MustCompile(`"dial":\s*"([^":]+):`)
@@ -110,6 +130,9 @@ func (s *simServer) step(ctx context.Context, cmd string, act func() (string, er
 	if to := s.served(); !s.single && to != "" && (s.boxes[to] == nil || !s.boxes[to].running) {
 		s.broken = append(s.broken, fmt.Sprintf("the proxy sends to %s, which is not running, after %q", to, cmd))
 	}
+	for _, bad := range s.names() {
+		s.broken = append(s.broken, fmt.Sprintf("%s, after %q", bad, cmd))
+	}
 	if now && (strings.HasPrefix(cmd, "docker pull") || strings.HasPrefix(cmd, probe) || strings.HasPrefix(cmd, upstreams)) {
 		return "", errors.New("signal: killed")
 	}
@@ -131,11 +154,23 @@ var (
 	quoted    = regexp.MustCompile(`'([^']+)'`)
 	nameFlag  = regexp.MustCompile(` --name (\S+) `)
 	exactName = regexp.MustCompile(`name=\^(.+)\$ `)
+	probed    = regexp.MustCompile(`http://([^:/]+):`)
 )
 
 func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, error) {
 	last := args[len(args)-1]
 	has := func(p string) bool { return strings.HasPrefix(cmd, p) }
+	if c, names, ok := rejoined(args); ok {
+		b := s.boxes[c]
+		if b == nil {
+			return "", errors.New("No such container")
+		}
+		if !b.running {
+			return "off", nil
+		}
+		b.named = slices.Contains(names, s.app)
+		return "", nil
+	}
 	switch {
 	case isSwapBack(cmd):
 		return swappedBack(args[2], func(a ...string) (string, error) { return s.do(ctx, strings.Join(a, " "), a) })
@@ -174,13 +209,16 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 		return strings.Join(s.runningCopies(), "\n"), nil
 	case has("docker run -d "), has("docker create --name "):
 		n := nameFlag.FindStringSubmatch(cmd)[1]
-		s.boxes[n] = &simBox{app: s.app, running: has("docker run"),
+		s.boxes[n] = &simBox{app: s.app, running: has("docker run"), named: strings.Contains(cmd, "--network-alias "+s.app+" "),
 			ports:   strings.TrimPrefix(args[slices.IndexFunc(args, func(a string) bool { return strings.HasPrefix(a, "boks.ports=") })], "boks.ports="),
 			replace: strings.TrimPrefix(args[slices.IndexFunc(args, func(a string) bool { return strings.HasPrefix(a, "boks.replace=") })], "boks.replace=")}
 		s.asked = 0
 	case has("docker start "), has("docker stop "):
 		if s.boxes[last] == nil {
 			return "", errors.New("No such container")
+		}
+		if b := s.boxes[last]; args[1] == "stop" && !s.single && b.running && b.named {
+			s.broken = append(s.broken, last+" is stopped while the name leads to it")
 		}
 		s.boxes[last].running = args[1] == "start"
 	case has("docker rm "):
@@ -197,11 +235,13 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 		if s.asked++; s.asked <= s.slow {
 			return "starting", nil
 		}
+		s.boxes[last].healthy = true
 		return "healthy", nil
 	case has(probe):
 		if s.asked++; s.asked <= s.slow {
 			return "\nboks-probe 502 0", nil
 		}
+		s.boxes[probed.FindStringSubmatch(cmd)[1]].healthy = true
 		return "\nboks-probe 200 0", nil
 	case has(frags):
 		var out []string
@@ -362,6 +402,9 @@ func TestASecondSignalNeverTakesTheAppDown(t *testing.T) {
 				s.signal = cancel
 				_ = Run(ctx, s, io.Discard, parse(t, c.yaml), "v2",
 					Options{Now: func() time.Time { return time.Unix(1700000000, 0) }, Poll: time.Microsecond})
+				if bad := s.names(); len(bad) > 0 {
+					t.Errorf("signalled at call %d, gone at %d: %v", at, kill, bad)
+				}
 				up := s.runningCopies()
 				if c.routed {
 					return s, slices.Contains(up, s.served())

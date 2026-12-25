@@ -185,7 +185,13 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return attachsim.Run(func(a ...string) (string, error) { return f.Run(ctx, a...) }, args)
 	}
 	cmd := strings.Join(args, " ")
-	if isSwapBack(cmd) {
+	if c, names, ok := rejoined(args); ok {
+		// One script on the server, recorded as what it comes to.
+		if cmd = rejoinCall(c, names...); f.stopped[c] {
+			f.calls = append(f.calls, cmd)
+			return "off", nil
+		}
+	} else if isSwapBack(cmd) {
 		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) })
 	}
 	f.calls = append(f.calls, cmd)
@@ -221,6 +227,8 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return "", nil
 	}
 	switch c := args[len(args)-1]; {
+	case strings.HasPrefix(cmd, "docker run -d --name "):
+		delete(f.stopped, args[4])
 	case strings.HasPrefix(cmd, "docker stop "):
 		f.stopped[c] = true
 	case strings.HasPrefix(cmd, "docker start "):
@@ -229,6 +237,28 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return map[bool]string{true: "false", false: "true"}[f.stopped[c]], nil
 	}
 	return "", nil
+}
+
+// rejoined reads rejoin's script: the container, and the names it is left with.
+func rejoined(args []string) (c string, names []string, ok bool) {
+	if len(args) != 3 || !strings.HasPrefix(args[2], remote.Unstoppable+"at() {") {
+		return "", nil, false
+	}
+	for _, line := range strings.Split(args[2], "\n") {
+		if rest, found := strings.CutPrefix(line, "'docker' 'network' 'connect' "); found && !strings.Contains(line, "--ip") {
+			q := quotedArg.FindAllStringSubmatch(rest, -1)
+			for i := 0; i+1 < len(q) && q[i][1] == "--alias"; i += 2 {
+				names = append(names, q[i+1][1])
+			}
+			return q[len(q)-1][1], names, true
+		}
+	}
+	return "", nil, false
+}
+
+// rejoinCall is how the fake records rejoin's script.
+func rejoinCall(c string, names ...string) string {
+	return strings.TrimSpace("rejoin " + c + " " + strings.Join(names, " "))
 }
 
 func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable) }
@@ -408,7 +438,7 @@ func TestRunHappyPath(t *testing.T) {
 		"docker network create --label boks.app=demo boks-demo",
 		"sh -c cat '.boks/demo/journal.jsonl' 2>/dev/null || true",
 		"sh -c cat '.boks/demo/current' 2>/dev/null || true",
-		"docker run -d --name demo-v2-1700000000 --network boks-demo --network-alias demo --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
+		"docker run -d --name demo-v2-1700000000 --network boks-demo --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
 			"--label boks.app=demo --label boks.version=v2 " +
 			"--label boks.ports=[{\"name\":\"web\",\"port\":3000,\"host\":\"demo.example.com\",\"health_path\":\"/up\",\"health_port\":0}] " +
 			"--label boks.replace=overlap --pids-limit 512 --env-file .boks/demo/demo-v2-1700000000.env -v demo.data:/data ghcr.io/x/y:v2",
@@ -421,6 +451,8 @@ func TestRunHappyPath(t *testing.T) {
 		admitGive("demo"),
 		// The health check, from the proxy, by the name the route will dial.
 		probe + "http://demo-v2-1700000000:3000/up" + probeEnd,
+		// Healthy, it takes the app's name.
+		rejoinCall("demo-v2-1700000000", "demo"),
 		// One reload moves every route, under the lock again: the config is every app's.
 		admitTake("demo"),
 		fragsRead,
@@ -437,6 +469,8 @@ func TestRunHappyPath(t *testing.T) {
 		upstreams,
 		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/y:v2",
 		cronClear("demo"),
+		// The old copy loses the name before it stops, so that nothing new comes to it.
+		rejoinCall("demo-v1-1"),
 		"docker stop demo-v1-1",
 		"docker rm -v demo-v1-1",
 		// keep applies once the old copy is gone; within it nothing is dropped, so no image goes.
@@ -557,10 +591,11 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"docker stop bot-v1-1",
 		// The stop is confirmed by the container's state, not by the command having returned.
 		isRunningQuery + "bot-v1-1",
-		"docker run -d --name bot-v2-1700000000 --network boks-bot --network-alias bot --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
+		"docker run -d --name bot-v2-1700000000 --network boks-bot --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
 			"--label boks.app=bot --label boks.version=v2 --label boks.ports=[] --label boks.replace=stop-first --pids-limit 512 " +
 			"--env-file .boks/bot/bot-v2-1700000000.env ghcr.io/x/bot:v2",
 		"docker inspect --format {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} bot-v2-1700000000",
+		rejoinCall("bot-v2-1700000000", "bot"),
 		// In stop-first the admission lasts until the new copy is up.
 		admitGive("bot"),
 		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/bot:v2",
