@@ -47,6 +47,10 @@ const usage = `usage: boks [-f boks.yml] <command>
                    policy of this server; deploy, apply and proxy upgrade ask it for that config;
                    with check, the config of a policy not applied yet, sent with its secrets
                    and routes on stdin, which apply and the checks before any change ask for
+  cert-metrics <file.prom>
+                   (the server's own boks, from the server's cron) ask this server's proxy for the
+                   certificate of every TLS host it routes and write when each ends to the file, for
+                   node-exporter's textfile collector
   proxy boot       make sure the proxy (Caddy) is running (idempotent)
   proxy list       routes the proxy serves, for every app on each server
   proxy migrate    replace the kamal-proxy an earlier boks ran with Caddy, keeping every route of
@@ -57,8 +61,9 @@ const usage = `usage: boks [-f boks.yml] <command>
                    an image older than the running one (ban/gate in the tag) needs --force
   proxy unban <ip> lift the ban a rate rule or a trap gave one address, on each server, and say
                    which; a fingerprint's ban and the policy's deny stay (proxy of ban13 or later)
-  unlock           clear a stale deploy lock, and the server's admission lock if this app or a
-                   proxy boot left it
+  unlock [--own]   clear a stale deploy lock, and the server's admission lock if this app or a
+                   run outside any deploy (boks proxy, cert, server) left it; with --own, for
+                   automation, the admission lock only if this app left it
   ci <ci.yml>      (on a machine that runs CI jobs) hold a runner scale set for each repository and label
                    the file lists and start a container for each job GitHub asks for; nothing runs
                    while there is no job. With check before the file, only check the file
@@ -125,6 +130,14 @@ func run(args []string, out, errw io.Writer) int {
 	// there (#154): no boks.yml, no ssh — the server is the machine it runs on.
 	if fs.Arg(0) == proxy.AssembleCommand && (fs.NArg() == 1 || fs.NArg() == 2 && fs.Arg(1) == proxy.CheckArg) {
 		if err := assembleHere(context.Background(), out, fs.NArg() == 2); err != nil {
+			fmt.Fprintln(errw, "error:", err)
+			return 1
+		}
+		return 0
+	}
+	// The server's cron asking its own proxy when the certificates end (#31): no boks.yml and no ssh.
+	if fs.Arg(0) == "cert-metrics" {
+		if err := certMetrics(context.Background(), fs.Args()[1:], errw); err != nil {
 			fmt.Fprintln(errw, "error:", err)
 			return 1
 		}
@@ -269,7 +282,15 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 	case "cert":
 		return certCmd(ctx, cfg, rest, out)
 	case "unlock":
-		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error { return deploy.Unlock(ctx, r, cfg.App) })
+		// An argument passed over in silence would clear more than was asked for.
+		unlock := deploy.Unlock
+		switch {
+		case len(rest) == 1 && rest[0] == "--own":
+			unlock = deploy.UnlockOwn
+		case len(rest) != 0:
+			return fmt.Errorf("unlock takes only --own; got %q", strings.Join(rest, " "))
+		}
+		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error { return unlock(ctx, r, cfg.App) })
 	}
 	return fmt.Errorf("unknown command %q\n%s", cmd, usage)
 }
@@ -351,6 +372,26 @@ func deployHook(ctx context.Context, app string, out io.Writer) error {
 	}
 	return hookDeploy(ctx, local(home), out, cfg, tag, deploy.Options{Env: env, Login: login, Stamp: now()})
 }
+
+// certMetrics writes when the certificates of this machine's proxy end (cert.WriteExpiry) to the file
+// args name.
+func certMetrics(ctx context.Context, args []string, log io.Writer) error {
+	if len(args) != 1 {
+		return errors.New("cert-metrics needs exactly one <file.prom>")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	fs, err := routesOnFile(ctx, local(home))
+	if err != nil {
+		return err
+	}
+	return cert.WriteExpiry(ctx, log, fs, proxyTLS, args[0], now())
+}
+
+// proxyTLS is where this machine's proxy takes TLS: the port its container publishes on every address.
+var proxyTLS = "127.0.0.1:443"
 
 // assembleHere prints the config of the routes on stdin and the policy of this machine, the server
 // whose boks this is, read from the home as ssh would reach it. With check, stdin is a policy not

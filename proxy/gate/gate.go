@@ -343,15 +343,19 @@ func setField(r *http.Request, f zap.Field) {
 // own is decided by the request, before it goes on: a page without a valid token of this address, the
 // fingerprint kept from the token it brings when the group's secret signed it.
 func (h *Handler) cookieWriter(w http.ResponseWriter, r *http.Request, ip string) http.ResponseWriter {
-	own, reqFP := false, ""
+	own, reqFP := "", "" // own is the address the proxy's own token is for, none when it sets none
 	if p := path.Clean(r.URL.Path); pageRequest(r, p) {
 		pl, reason := h.verify(requestToken(r), h.now())
-		own = reason != "" || pl.ip != ip || h.halfSpent(pl)
+		if reason != "" || pl.ip != ip || h.halfSpent(pl) {
+			own = ip
+		}
 		reqFP = signedFP(pl, reason)
 	} else if h.TokenTTL != 0 && strings.HasPrefix(p, "/api/") {
-		// A request decide let through with a token: renewed once half spent, as nothing else renews it.
-		if pl, reason := h.verify(requestToken(r), h.now()); reason == "" && pl.ip == ip && h.halfSpent(pl) {
-			own, reqFP = true, pl.fp
+		// A request decide let through with a token: renewed once half spent, as nothing else renews it, for
+		// whichever address the token passes from (#185). For the token's own address, not the request's: an
+		// address of two pools would otherwise carry a token of the first into the second.
+		if pl, reason := h.verify(requestToken(r), h.now()); reason == "" && h.passesFrom(pl.ip, ip) && h.halfSpent(pl) {
+			own, reqFP = pl.ip, pl.fp
 		}
 	}
 	return &cookieWriter{ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: w},
@@ -529,10 +533,16 @@ func (h *Handler) decideToken(r *http.Request, p, ip string) (decision, *payload
 			return deny("no_fp_header", forbidden), &pl
 		}
 	}
-	if pl.ip != ip && !googlePool(pl.ip, ip) && !h.samePool(pl.ip, ip) {
+	if !h.passesFrom(pl.ip, ip) {
 		return deny("ip_mismatch", addressMismatch), &pl
 	}
 	return allow("token"), &pl
+}
+
+// passesFrom says whether a token issued to the address signed passes from the address ip: from its own, or
+// from its neighbours' of Googlebot's or of a token pool. The one rule for passing a token and for renewing it.
+func (h *Handler) passesFrom(signed, ip string) bool {
+	return signed == ip || googlePool(signed, ip) || h.samePool(signed, ip)
 }
 
 // samePool says whether the token's address a and the request's b are in one of the group's TokenPools —

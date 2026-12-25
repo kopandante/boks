@@ -428,7 +428,7 @@ func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 				"run `%s` again (until then the proxy may run other routes than `boks proxy list` shows) — the operation stays open in the journal", err, rerr, name, l.again)
 		}
 	}
-	if !discard(context.WithoutCancel(ctx), r, log, cfg.App, name, touched) {
+	if !discard(context.WithoutCancel(ctx), r, log, cfg.App, name) {
 		err = fmt.Errorf("%w\n%s could not be confirmed removed: it routes nothing, and the next deploy retires it", err, name)
 	}
 	finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
@@ -494,7 +494,7 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	// running. The old copy comes back only once the new one is verifiably gone; otherwise both would
 	// run at once. The entry closes only after the cleanup, so a run cut during it stays visibly
 	// unfinished.
-	gone, down := swapBack(cleanup, r, log, cfg.App, name, stopped, touched)
+	gone, down := swapBack(cleanup, r, log, cfg.App, name, stopped)
 	if !gone {
 		finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
 		return fmt.Errorf("%w\n%s could not be confirmed removed, so %v were left stopped rather than risk two copies running at once: remove it, then `docker start` them",
@@ -523,17 +523,13 @@ func keptOld(err error, again string, old []container) error {
 		err, names(old), again)
 }
 
-// unservedStopWait is docker stop's -t, in seconds, for a copy of this run no route reached: docker's own
-// default, whatever stop_timeout the copy was created with.
-const unservedStopWait = "10"
-
 // discard stops and removes a container and reports whether it is verifiably gone. The stop comes
 // first so the copy shuts down gracefully; `rm -f` makes sure it goes even if the stop did not.
 //
 // The name is this run's, but container names are not unique across apps (`a` with tag `b-v1` and
 // `a-b` with tag `v1` share one), so a container under it that another app labelled is that app's:
 // this run's `docker run` lost the name to it and created nothing, and it is left alone.
-func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name string, served bool) bool {
+func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name string) bool {
 	owner, there, err := nameOwner(ctx, r, name)
 	if err != nil {
 		return false
@@ -545,14 +541,9 @@ func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name stri
 		return true
 	}
 	fmt.Fprintf(log, "remove %s\n", name)
-	// A copy the routes may have reached stops with its own stop_timeout: it may hold requests and work to
-	// drain. One no route reached gets docker's own 10s, as before stop_timeout existed — its timeout is for
-	// draining, and waiting it out would only keep a stop-first app down and the admission lock held.
-	if served {
-		best(ctx, r, log, "docker", "stop", name)
-	} else {
-		best(ctx, r, log, "docker", "stop", "-t", unservedStopWait, name)
-	}
+	// No -t: the copy stops with its own stop_timeout even when no route reached it. A worker takes jobs
+	// from its queue as soon as it starts, and one killed mid-send sends the mail twice (boks#91).
+	best(ctx, r, log, "docker", "stop", name)
 	// -v takes the copy's anonymous volumes (an image's VOLUME with no named volume over it) along:
 	// nothing reuses them — a rollback starts a new container from the snapshot — and left behind
 	// they pile up with every deploy. Named volumes stay.
@@ -565,9 +556,9 @@ func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name stri
 // reports whether the new one is verifiably gone and which of the others are not back. The two cannot
 // overlap, so between them the app has no copy running: they are one command on the server, which goes
 // on without boks, and a second signal in the middle does not leave the app down (boks#222). The old
-// copies start only once docker says the new one is gone. served and a name another app holds are as
-// in discard.
-func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string, served bool) (gone bool, down error) {
+// copies start only once docker says the new one is gone. The stop's wait and a name another app holds are
+// as in discard.
+func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string) (gone bool, down error) {
 	owner, there, err := nameOwner(ctx, r, name)
 	if err != nil {
 		return false, nil
@@ -577,7 +568,7 @@ func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name str
 		return true, revive(ctx, r, log, stopped)
 	}
 	fmt.Fprintf(log, "remove %s, restart %v\n", name, stopped)
-	script := swapBackScript(name, stopped, served)
+	script := swapBackScript(name, stopped)
 	// A failed call may be a lost connection, with the script going on: run again, it waits for the same
 	// stop and ends in the same place.
 	for range 2 {
@@ -598,13 +589,9 @@ func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name str
 
 // swapBackScript is swapBack's command. What docker says of a failure is its output; it fails when the
 // new copy is still there.
-func swapBackScript(name string, stopped []string, served bool) string {
-	stop := []string{"docker", "stop", "-t", unservedStopWait, name}
-	if served {
-		stop = []string{"docker", "stop", name}
-	}
+func swapBackScript(name string, stopped []string) string {
 	const quiet = " 2>&1 >/dev/null\n"
-	script := remote.Unstoppable + remote.Shell(stop...) + quiet + remote.Shell("docker", "rm", "-f", "-v", name) + quiet +
+	script := remote.Unstoppable + remote.Shell("docker", "stop", name) + quiet + remote.Shell("docker", "rm", "-f", "-v", name) + quiet +
 		"left=$(" + remote.Shell("docker", "ps", "-a", "--filter", "name=^"+regexp.QuoteMeta(name)+"$", "--format", "{{.Names}}") + ") && [ -z \"$left\" ] || exit 1\n"
 	for _, c := range stopped {
 		script += remote.Shell("docker", "start", c) + quiet
@@ -1030,11 +1017,22 @@ func unlock(ctx context.Context, r remote.Runner, log io.Writer, app string) {
 	}
 }
 
-// Unlock clears the app's deploy lock, and the server's admission lock when this app holds it: a
-// deploy that died while admitting its container leaves both behind. Admission held by another app
-// is left alone.
+// Unlock clears the app's deploy lock, and the server's admission lock when this app holds it — a
+// deploy that died while admitting its container leaves both behind — or a run outside any deploy
+// (proxyHolder) does. Admission held by another app is left alone.
 func Unlock(ctx context.Context, r remote.Runner, app string) error {
-	freed, admErr := unlockAdmission(ctx, r, app)
+	return unlockHeld(ctx, r, app, app, proxyHolder)
+}
+
+// UnlockOwn is Unlock for automation: the admission lock goes only when this app holds it. No deploy
+// takes it as proxyHolder, so one held so is someone's work on the server, and a CI job clearing up
+// after its own deploy has not checked that the work is over (boks#90).
+func UnlockOwn(ctx context.Context, r remote.Runner, app string) error {
+	return unlockHeld(ctx, r, app, app)
+}
+
+func unlockHeld(ctx context.Context, r remote.Runner, app string, holders ...string) error {
+	freed, admErr := unlockAdmission(ctx, r, holders...)
 	if admErr != nil {
 		admErr = fmt.Errorf("could not check the admission lock %s: %w", admitLock, admErr)
 	}
@@ -1341,7 +1339,7 @@ func run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 		// stop-first must not revive. A failed create may still have created it — the answer can be
 		// lost after docker acted — and discard leaves alone a container under the name that another
 		// app labelled.
-		discard(context.WithoutCancel(ctx), r, log, cfg.App, name, false)
+		discard(context.WithoutCancel(ctx), r, log, cfg.App, name)
 	}
 	return err
 }

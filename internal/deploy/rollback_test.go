@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/release"
 )
 
@@ -652,6 +654,74 @@ func TestStopTimeoutIsPassedRecordedAndRestored(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "recorded without a stop_timeout") {
 		t.Errorf("want the warning: %s", log.String())
+	}
+}
+
+// Every stop of a copy leaves the wait to the copy's own --stop-timeout: a -t would override it. The
+// failed copy of a worker counts too: it takes jobs as soon as it starts, whatever its health (boks#91).
+func TestEveryStopLeavesTheWaitToTheCopy(t *testing.T) {
+	const timeout = "stop_timeout: 45s\n"
+	deploy := func(f *fake, yml string) error {
+		return Run(context.Background(), f, io.Discard, parse(t, yml+timeout), "v2", quick())
+	}
+	unhealthy := routedFake(t)
+	unhealthy.out[probe] = "\nboks-probe 503 0"
+	back := botReleases("healthy")
+	for _, c := range []struct {
+		name   string
+		f      *fake
+		run    func(f *fake) error
+		fails  bool
+		copies []string
+	}{
+		{"overlap", routedFake(t), func(f *fake) error { return deploy(f, onePort) }, false, []string{"demo-v1-1"}},
+		{"overlap, new copy unhealthy", unhealthy, func(f *fake) error { return deploy(f, onePort+"deploy_timeout: 1ms\n") }, true, []string{newCopy}},
+		{"stop-first", routelessFake("healthy"), func(f *fake) error { return deploy(f, noPorts) }, false, []string{"bot-v1-1"}},
+		{"stop-first, new copy unhealthy", routelessFake("unhealthy"), func(f *fake) error { return deploy(f, noPorts) }, true, []string{"bot-v1-1", "bot-v2-1700000000"}},
+		{"rollback", back, func(f *fake) error {
+			return Rollback(context.Background(), f, io.Discard, parse(t, noPorts), "", quick())
+		}, false, nil},
+	} {
+		if err := c.run(c.f); (err != nil) != c.fails {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		stops := 0
+		for _, cmd := range c.f.calls {
+			if strings.HasPrefix(cmd, "docker stop ") {
+				stops++
+				if len(strings.Fields(cmd)) != 3 {
+					t.Errorf("%s: the wait is overridden: %s", c.name, cmd)
+				}
+			}
+		}
+		if stops == 0 {
+			t.Errorf("%s: nothing was stopped: %v", c.name, c.f.calls)
+		}
+		for _, n := range c.copies {
+			if !c.f.has("docker stop " + n) {
+				t.Errorf("%s: want %s stopped: %v", c.name, n, c.f.calls)
+			}
+		}
+	}
+}
+
+// The longest stop_timeout keeps a failed stop-first deploy, which stops the old copy and then the new
+// one under the admission lock, well inside the wait of a neighbour's deploy.
+func TestTheLongestStopFitsANeighboursWait(t *testing.T) {
+	longest := 0
+	for s := 1; s <= int(defaultAdmitWait/time.Second); s++ {
+		if _, err := config.Parse([]byte(noPorts + "stop_timeout: " + strconv.Itoa(s) + "s\n")); err != nil {
+			break
+		}
+		longest = s
+	}
+	health, err := time.ParseDuration(config.DefaultDeployTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := 2*time.Duration(longest)*time.Second + health
+	if longest < 45 || held > defaultAdmitWait/2 {
+		t.Errorf("longest stop %ds: the lock is held %s, a neighbour waits %s", longest, held, defaultAdmitWait)
 	}
 }
 

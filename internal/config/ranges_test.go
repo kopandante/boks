@@ -171,6 +171,32 @@ func TestTokenPoolSetGoesIntoItsGroup(t *testing.T) {
 	}
 }
 
+// A group whose signature names one set and whose token_pools name another (dbauto: jp and meta) gets both, and
+// keeps its token_pools: without the key the handler would pool no one (#183).
+func TestSignatureAndTokenPoolSetsGoTogether(t *testing.T) {
+	doc := strings.Replace(rangedGate("range_sets:\n  jp: [126.0.0.0/8]\n  meta: [57.141.16.0/21]\n"),
+		"      secret_env: DBAUTO_SECRET\n", "      secret_env: DBAUTO_SECRET\n      token_pools: [meta]\n", 1)
+	s, err := ParseServer([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := json.Marshal(groupSets(t, s)["dbauto"]); string(got) != `{"jp":["126.0.0.0/8"],"meta":["57.141.16.0/21"]}` {
+		t.Errorf("dbauto's sets: %s", got)
+	}
+	var top struct {
+		Groups []struct {
+			Name       string   `json:"name"`
+			TokenPools []string `json:"token_pools"`
+		} `json:"groups"`
+	}
+	if err := json.Unmarshal(s.Gate.JSON, &top); err != nil {
+		t.Fatal(err)
+	}
+	if g := top.Groups[0]; g.Name != "dbauto" || len(g.TokenPools) != 1 || g.TokenPools[0] != "meta" {
+		t.Errorf("dbauto's token_pools: %+v", g)
+	}
+}
+
 // A token_pools naming a set there is not, or no list of names, is refused at the apply.
 func TestTokenPoolNamesMustBeSets(t *testing.T) {
 	for pools, want := range map[string]string{
