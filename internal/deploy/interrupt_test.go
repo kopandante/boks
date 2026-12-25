@@ -526,3 +526,115 @@ func TestAnInterruptedApplyKeepsPortAndPolicyTogether(t *testing.T) {
 		t.Errorf("%d before the change, %d after", before, after)
 	}
 }
+
+// A new copy docker would not remove is reported with docker's own words, in the error (boks#235).
+func TestACopyThatWouldNotGoSaysWhy(t *testing.T) {
+	f := routelessFake("unhealthy")
+	f.fail["docker rm -f -v bot-v2-1700000000"] = errors.New("container is marked for removal and cannot be started")
+	ran := false
+	f.onRun = func(cmd string) {
+		if ran = ran || strings.HasPrefix(cmd, "docker run -d"); ran {
+			f.out["docker ps -a --filter name=^bot-v2-1700000000$"] = "bot-v2-1700000000\tbot"
+		}
+	}
+	err := Run(context.Background(), f, io.Discard, parse(t, noPorts), "v2", quick())
+	if err == nil || !strings.Contains(err.Error(), "could not be confirmed removed") || !strings.Contains(err.Error(), "marked for removal") {
+		t.Errorf("want docker's reason: %v", err)
+	}
+	if f.has("docker start bot-v1-1") {
+		t.Errorf("the old copy started beside it: %v", f.calls)
+	}
+}
+
+// lostReplies is a server whose cleanup scripts act and lose their answers. direct is every start of a
+// container it was asked for outside such a script.
+type lostReplies struct {
+	*fake
+	direct []string
+}
+
+func (l *lostReplies) Run(ctx context.Context, args ...string) (string, error) {
+	cmd := strings.Join(args, " ")
+	if strings.HasPrefix(cmd, "docker start ") {
+		l.direct = append(l.direct, cmd)
+	}
+	out, err := l.fake.Run(ctx, args...)
+	if isSwapBack(cmd) {
+		return "", errors.New("connection lost")
+	}
+	return out, err
+}
+
+// The old copies are started by the script on the server alone, under the app's lock: a boks that lost its
+// answers does not start them on its own, beside whatever another run may have running by then.
+func TestOnlyTheScriptStartsAnEarlierCopy(t *testing.T) {
+	for name, set := range map[string]func(*fake){
+		"the new copy unhealthy": func(*fake) {},
+		"no room after the stop": func(f *fake) { f.server(900, nil) },
+	} {
+		f := routelessFake("unhealthy")
+		set(f)
+		l := &lostReplies{fake: f}
+		cfg := noPorts
+		if name != "the new copy unhealthy" {
+			cfg += "memory: 512m\n"
+			f.onRun = func(cmd string) {
+				if strings.HasPrefix(cmd, "docker stop ") {
+					f.out[memInfo] = meminfo(300)
+				}
+			}
+		}
+		err := Run(context.Background(), l, io.Discard, parse(t, cfg), "v2", quick())
+		if err == nil || !strings.Contains(err.Error(), "connection lost") {
+			t.Errorf("%s: want the lost answer said, got %v", name, err)
+		}
+		if len(l.direct) > 0 || !f.has("docker start bot-v1-1") {
+			t.Errorf("%s: started outside the script: %v; started at all: %v", name, l.direct, f.has("docker start bot-v1-1"))
+		}
+	}
+}
+
+// Two copies ran before the deploy — a run cut after its switch left the one it replaced — and it is a
+// stop-first one, which stops them in turn. Interrupted at any call, the copy the proxy sends to runs, and a
+// second signal leaves the site no worse than the first would have without a cleanup.
+func TestAnInterruptWithTwoCopiesBefore(t *testing.T) {
+	const other = "demo-v9-1"
+	run := func(serving string, at, kill int) *simServer {
+		s := newSim(t, "demo", true)
+		s.boxes[other] = &simBox{app: "demo", ports: ports(t, webPort), replace: "overlap", running: true}
+		s.files[".boks/_proxy/routes/demo.json"] = fragment(t, "demo", serving, webPort)
+		s.caddy = `{"dial":"` + serving + `:3000"}`
+		s.single, s.at, s.kill = true, at, kill // broken is not looked at: two did run before
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		s.signal = cancel
+		_ = Run(ctx, s, io.Discard, parse(t, stopFirst), "v2", Options{Now: func() time.Time { return time.Unix(1700000000, 0) }, Poll: time.Microsecond})
+		return s
+	}
+	up := func(s *simServer) bool { return slices.Contains(s.runningCopies(), s.served()) }
+	for _, serving := range []string{oldCopy, other} {
+		at := 1
+		for ; ; at++ {
+			s := run(serving, at, 0)
+			if s.hit == "" {
+				break
+			}
+			if !up(s) || len(s.locks) > 0 || s.admit != "" {
+				t.Errorf("%s serves, signal at call %d (%.120s): the proxy sends to %s, running %v, locks %v %q", serving, at, s.hit, s.served(), s.runningCopies(), s.locks, s.admit)
+			}
+			first := up(run(serving, 0, at))
+			for kill := at + 1; ; kill++ {
+				k := run(serving, at, kill)
+				if !k.dead {
+					break
+				}
+				if first && !up(k) {
+					t.Fatalf("%s serves, signals at calls %d (%.120s) and %d: the proxy sends to %s, running %v", serving, at, k.hit, kill, k.served(), k.runningCopies())
+				}
+			}
+		}
+		if at < 50 {
+			t.Errorf("only %d calls", at)
+		}
+	}
+}

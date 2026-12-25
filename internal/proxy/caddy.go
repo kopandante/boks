@@ -175,6 +175,9 @@ const TrapFormat = 13
 // 8 to 13, it is written only in the marker, by `boks server apply` of a policy that has it.
 const RedactFormat = 14
 
+// RoutesPath is the file of app's routes on the server, there while the app has any.
+func RoutesPath(app string) string { return fragmentPath(app) }
+
 func fragmentPath(app string) string { return path.Join(Dir, "routes", app+".json") }
 
 // appliedPath is the config the proxy runs: written only once Caddy has taken it, and loaded by a

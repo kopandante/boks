@@ -30,10 +30,26 @@ BOKS_TEST_SCRIPT=$script exec "$BOKS_TEST_EXE" "-test.run=^TestServerSide$"
 const fakeDocker = `#!/bin/sh
 for a in "$@"; do last=$a; done
 echo "$1 $last" >> calls
+# The second to stop a container whose stop is held returns once it is stopped; and, unless its removal is held
+# too, once it is gone, so that what it asks next is always asked of a container that is not there.
+if [ "$1" = stop ] && [ "$(cat held-stop 2>/dev/null)" = "$last" ]; then touch joined
+  while grep -q running "box/$last" 2>/dev/null; do sleep 0.05; done
+  while [ ! -e hold-rm ] && [ ! -e held-rm ] && [ -e "box/$last" ]; do sleep 0.05; done
+fi
 step=$1
+[ "$1" != login ] || echo $$ > login-pid
 case "$*" in "inspect --format {{if .State.Health}}"*) step=health;; esac
 # slow makes the step a signal is aimed at last: it says it began, and acts only after its seconds.
+# A step that is held says so and acts only once the test lets it go.
+if [ -e "hold-$step" ]; then rm "hold-$step"; echo "$last" > "held-$step"; until [ -e "go-$step" ]; do sleep 0.05; done; rm "go-$step"; fi
+# As docker does, stop waits for a stop of the same container already under way, and no container is an error.
+gone() { echo "Error response from daemon: No such container: $last" >&2; exit 1; }
 if [ -e "slow-$step" ]; then s=$(cat "slow-$step"); rm "slow-$step"; touch began; sleep "$s" >/dev/null 2>&1; trap 'touch acted' EXIT; fi
+# ps-fails has how many more times docker does not say what runs.
+case "$*" in "ps --filter label="*)
+  n=$(cat ps-fails 2>/dev/null || echo 0)
+  if [ "$n" -gt 0 ]; then echo $((n-1)) > ps-fails; echo 'Cannot connect to the Docker daemon' >&2; exit 1; fi;;
+esac
 case "$*" in
 info*) echo '{}';;
 login*) cat >/dev/null; mkdir -p conf; echo '{"auths":{"ghcr.io":{"auth":"dG9rZW4="}}}' > conf/config.json;;
@@ -42,17 +58,19 @@ logout*) echo '{"auths":{}}' > conf/config.json;;
 "image inspect"*) echo '["CMD","true"]';;
 "inspect --type image"*) echo '[]';;
 "inspect --format"*) cat health;;
-"container inspect --format {{.State.Running}}"*) grep -q running "box/$last" && echo true || echo false;;
+"container inspect --format {{.State.Running}}"*) [ -e "box/$last" ] || gone; grep -q running "box/$last" && echo true || echo false;;
 "container inspect"*) echo 0;;
 "ps -aq"*|"volume ls"*) ;;
 "ps -a --filter name="*) for f in box/*; do n=${f#box/}; case "$*" in *"name=^$n\$"*) printf '%s\tdemo\n' "$n";; esac; done;;
 "ps -a --filter label="*) for f in box/*; do printf '%s\t[]\tstop-first\n' "${f#box/}"; done;;
 "ps --filter label="*) for f in box/*; do grep -q running "$f" && echo "${f#box/}"; done; true;;
 "run -d"*) while [ $# -gt 0 ]; do [ "$1" = --name ] && echo running > "box/$2"; shift; done;;
-stop*) echo exited > "box/$last";;
-start*) echo running > "box/$last";;
+stop*) [ -e "box/$last" ] || gone; echo exited > "box/$last";;
+start*) [ -e "box/$last" ] || gone; echo running > "box/$last";;
+pull*) [ ! -e pull-fails ] || { echo 'Error response from daemon: manifest unknown' >&2; exit 1; };;
 rm*) rm -f "box/$last";;
 esac
+[ "$(cat box/* 2>/dev/null | grep -c running)" -lt 2 ] || touch two-copies
 `
 
 // fakeLego takes a second over its certificate, and says so when it is told to stop.
@@ -105,23 +123,42 @@ func deployUntil(t *testing.T, step string, c setting) *signalled {
 		c.args = []string{"deploy", "v2"}
 	}
 	for name, body := range map[string]string{"ssh/ssh": fakeSSH, "ssh/lego": fakeLego, "bin/docker": fakeDocker,
+		"bin/logger":     "#!/bin/sh\necho \"$*\" >> \"$BOKS_TEST_SERVER/logged\"\n",
 		"box/demo-old-1": "running\n", "health": c.health + "\n", "boks.yml": c.yaml} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 	s := &signalled{t: t, dir: dir}
+	// What a killed boks left running on the server ends before the server goes.
+	t.Cleanup(func() {
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if busy, _ := filepath.Glob(filepath.Join(dir, "busy-*")); len(busy) == 0 {
+				return
+			}
+		}
+	})
 	if step != "" {
 		s.slow(step, max(c.takes, 1))
 	}
+	s.start(c)
+	if step != "" {
+		s.await("began")
+	}
+	return s
+}
+
+// start runs boks against the server as c says; s.cmd is that run.
+func (s *signalled) start(c setting) {
+	s.t.Helper()
 	argv := append(c.wrap, os.Args[0], "-test.run=^TestInterruptedBoks$")
 	s.cmd = exec.Command(argv[0], argv[1:]...)
-	path := dir + "/ssh:" + os.Getenv("PATH")
+	path := s.dir + "/ssh:" + os.Getenv("PATH")
 	if c.local {
-		path = dir + "/bin:" + path
+		path = s.dir + "/bin:" + path
 	}
-	s.cmd.Env = append(os.Environ(), "BOKS_TEST_SERVER="+dir, "BOKS_TEST_EXE="+os.Args[0], "BOKS_TEST_LOCAL="+strconv.FormatBool(c.local),
-		"BOKS_TEST_ARGS="+strings.Join(c.args, " "), "DOCKER_CONFIG="+dir+"/conf", "SHOP_TOKEN=t0ken",
+	s.cmd.Env = append(os.Environ(), "BOKS_TEST_SERVER="+s.dir, "BOKS_TEST_EXE="+os.Args[0], "BOKS_TEST_LOCAL="+strconv.FormatBool(c.local),
+		"BOKS_TEST_ARGS="+strings.Join(c.args, " "), "DOCKER_CONFIG="+s.dir+"/conf", "SHOP_TOKEN=t0ken",
 		// Under -race a process sleeps a second as it exits, and every ssh here is one.
 		"GORACE=atexit_sleep_ms=0", "PATH="+path)
 	s.cmd.Stdout, s.cmd.Stderr = &s.out, &s.out
@@ -131,13 +168,10 @@ func deployUntil(t *testing.T, step string, c setting) *signalled {
 	s.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	s.cmd.WaitDelay = 5 * time.Second
 	if err := s.cmd.Start(); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL) })
-	if step != "" {
-		s.await("began")
-	}
-	return s
+	pid := s.cmd.Process.Pid
+	s.t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
 }
 
 // slow has docker's next call of step take seconds.
@@ -162,10 +196,11 @@ func (s *signalled) cleanedUp() {
 	}
 }
 
-// await waits for the slow docker command to say it began, or that it acted.
+// await waits for the slow docker command to say it began, or that it acted. Its bound is for a run that
+// hangs, not one that is slow.
 func (s *signalled) await(what string) {
 	s.t.Helper()
-	for end := time.Now().Add(20 * time.Second); !s.has(what); time.Sleep(10 * time.Millisecond) {
+	for end := time.Now().Add(2 * time.Minute); !s.has(what); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {
 			s.t.Fatalf("the slow docker command never %s", what)
 		}
@@ -228,7 +263,8 @@ func TestServerSide(t *testing.T) {
 	if script == "" {
 		t.Skip("run by the ssh of the tests of signals")
 	}
-	cmd := exec.Command("sh", "-c", script)
+	// The file is there while the command runs, whatever became of its ssh (deployUntil).
+	cmd := exec.Command("sh", "-c", ": > busy-$$; "+script+"; st=$?; rm -f busy-$$; exit $st")
 	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(os.Getenv("BOKS_TEST_SERVER"), "bin")+":"+os.Getenv("PATH"))
 	// Copied, not handed over: the command must not hold the output of an ssh that is gone.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, struct{ io.Writer }{os.Stdout}, struct{ io.Writer }{os.Stderr}
@@ -290,13 +326,12 @@ func TestATimeoutIsOneSignal(t *testing.T) {
 	for i := range max(times, 2) {
 		t.Run(fmt.Sprint("timeout ", i), func(t *testing.T) {
 			t.Parallel()
-			s := deployUntil(t, "", setting{health: "starting", wrap: []string{timeout, "--signal=TERM", "2"}})
+			s := deployUntil(t, "health", setting{health: "starting", wrap: []string{timeout, "--signal=TERM", "600"}})
+			// Its timer is SIGALRM: sent now, it runs out while the new copy is waited for, however slow the machine.
+			_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGALRM)
 			_ = s.cmd.Wait()
 			if s.cmd.ProcessState.ExitCode() != 124 || !strings.Contains(s.out.String(), "finishing the step under way") {
 				t.Errorf("want the timeout to end the run, got %d\n%s", s.cmd.ProcessState.ExitCode(), s.out.String())
-			}
-			if !strings.Contains(s.out.String(), "run demo-v2-") {
-				t.Errorf("the timeout came before the new copy ran\n%s", s.out.String())
 			}
 			s.cleanedUp()
 		})
@@ -325,6 +360,173 @@ func TestASecondSignalMidCleanupKeepsTheAppUp(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// let has the held step of docker go on; hold has its next call wait for that.
+func (s *signalled) let(step string)  { s.touch("go-" + step) }
+func (s *signalled) hold(step string) { s.touch("hold-" + step) }
+
+func (s *signalled) touch(name string) {
+	s.t.Helper()
+	if err := os.WriteFile(filepath.Join(s.dir, name), nil, 0o600); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// until waits for cond, for as long as a run that hangs is told from a slow one.
+func (s *signalled) until(what string, cond func() bool) {
+	s.t.Helper()
+	for end := time.Now().Add(2 * time.Minute); !cond(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			s.t.Fatalf("never %s: %s\n%s", what, s.boxes(), s.out.String())
+		}
+	}
+}
+
+// The server's cleanup outlives its boks by the stop of the new copy, and the app is unlocked meanwhile.
+// Whatever comes next, one copy runs in the end, and never two at once (boks#235, the review of boks#238).
+func TestACleanupThatOutlivesItsRunMeetsTheNextOne(t *testing.T) {
+	const old = "demo-old-1 running"
+	v3 := setting{args: []string{"deploy", "v3"}}
+	gone := func(s *signalled) func() bool { return func() bool { return !strings.Contains(s.boxes(), "demo-v2-") } }
+	// The cleanup has removed v2 and found the app's lock held: it asks for the lock right after.
+	atLock := func(s *signalled) { s.until("v2 removed", gone(s)); time.Sleep(time.Second) }
+	health := func(s *signalled, h string) {
+		if err := os.WriteFile(filepath.Join(s.dir, "health"), []byte(h+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fails := func(s *signalled, times string) {
+		if err := os.WriteFile(filepath.Join(s.dir, "ps-fails"), []byte(times), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unlock := func(s *signalled) {
+		s.start(setting{args: []string{"unlock", "--own"}})
+		if err := s.cmd.Wait(); err != nil {
+			t.Fatalf("%v\n%s", err, s.out.String())
+		}
+	}
+	for _, c := range []struct {
+		name string
+		next func(s *signalled)
+		want string
+	}{
+		{"left alone", func(s *signalled) { unlock(s); s.let("stop") }, old},
+		{"docker does not say what runs, once", func(s *signalled) { unlock(s); fails(s, "1"); s.let("stop") }, old},
+		{"docker never says what runs", func(s *signalled) {
+			unlock(s)
+			fails(s, "99")
+			s.let("stop")
+			s.until("told the server's log", func() bool {
+				b, _ := os.ReadFile(filepath.Join(s.dir, "logged"))
+				return strings.Contains(string(b), "docker start demo-old-1")
+			})
+		}, old},
+		{"v3 finds v2 still stopping", func(s *signalled) {
+			unlock(s)
+			health(s, "healthy")
+			s.start(v3)
+			s.until("v3 waiting for v2 to stop", func() bool { return s.has("joined") })
+			s.let("stop")
+			if err := s.cmd.Wait(); err != nil {
+				t.Errorf("v3: %v\n%s", err, s.out.String())
+			}
+		}, "demo-v3-"},
+		{"v3 does not pull", func(s *signalled) {
+			unlock(s)
+			s.touch("pull-fails")
+			s.hold("pull")
+			s.start(v3)
+			s.until("v3 pulling", func() bool { return s.has("held-pull") })
+			s.let("stop")
+			atLock(s)
+			s.let("pull")
+			if s.cmd.Wait() == nil {
+				t.Error("want v3 to fail")
+			}
+		}, old},
+		{"v3 starts first and is not healthy", func(s *signalled) {
+			unlock(s)
+			s.hold("rm")
+			s.start(v3)
+			s.until("v3 waiting for v2 to stop", func() bool { return s.has("joined") })
+			s.let("stop")
+			s.until("v3 started", func() bool { return strings.Contains(s.boxes(), "demo-v3-") })
+			s.let("rm")
+			atLock(s)
+			health(s, "unhealthy")
+			if s.cmd.Wait() == nil {
+				t.Error("want v3 to fail")
+			}
+		}, old},
+		{"v3 comes after the cleanup and is not healthy", func(s *signalled) {
+			unlock(s)
+			s.hold("pull")
+			s.start(v3)
+			s.until("v3 pulling", func() bool { return s.has("held-pull") })
+			s.let("stop")
+			atLock(s)
+			health(s, "unhealthy")
+			s.let("pull")
+			if s.cmd.Wait() == nil {
+				t.Error("want v3 to fail")
+			}
+		}, old},
+		{"between the two calls of unlock", func(s *signalled) {
+			// boks unlock's two, with the cleanup at the lock in the moment between them.
+			_ = os.Remove(filepath.Join(s.dir, "tmp/boks.admit.lock"))
+			s.let("stop")
+			atLock(s)
+			_ = os.Remove(filepath.Join(s.dir, "tmp/boks-demo.lock"))
+		}, old},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			s := deployUntil(t, "health", setting{health: "starting"})
+			s.await("acted")
+			s.hold("stop")
+			s.signal(syscall.SIGINT)
+			s.until("stopping v2", func() bool { return s.has("held-stop") })
+			s.signal(syscall.SIGTERM)
+			_ = s.cmd.Wait()
+			c.next(s)
+			one := func() bool {
+				got := s.boxes()
+				return strings.HasPrefix(got, c.want) && strings.HasSuffix(got, " running") && !strings.Contains(got, ",")
+			}
+			for end := time.Now().Add(15 * time.Second); !one() || s.has("tmp/boks-demo.lock"); time.Sleep(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatalf("want %s alone and no lock, got %q, locked %v\n%s", c.want, s.boxes(), s.has("tmp/boks-demo.lock"), s.out.String())
+				}
+			}
+			// What a cleanup still at the lock would do, it does within its next second.
+			time.Sleep(2 * time.Second)
+			if !one() || s.has("two-copies") || s.has("tmp/boks.admit.lock") {
+				t.Errorf("two copies at once %v, now %q\n%s", s.has("two-copies"), s.boxes(), s.out.String())
+			}
+		})
+	}
+}
+
+// A login that takes longer than boks gives a command to end on the server is ended with it: nothing is
+// left that could write the token later (boks#235).
+func TestASignalMidLoginLeavesNoToken(t *testing.T) {
+	s := deployUntil(t, "login", setting{local: true, takes: 13, yaml: demoYAML + "registry: {host: ghcr.io, token_env: SHOP_TOKEN}\n"})
+	s.await("login-pid")
+	_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGTERM)
+	_ = s.cmd.Wait()
+	b, _ := os.ReadFile(filepath.Join(s.dir, "login-pid"))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syscall.Kill(pid, 0) == nil {
+		t.Errorf("docker login still runs and will write the token\n%s", s.out.String())
+	}
+	if b, _ := os.ReadFile(filepath.Join(s.dir, "conf/config.json")); strings.Contains(string(b), "ghcr.io") {
+		t.Errorf("the token is left: %s", b)
 	}
 }
 

@@ -138,7 +138,9 @@ const registryWait = 10 * time.Minute
 // the closed connection. So a watcher writes a dot to the connection every two seconds and stops
 // the pull once that write fails — the connection is gone, the run was cancelled. The script waits
 // on the pull with the wait builtin, which a trapped signal interrupts at once, where a foreground
-// pull would hold the trap until the pull ended.
+// pull would hold the trap until the pull ended. The login waits the same way: on the server itself the
+// script has remote.Local's ten seconds to end, and a slow login left to finish would write the token
+// after them, with no one to log out (boks#235).
 func loginPull(l *Login, ref string) string {
 	host := remote.Quote(l.Host)
 	return "conf=${DOCKER_CONFIG:-$HOME/.docker}\n" +
@@ -150,12 +152,14 @@ func loginPull(l *Login, ref string) string {
 		// for any more does not log in, nor log out what it never logged in. The same write the
 		// watcher makes, once, before the logout is armed and the token used.
 		"printf . 2>/dev/null || exit 1\n" +
-		"pull= watch=\n" +
+		"pull= watch= login= said=\"$conf/boks.login.said\"\n" +
 		// A logout that fails leaves the token on the server, which is a failure of the pull even when
 		// the image came: the status says so, unless the pull had already failed and says it first.
 		// docker logout exits 0 even when it could not write the config back (a disk the pull filled),
 		// so the config is asked too: the host must be gone from it.
-		"logout() { st=$?; [ -z \"$pull\" ] || kill \"$pull\" 2>/dev/null; [ -z \"$watch\" ] || kill \"$watch\" 2>/dev/null\n" +
+		// A login under way is ended first, and waited for: it could write the token after the logout.
+		// $! is that login from the moment it starts, before the script has written it down.
+		"logout() { st=$?; [ -n \"$login\" ] || login=$!; [ \"${login:-done}\" = done ] || { kill \"$login\"; wait \"$login\"; } 2>/dev/null; rm -f \"$said\"; [ -z \"$pull\" ] || kill \"$pull\" 2>/dev/null; [ -z \"$watch\" ] || kill \"$watch\" 2>/dev/null\n" +
 		"  docker logout " + host + " >/dev/null 2>&1 && ! grep -qF " + remote.Quote(`"`+l.Host+`":`) +
 		" \"$conf/config.json\" 2>/dev/null && return; echo " +
 		remote.Quote("boks: docker logout "+l.Host+" failed, so the token may be left in the docker config of this "+
@@ -164,8 +168,12 @@ func loginPull(l *Login, ref string) string {
 		"trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 141' PIPE; trap 'exit 143' TERM\n" +
 		// What docker login says goes out only when it fails: on success it is a warning that the
 		// credentials are stored unencrypted, true for the length of the pull and noise after it.
-		"said=$(docker login " + host + " -u " + remote.Quote(l.User) + " --password-stdin 2>&1 >/dev/null) || " +
-		"{ echo \"$said\" >&2; echo " + remote.Quote(loginRefused) + " >&2; exit 1; }\n" +
+		// The token comes by a descriptor of its own: a background command's stdin is /dev/null.
+		"exec 3<&0\n" +
+		"docker login " + host + " -u " + remote.Quote(l.User) + " --password-stdin <&3 3<&- 2>\"$said\" >/dev/null & login=$!\n" +
+		"exec 3<&-\n" +
+		"wait \"$login\" || { cat \"$said\" >&2; echo " + remote.Quote(loginRefused) + " >&2; exit 1; }\n" +
+		"login=done\n" +
 		"docker pull " + remote.Quote(ref) + " </dev/null >/dev/null & pull=$!\n" +
 		// A subshell takes SIGPIPE back to its default, which would end the watcher and leave the pull;
 		// ignored, the failed write is an error the watcher acts on.
