@@ -487,6 +487,44 @@ func TestRemoveRefusals(t *testing.T) {
 	}
 }
 
+// An app's directory that is a link: what lies behind it is not removed, nor is the app said to be.
+func TestRemoveRefusesALinkedAppDirectory(t *testing.T) {
+	for _, to := range []string{"archive", "gone"} {
+		s := newRmServer(t)
+		dir := filepath.Join(s.home, ".boks/demo")
+		if err := os.Rename(dir, filepath.Join(s.home, "archive")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(s.home, to), dir); err != nil {
+			t.Fatal(err)
+		}
+		// The link itself is left out of the comparison, which reads files.
+		look := func() map[string]string {
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+			st := s.state()
+			if err := os.Symlink(filepath.Join(s.home, to), dir); err != nil {
+				t.Fatal(err)
+			}
+			return st
+		}
+		before := look()
+		var log strings.Builder
+		for what, err := range map[string]error{
+			"rm":    Remove(context.Background(), s, &log, parse(t, rmYaml), rmOptions(1700000100)),
+			"check": CheckRemove(context.Background(), s, &log, "demo"),
+		} {
+			if err == nil || !strings.Contains(err.Error(), ".boks/demo is a link") {
+				t.Errorf("%s: %v", what, err)
+			}
+		}
+		if !maps.Equal(before, look()) || strings.Contains(log.String(), "removed") {
+			t.Errorf("something was changed, or said to be:\n%s", log.String())
+		}
+	}
+}
+
 // A removal waits behind another app's admission and, refused, leaves that lock alone.
 func TestRemoveLeavesAnotherAppsAdmissionAlone(t *testing.T) {
 	s := newRmServer(t)

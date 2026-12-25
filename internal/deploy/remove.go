@@ -163,12 +163,19 @@ func Remove(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 		return err
 	}
 	if err := p.run(ctx, r, log, cfg, o); err != nil {
-		return fmt.Errorf("%w\n%s may be removed in part: `boks rm %s --confirm %s` again goes on from here", err, app, app, app)
+		return fmt.Errorf("%w\n%s may be removed in part: `%s` again goes on from here", err, app, RemoveCommand(cfg))
 	}
 	finish(ctx, r, log, app, op.id, "ok", o.Now())
 	fmt.Fprintf(log, "%s is removed from this server\n", app)
 	p.printVolumes(log)
 	return nil
+}
+
+// RemoveCommand is the command that removes cfg's app, for the advice in a message. It names the config it
+// was read from: beside another boks.yml of the same app, the command without it removes the app from
+// that one's servers.
+func RemoveCommand(cfg *config.Config) string {
+	return fmt.Sprintf("boks -f %s rm %s --confirm %s", remote.Quote(cfg.Path), cfg.App, cfg.App)
 }
 
 const removeAction = "rm"
@@ -288,8 +295,10 @@ func findRemoval(ctx context.Context, r remote.Runner, app string) (removal, err
 
 // listFiles prints a line "<kind> <path>" for each entry of the directories $@: d a directory, f a regular
 // file, p a pipe, o anything else, a link above all. It does not look into what it lists: a container's
-// data there may not be readable. A directory that is a link is not boks's and is not listed.
-const listFiles = `for d in "$@"; do
+// data there may not be readable. A directory that is a link is not boks's and is not listed;
+// of the app's own, $1, it says so.
+const listFiles = `[ ! -L "$1" ] || { echo link; exit 0; }
+for d in "$@"; do
 	[ -d "$d" ] && [ ! -L "$d" ] || continue
 	find "$d" -mindepth 1 -maxdepth 1 \( -type d -exec printf 'd %s\n' {} + -o -type f -exec printf 'f %s\n' {} + \
 		-o -type p -exec printf 'p %s\n' {} + -o -exec printf 'o %s\n' {} + \) || exit 1
@@ -309,6 +318,10 @@ func (p *removal) findFiles(ctx context.Context, r remote.Runner) error {
 	out, err := r.Run(ctx, "sh", "-c", listFiles, "boks-list", dir, releases, files, jobs, own)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", dir, err)
+	}
+	if out == "link" {
+		return fmt.Errorf("%s is a link, and what it leads to is not boks's to remove: put the directory itself there, or remove the link; "+
+			"nothing of %s was removed", dir, p.app)
 	}
 	id := release.IDForm(p.app)
 	var entries [][2]string

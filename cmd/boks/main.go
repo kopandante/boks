@@ -319,7 +319,7 @@ func rmCmd(ctx context.Context, cfg *config.Config, args []string, out io.Writer
 		}
 	}
 	if !confirmed {
-		return fmt.Errorf("nothing was removed: this cannot be undone; to remove what is listed, run `boks rm %s --confirm %s`", cfg.App, cfg.App)
+		return fmt.Errorf("nothing was removed: this cannot be undone; to remove what is listed, run `%s`", deploy.RemoveCommand(cfg))
 	}
 	return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error {
 		return deploy.Remove(ctx, r, out, cfg, deploy.Options{Now: now})
