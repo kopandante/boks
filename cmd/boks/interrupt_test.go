@@ -124,6 +124,14 @@ func deployUntil(t *testing.T, step string, c setting) *signalled {
 		}
 	}
 	s := &signalled{t: t, dir: dir}
+	// What a killed boks left running on the server ends before the server goes.
+	t.Cleanup(func() {
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if busy, _ := filepath.Glob(filepath.Join(dir, "busy-*")); len(busy) == 0 {
+				return
+			}
+		}
+	})
 	if step != "" {
 		s.slow(step, max(c.takes, 1))
 	}
@@ -249,7 +257,8 @@ func TestServerSide(t *testing.T) {
 	if script == "" {
 		t.Skip("run by the ssh of the tests of signals")
 	}
-	cmd := exec.Command("sh", "-c", script)
+	// The file is there while the command runs, whatever became of its ssh (deployUntil).
+	cmd := exec.Command("sh", "-c", ": > busy-$$; "+script+"; st=$?; rm -f busy-$$; exit $st")
 	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(os.Getenv("BOKS_TEST_SERVER"), "bin")+":"+os.Getenv("PATH"))
 	// Copied, not handed over: the command must not hold the output of an ssh that is gone.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, struct{ io.Writer }{os.Stdout}, struct{ io.Writer }{os.Stderr}
