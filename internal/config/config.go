@@ -366,6 +366,8 @@ type Config struct {
 	// Attach overrides Networks with what a recorded release joined; never read from boks.yml.
 	Attach []Network `yaml:"-"`
 	Dir    string    `yaml:"-"`
+	// Path is the file Load read, as it was given: what a command boks advises names with -f.
+	Path string `yaml:"-"`
 }
 
 // Registry is a private registry reached over HTTPS with a token (E2). The token itself is never in
@@ -531,7 +533,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	cfg.Dir = filepath.Dir(path)
+	cfg.Dir, cfg.Path = filepath.Dir(path), path
 	return cfg, nil
 }
 
