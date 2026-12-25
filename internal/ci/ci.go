@@ -116,8 +116,12 @@ func (w *worker) serve(ctx context.Context, c *Config, appID, key string, p *pol
 			w.mu.Lock()
 			w.hub = s
 			w.mu.Unlock()
+			polled := false
 			return s.listen(ctx, w.machine, w.max(), func(ctx context.Context, l listener.Client, m *scaleset.RunnerScaleSetMessage) error {
-				p.seen(w.set)
+				if polled { // the first call comes with the session, before any poll
+					p.seen(w.set)
+				}
+				polled = true
 				return w.scale(ctx, l, m)
 			})
 		}()

@@ -150,7 +150,8 @@ func (w *worker) reconcile(ctx context.Context) {
 		// GitHub refuses to forget a runner that has a job; only then is it known to be free to stop.
 		switch err := h.Remove(ctx, name); {
 		case errors.Is(err, errBusy):
-			w.mark(name, func(r *runner) { r.busy = true })
+			// Not marked busy: the end of the job may have been missed, so it is asked about again later.
+			w.mark(name, func(r *runner) { r.since = time.Now() })
 		case err != nil:
 			w.log.Error("spare runner not removed", "runner", name, "err", err)
 		default:

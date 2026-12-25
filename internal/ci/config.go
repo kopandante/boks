@@ -175,6 +175,7 @@ var allowed = map[string]bool{
 func image(ref string) bool { return ref != "" && ref[0] != '-' }
 
 func (c *Config) checkRun(run []string) error {
+	guarded := false
 	for i := 0; i < len(run); i++ {
 		name, value, eq := strings.Cut(run[i], "=")
 		if !allowed[name] {
@@ -191,6 +192,7 @@ func (c *Config) checkRun(run []string) error {
 			if !slices.Contains(c.Networks, value) && !strings.HasPrefix(value, "container:{job}-") {
 				return fmt.Errorf("network %q: neither one of networks nor that of the job's own sidecar", value)
 			}
+			guarded = true
 		case "--security-opt":
 			if !slices.Contains([]string{"seccomp=unconfined", "apparmor=unconfined", "no-new-privileges"}, value) {
 				return fmt.Errorf("--security-opt %s is not allowed", value)
@@ -210,6 +212,9 @@ func (c *Config) checkRun(run []string) error {
 				return fmt.Errorf("mount %q: neither a named volume nor a path of mounts with :ro", value)
 			}
 		}
+	}
+	if !guarded { // docker would take its default bridge, which the guard does not watch
+		return errors.New("--network is required")
 	}
 	return nil
 }

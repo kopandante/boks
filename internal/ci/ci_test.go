@@ -517,6 +517,7 @@ func TestLoad(t *testing.T) {
 		"image an option": {"image: job,", "image: --privileged,"},
 		"sidecar's image": {"image: job,", "image: job, sidecars: [{name: a, image: --privileged}],"},
 		"other's network": {"--network, ci", "--network, \"container:hb-agent\""},
+		"no network":      {"--network, ci, ", ""},
 		"open network":    {"--network, ci", "--network, bridge"},
 		"unmasked /proc":  {"--network, ci", "--network, ci, --security-opt, systempaths=unconfined"},
 		"no slice":        {"--network, ci", "--network, ci, --cgroup-parent, /"},
