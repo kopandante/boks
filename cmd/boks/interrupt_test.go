@@ -45,6 +45,11 @@ if [ -e "hold-$step" ]; then rm "hold-$step"; echo "$last" > "held-$step"; until
 # As docker does, stop waits for a stop of the same container already under way, and no container is an error.
 gone() { echo "Error response from daemon: No such container: $last" >&2; exit 1; }
 if [ -e "slow-$step" ]; then s=$(cat "slow-$step"); rm "slow-$step"; touch began; sleep "$s" >/dev/null 2>&1; trap 'touch acted' EXIT; fi
+# ps-fails has how many more times docker does not say what runs.
+case "$*" in "ps --filter label="*)
+  n=$(cat ps-fails 2>/dev/null || echo 0)
+  if [ "$n" -gt 0 ]; then echo $((n-1)) > ps-fails; echo 'Cannot connect to the Docker daemon' >&2; exit 1; fi;;
+esac
 case "$*" in
 info*) echo '{}';;
 login*) cat >/dev/null; mkdir -p conf; echo '{"auths":{"ghcr.io":{"auth":"dG9rZW4="}}}' > conf/config.json;;
@@ -118,6 +123,7 @@ func deployUntil(t *testing.T, step string, c setting) *signalled {
 		c.args = []string{"deploy", "v2"}
 	}
 	for name, body := range map[string]string{"ssh/ssh": fakeSSH, "ssh/lego": fakeLego, "bin/docker": fakeDocker,
+		"bin/logger":     "#!/bin/sh\necho \"$*\" >> \"$BOKS_TEST_SERVER/logged\"\n",
 		"box/demo-old-1": "running\n", "health": c.health + "\n", "boks.yml": c.yaml} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o700); err != nil {
 			t.Fatal(err)
@@ -391,6 +397,11 @@ func TestACleanupThatOutlivesItsRunMeetsTheNextOne(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	fails := func(s *signalled, times string) {
+		if err := os.WriteFile(filepath.Join(s.dir, "ps-fails"), []byte(times), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	unlock := func(s *signalled) {
 		s.start(setting{args: []string{"unlock", "--own"}})
 		if err := s.cmd.Wait(); err != nil {
@@ -403,6 +414,16 @@ func TestACleanupThatOutlivesItsRunMeetsTheNextOne(t *testing.T) {
 		want string
 	}{
 		{"left alone", func(s *signalled) { unlock(s); s.let("stop") }, old},
+		{"docker does not say what runs, once", func(s *signalled) { unlock(s); fails(s, "1"); s.let("stop") }, old},
+		{"docker never says what runs", func(s *signalled) {
+			unlock(s)
+			fails(s, "99")
+			s.let("stop")
+			s.until("told the server's log", func() bool {
+				b, _ := os.ReadFile(filepath.Join(s.dir, "logged"))
+				return strings.Contains(string(b), "docker start demo-old-1")
+			})
+		}, old},
 		{"v3 finds v2 still stopping", func(s *signalled) {
 			unlock(s)
 			health(s, "healthy")
