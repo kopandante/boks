@@ -733,6 +733,10 @@ func (c *Config) validate() error {
 	if err := c.Cert.validate(); err != nil {
 		return err
 	}
+	// Both serve routes, and an app without ports has none: the keys would promise what is not done.
+	if len(c.Ports) == 0 && (c.TLS || c.Cert != nil) {
+		return errors.New("tls and cert: they serve the hosts under `ports`, and this app has none — add the ports, or remove the keys")
+	}
 	if err := c.CheckWildcards(); err != nil {
 		return err
 	}

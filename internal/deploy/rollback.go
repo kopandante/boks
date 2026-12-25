@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/kopandante/boks/internal/config"
-	"github.com/kopandante/boks/internal/proxy"
 	"github.com/kopandante/boks/internal/release"
 	"github.com/kopandante/boks/internal/remote"
 )
@@ -155,40 +154,8 @@ func CheckRollback(ctx context.Context, r remote.Runner, cfg *config.Config, id 
 	if err != nil {
 		return "", err
 	}
-	target := restored(cfg, snapshot)
-	// A name already taken on the app's network would stop this server, so it is asked with the rest;
-	// the container's own name is the run's, not known yet.
-	if _, err := checkNetworks(ctx, r, target, ""); err != nil {
-		return "", err
-	}
-	// A server still on kamal-proxy refuses whenever routes are involved — the release's, or the copies'
-	// it would replace — as put does, so it is asked here with the rest.
-	old, err := containers(ctx, r, cfg.App)
-	if err != nil {
-		return "", err
-	}
-	if len(target.Ports) > 0 || !allRouteless(old) {
-		state, kind, err := proxy.State(ctx, r)
-		if err != nil {
-			return "", err
-		}
-		if state != "" && kind != proxy.Kind {
-			return "", proxy.NotCaddy()
-		}
-	}
-	if err := CheckCPUs(ctx, r, target); err != nil {
-		return "", err
-	}
-	if target.Memory == "" {
-		return id, nil
-	}
-	var live []string
-	if target.ReplaceMode() == config.ReplaceStopFirst || cfg.ReplaceMode() == config.ReplaceStopFirst || anyStopFirst(old) {
-		if live, err = running(ctx, r, cfg.App); err != nil {
-			return "", err
-		}
-	}
-	if err := checkMemory(ctx, r, io.Discard, target, live); err != nil {
+	// The container's own name is the run's, not known yet.
+	if err := preflight(ctx, r, restored(cfg, snapshot), "", cfg.ReplaceMode() == config.ReplaceStopFirst); err != nil {
 		return "", err
 	}
 	return id, nil

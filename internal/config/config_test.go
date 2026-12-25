@@ -666,6 +666,8 @@ func TestParsePortRouting(t *testing.T) {
 		app + "ports: [{name: a, port: 1, host: 'a.*.example.com'}]\n":                                  "wildcard",
 		app + "ports: [{name: a, port: 1, host: '*.*.example.com'}]\n":                                  "wildcard",
 		app + "tls: true\nports: [{name: w, port: 1, host: '*.example.com'}]\n":                         "needs a cert",
+		app + "tls: true\n": "this app has none",
+		app + "cert: {domains: ['*.example.com'], dns: cloudflare, email: a@b.c}\n":                     "this app has none",
 		app + "ports: [{name: a, port: 1, host: h, path: /x}, {name: b, port: 2, host: h, path: /x}]\n": "duplicate host",
 	}
 	for in, want := range rejects {
