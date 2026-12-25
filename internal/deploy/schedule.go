@@ -99,6 +99,7 @@ lines() {
 }
 table() {
 	d=$(mktemp -d .boks/crontab.XXXXXX) || fail "no temporary directory in .boks"
+	case $d in .boks/crontab.??????) ;; *) fail "no temporary directory in .boks";; esac # it is removed whole
 	trap 'rm -rf "$d"' EXIT
 	trap 'exit 1' HUP INT TERM
 	if e=$(LC_ALL=C crontab -l 2>&1 > "$d/table"); then

@@ -467,7 +467,8 @@ var cronEdits = map[string]struct {
 }
 
 // Every program the edit runs goes wrong in turn: does not start; is killed with its output made and
-// empty; writes a part and exits 1. Either the table is right and the edit says so, or it is what it was,
+// empty; writes a part and exits 1; writes a part and exits 0, as Debian's crontab -l does on a full disk
+// (but for the install itself, whose word is all there is). Either the table is right and the edit says so, or it is what it was,
 // byte for byte, and the edit fails. A crontab.new of an earlier boks, as long as the new table, lies
 // beside and never gets in.
 func TestAFaultInAnyStepNeverHarmsTheCrontab(t *testing.T) {
@@ -482,7 +483,7 @@ if [ "$n" = "$at" ]; then
 	case "NAME $1" in
 	"crontab -l"|sed*|cat*|awk*|cmp*|mktemp*) "REAL" "$@" > "$HOME/part"; /usr/bin/head -c $(($(/usr/bin/wc -c < "$HOME/part") / 2)) "$HOME/part";;
 	esac
-	exit 1
+	[ "$fault" = quiet ]; exit
 fi
 exec "REAL" "$@"
 `
@@ -497,7 +498,7 @@ exec "REAL" "$@"
 		stub(t, wrapped, tool, strings.NewReplacer("NAME", tool, "REAL", real).Replace(wrapper))
 	}
 	for what, e := range cronEdits {
-		for _, fault := range []string{"absent", "killed", "part"} {
+		for _, fault := range []string{"absent", "killed", "part", "quiet"} {
 			t.Run(what+" "+fault, func(t *testing.T) {
 				t.Parallel()
 				before := cronOthers + cronOwn + cronAfter
@@ -523,6 +524,9 @@ exec "REAL" "$@"
 					}
 					tool, _, _ := strings.Cut(string(hit), " ")
 					hits = append(hits, tool)
+					if fault == "quiet" && tool == "crontab" && !strings.HasPrefix(string(hit), "crontab -l") {
+						continue
+					}
 					if got := h.table(); !(err == nil && got == e.want) && !(err != nil && got == before) {
 						t.Errorf("%s at program %d (%.60q): err %v, the table is\n%s", fault, at, hit, err, got)
 					}
