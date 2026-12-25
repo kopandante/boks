@@ -12,10 +12,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
-// Runner executes commands on one server.
+// Runner executes commands on one server. A context cancelled with ErrInterrupted starts no further
+// command and lets the one under way finish; cancelled otherwise, it cuts that one too.
 type Runner interface {
 	// Run executes args as a single command and returns its trimmed stdout.
 	Run(ctx context.Context, args ...string) (string, error)
@@ -157,17 +159,20 @@ func (s SSH) exec(ctx context.Context, stdin []byte, label, script string) (stri
 	} else if s.Alone {
 		args = append(args, "-o", "ControlMaster=no", "-o", "ControlPath=none")
 	}
-	cmd := exec.CommandContext(ctx, "ssh", append(args, s.Host, script)...)
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
 	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	// A cancelled call ends at its context even when something else holds its output open: a
-	// ControlMaster keeps the descriptors of a session whose remote command still runs, and without
-	// this bound a call cut off by its deadline would wait for that command to finish.
-	cmd.WaitDelay = waitDelay
-	if err := cmd.Run(); err != nil {
+	err := Exec(ctx, func(cmd *exec.Cmd) {
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		// The ssh has nothing to undo; what a ProxyCommand started goes with it.
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+		// A cancelled call ends at its context even when something else holds its output open: a
+		// ControlMaster keeps the descriptors of a session whose remote command still runs, and without
+		// this bound a call cut off by its deadline would wait for that command to finish.
+		cmd.WaitDelay = waitDelay
+	}, "ssh", append(args, s.Host, script)...)
+	if err != nil {
 		return "", fmt.Errorf("%s: %w: %s", label, err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil

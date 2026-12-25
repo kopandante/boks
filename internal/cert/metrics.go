@@ -3,6 +3,7 @@ package cert
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/kopandante/boks/internal/hostname"
 	"github.com/kopandante/boks/internal/proxy"
+	"github.com/kopandante/boks/internal/remote"
 )
 
 // handshakeWait bounds one host's connection and handshake.
@@ -25,15 +27,21 @@ const handshakeWait = 5 * time.Second
 // no such metric (2.11.7), keeps its own certificates elsewhere than boks does its `cert:` ones.
 //
 // A host the proxy gives no certificate for is written as 0, long expired, and named in log: left out
-// it would look like a host that was removed. A proxy that does not accept connections is an error, and
-// path keeps the previous run's file, whose boks_cert_check_timestamp_seconds then grows old.
-func WriteExpiry(ctx context.Context, log io.Writer, fs []proxy.Fragment, addr, path string, now time.Time) error {
+// it would look like a host that was removed. A proxy that does not answer is an error, and path keeps
+// the previous run's file, whose boks_cert_check_timestamp_seconds then grows old. Without TLS hosts
+// Caddy does not listen on 443 at all (proxy.Config), so it is asked through r whether it answers.
+func WriteExpiry(ctx context.Context, r remote.Runner, log io.Writer, fs []proxy.Fragment, addr, path string, now time.Time) error {
 	var hosts []string
 	for _, f := range fs {
 		for _, rt := range f.Routes {
 			if rt.TLS {
 				hosts = append(hosts, hostname.Canonical(rt.Host))
 			}
+		}
+	}
+	if len(hosts) == 0 {
+		if err := proxy.Answers(ctx, r); err != nil {
+			return err
 		}
 	}
 	slices.Sort(hosts)
@@ -49,15 +57,32 @@ func WriteExpiry(ctx context.Context, log io.Writer, fs []proxy.Fragment, addr, 
 	}
 	fmt.Fprintf(&b, "# HELP boks_cert_check_timestamp_seconds When boks last asked the proxy for the certificates of all its hosts.\n"+
 		"# TYPE boks_cert_check_timestamp_seconds gauge\nboks_cert_check_timestamp_seconds %d\n", now.Unix())
-	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp")
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o644); err != nil {
+	return replaceFile(path, b.String())
+}
+
+// replaceFile puts content at path by a rename, readable by all whatever the umask: node-exporter runs
+// as another user. The temporary name is each run's own, or a run could publish what another, started
+// beside it, has half written.
+func replaceFile(path, content string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	_, err = f.WriteString(content)
+	err = errors.Join(err, f.Chmod(0o644), f.Close())
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+	}
+	return err
 }
 
 // servedUntil is when the certificate the proxy at addr serves for host ends, in Unix seconds, and 0
-// when the handshake brings none.
+// when Caddy refuses the handshake with a TLS alert, its answer for a name it has no certificate for.
+// Any other failure is an error: docker-proxy accepts the connection for a Caddy that hangs or does not
+// listen, and an end of the connection or a timeout says nothing of the certificate.
 func servedUntil(ctx context.Context, log io.Writer, addr, host string) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, handshakeWait)
 	defer cancel()
@@ -73,8 +98,12 @@ func servedUntil(ctx context.Context, log io.Writer, addr, host string) (int64, 
 	// Not verified: an expired certificate is what this looks for, and nothing is sent over the connection.
 	c := tls.Client(raw, &tls.Config{ServerName: name, InsecureSkipVerify: true})
 	if err := c.HandshakeContext(ctx); err != nil {
-		fmt.Fprintf(log, "%s: the proxy gave no certificate: %v\n", host, err)
-		return 0, nil
+		// crypto/tls marks an alert the other side sent with this Op alone; its own are "local error".
+		if op, ok := errors.AsType[*net.OpError](err); ok && op.Op == "remote error" {
+			fmt.Fprintf(log, "%s: the proxy gave no certificate: %v\n", host, err)
+			return 0, nil
+		}
+		return 0, fmt.Errorf("%s: the proxy did not answer the handshake: %w", host, err)
 	}
 	return c.ConnectionState().PeerCertificates[0].NotAfter.Unix(), nil
 }

@@ -7,6 +7,7 @@ import (
 	"github.com/kopandante/boks/internal/proxy/attachsim"
 	"io"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/proxy"
 	"github.com/kopandante/boks/internal/release"
+	"github.com/kopandante/boks/internal/remote"
 )
 
 type fake struct {
@@ -183,6 +185,9 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return attachsim.Run(func(a ...string) (string, error) { return f.Run(ctx, a...) }, args)
 	}
 	cmd := strings.Join(args, " ")
+	if isSwapBack(cmd) {
+		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) })
+	}
 	f.calls = append(f.calls, cmd)
 	if f.onRun != nil {
 		f.onRun(cmd)
@@ -203,6 +208,18 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	if p, ok := strings.CutPrefix(cmd, "sh -c if [ -e '"); ok && strings.HasSuffix(p, "/images.jsonl'; fi") {
 		return f.files[p[:strings.Index(p, "'")]], nil
 	}
+	// The files a policy change stages and then renames into place together.
+	if strings.HasPrefix(cmd, "sh -c mv '") {
+		for _, step := range strings.Split(args[2], " && ") {
+			p := strings.Fields(strings.ReplaceAll(step, "'", ""))
+			if err := f.wrote(p[2], f.files[p[1]], false); err != nil {
+				return "", err
+			}
+			delete(f.files, p[1])
+			delete(f.uploads, p[1])
+		}
+		return "", nil
+	}
 	switch c := args[len(args)-1]; {
 	case strings.HasPrefix(cmd, "docker stop "):
 		f.stopped[c] = true
@@ -212,6 +229,33 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return map[bool]string{true: "false", false: "true"}[f.stopped[c]], nil
 	}
 	return "", nil
+}
+
+func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable) }
+
+var quotedArg = regexp.MustCompile(`'([^']*)'`)
+
+// swappedBack runs swapBack's script as a shell would, each docker command of it through run.
+func swappedBack(script string, run func(...string) (string, error)) (string, error) {
+	var said []string
+	for _, line := range strings.Split(strings.TrimPrefix(script, remote.Unstoppable), "\n") {
+		var args []string
+		for _, m := range quotedArg.FindAllStringSubmatch(line, -1) {
+			args = append(args, m[1])
+		}
+		if len(args) == 0 {
+			continue
+		}
+		out, err := run(args...)
+		if strings.HasPrefix(line, "left=") {
+			if err != nil || strings.TrimSpace(out) != "" {
+				return strings.Join(said, "\n"), errors.New("exit status 1")
+			}
+		} else if err != nil {
+			said = append(said, err.Error())
+		}
+	}
+	return strings.Join(said, "\n"), nil
 }
 
 func longest[V any](answers map[string]V, cmd string) (V, bool) {
@@ -948,6 +992,38 @@ func TestAGatedAppsHostIsRefusedBeforeAnyChange(t *testing.T) {
 	}
 	if f.has("docker run") || f.has("docker network create") || f.appended() {
 		t.Errorf("nothing of the app may change: %v", f.calls)
+	}
+}
+
+// A group that names /api/health in gated closes it to visitors, not to the deploy (boks#110): boks asks the
+// new copy itself, by its container's name and port, past the proxy's routes and so past the gate, before
+// the routes move to it.
+func TestAGatedHealthPathStillPassesTheDeploysProbe(t *testing.T) {
+	f := routedFake(t)
+	b, err := json.Marshal(proxy.Policy{Revision: 1, Floor: 1,
+		Gate: json.RawMessage(`{"groups":[{"name":"demo","app":"demo","mode":"enforce","secret_env":"DEMO_SECRET","gated":["/api/health"]}]}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.out[policyRead] = "present\n" + string(b)
+	f.out["sh -c if [ -f '.boks/_server/gate.secret' ]"] = "present\n" + `{"DEMO_SECRET":["` + strings.Repeat("s", 32) + `"]}`
+	direct := probe + "http://" + newCopy + ":3000/api/health" + probeEnd
+	f.out[probe] = "\nboks-probe 401 0" // any other address, the site's host through the gate among them
+	f.out[direct] = "\nboks-probe 200 0"
+	cfg := parse(t, strings.Replace(onePort, "health_path: /up", "health_path: /api/health", 1))
+	if err := Run(context.Background(), f, io.Discard, cfg, "v2", quick()); err != nil {
+		t.Fatal(err)
+	}
+	asked, moved := f.callAt(direct), f.callAt(reloadVia)
+	if asked < 0 || moved < asked {
+		t.Errorf("want the new copy asked directly (call %d) before the routes move (call %d): %v", asked, moved, f.calls)
+	}
+	gated := false
+	for _, u := range f.uploads {
+		gated = gated || strings.Contains(u, `"boks_gate"`) && strings.Contains(u, `/api/health`)
+	}
+	if !gated {
+		t.Error("the config applied has no gate that names /api/health: the test proves nothing")
 	}
 }
 

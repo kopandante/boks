@@ -36,6 +36,8 @@ const usage = `usage: boks [-f boks.yml] <command>
                    on the app's network, and fail if the proxy does not answer
   rollback [id]    return to a recorded release (the previous one by default), reproducing the
                    image by digest, the ports, volumes and environment it actually ran with.
+                   With --token-env <NAME> a pruned private image is pulled with the token
+                   in that variable: needed when boks.yml has no registry for the release's host
                    The ids are what "boks releases" prints. Then asks each TLS host as deploy does
   ps               containers and proxy routes of this app on every server
   releases         releases recorded on each server, newest last
@@ -100,6 +102,10 @@ IP. Export the provider's credentials (e.g. CLOUDFLARE_DNS_API_TOKEN) before cer
 An image on a private registry (a registry block in boks.yml) is pulled with the token from the
 environment boks runs in, under the name registry.token_env; deploy and rollback refuse without it.
 The server is logged in for the pull only and logged out after it.
+
+Interrupted (Ctrl-C, SIGTERM, SIGHUP), boks lets the command under way on the server finish, undoes what
+it began — or completes it, once the routes or the proxy are being switched — and gives its locks
+back. A second signal exits at once and may leave the locks held.
 `
 
 func main() {
@@ -142,7 +148,9 @@ func run(args []string, out, errw io.Writer) int {
 	// The forced command of an app's deploy key (#154, stage 3): the tag from the client, the rest from
 	// the server's own files; no boks.yml beside it and no ssh.
 	if fs.Arg(0) == "deploy-hook" && fs.NArg() == 2 {
-		if err := deployHook(context.Background(), fs.Arg(1), out); err != nil {
+		ctx, stop := interruptible(errw)
+		defer stop()
+		if err := deployHook(ctx, fs.Arg(1), out); err != nil {
 			fmt.Fprintln(errw, "error:", err)
 			return 1
 		}
@@ -164,7 +172,9 @@ func run(args []string, out, errw io.Writer) int {
 	}
 	// server.yml belongs to the server, not to an app: no boks.yml is read for it.
 	if fs.Arg(0) == "server" {
-		if err := serverCmd(context.Background(), fs.Args()[1:], out); err != nil {
+		ctx, stop := interruptible(errw)
+		defer stop()
+		if err := serverCmd(ctx, fs.Args()[1:], out); err != nil {
 			fmt.Fprintln(errw, "error:", err)
 			return 1
 		}
@@ -175,7 +185,9 @@ func run(args []string, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "error:", err)
 		return 1
 	}
-	if err := dispatch(context.Background(), cfg, fs.Args(), out); err != nil {
+	ctx, stop := interruptible(errw)
+	defer stop()
+	if err := dispatch(ctx, cfg, fs.Args(), out); err != nil {
 		fmt.Fprintln(errw, "error:", err)
 		return 1
 	}
@@ -240,20 +252,30 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		// does not stop the deploy of the next, and every one of them is named.
 		return everyServer(cfg.Servers, out, "hairpin", func(r remote.Runner) error { return deploy.CheckHairpin(ctx, r, out, cfg) })
 	case "rollback":
-		if len(rest) > 1 {
-			return fmt.Errorf("rollback takes at most one release id; `boks releases` lists them")
+		tokenEnv := ""
+		if i := slices.Index(rest, "--token-env"); i >= 0 {
+			if i+1 == len(rest) || strings.HasPrefix(rest[i+1], "-") {
+				return fmt.Errorf("--token-env needs the name of the variable that holds the registry's token")
+			}
+			tokenEnv = rest[i+1]
+			rest = slices.Delete(slices.Clone(rest), i, i+2)
+		}
+		if len(rest) > 1 || len(rest) == 1 && strings.HasPrefix(rest[0], "-") {
+			return fmt.Errorf("rollback takes at most one release id and --token-env <NAME>; `boks releases` lists the ids")
 		}
 		id := ""
 		if len(rest) == 1 {
 			id = rest[0]
 		}
 		// A rollback pulls only an image the server no longer has: without a token it goes on only when
-		// every server says it has the image, asked before anything changes.
-		login := deploy.RollbackLogin(cfg, lookupEnv)
-		if len(cfg.Servers) > 1 || login.Missing() {
-			if err := sameRollback(ctx, cfg, id, login); err != nil {
-				return err
-			}
+		// every server says it has the image, asked before anything changes. One server is asked too: which
+		// registry the release came from, and so whether there is a token for it, only its snapshot says.
+		login, err := deploy.RollbackLogin(cfg, lookupEnv, tokenEnv)
+		if err != nil {
+			return err
+		}
+		if err := sameRollback(ctx, cfg, id, login); err != nil {
+			return err
 		}
 		stamp := now()
 		if err := each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error {
@@ -318,10 +340,6 @@ var (
 // and registry token are the ones `server apply` wrote under ~/.boks/_server/apps/<app>. What the
 // deploy prints goes back to the client, and its exit is the deploy's.
 func deployHook(ctx context.Context, app string, out io.Writer) error {
-	// A CI that goes away mid-deploy (a job cancelled) closes the pipe the hook prints into. Go would end
-	// the hook on its next line with SIGPIPE, the deploy cut short and its lock left behind, which the key
-	// cannot clear: with SIGPIPE taken, the line is lost and the deploy runs to its end and unlocks.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	if !config.ValidAppName(app) {
 		return fmt.Errorf("deploy-hook: %q is not an app name", app)
 	}
@@ -377,11 +395,12 @@ func certMetrics(ctx context.Context, args []string, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fs, err := routesOnFile(ctx, local(home))
+	r := local(home)
+	fs, err := routesOnFile(ctx, r)
 	if err != nil {
 		return err
 	}
-	return cert.WriteExpiry(ctx, log, fs, proxyTLS, args[0], now())
+	return cert.WriteExpiry(ctx, r, log, fs, proxyTLS, args[0], now())
 }
 
 // proxyTLS is where this machine's proxy takes TLS: the port its container publishes on every address.

@@ -427,7 +427,7 @@ func TestSetRoutesAsksTheGateAgain(t *testing.T) {
 	}
 }
 
-// The marker goes up before the policy with the gate and down only after Caddy runs the policy
+// The marker goes up together with the policy with the gate and down only after Caddy runs the policy
 // without it: a run cut in between leaves an 8, which turns a boks of format 7 away, never a 7 beside
 // the gate, which would let one drop it.
 func TestTheMarkerGoesDownLast(t *testing.T) {
@@ -448,7 +448,8 @@ func TestTheMarkerGoesDownLast(t *testing.T) {
 			t.Fatal(err)
 		}
 		calls := d.calls[before:]
-		marker, reload := slices.Index(calls, "upload "+Dir+"/routes/_server.json"), slices.IndexFunc(calls, func(s string) bool { return strings.HasPrefix(s, reloadNext) })
+		marker := slices.IndexFunc(calls, func(s string) bool { return strings.HasPrefix(s, "upload "+Dir+"/routes/_server.json") })
+		reload := slices.IndexFunc(calls, func(s string) bool { return strings.HasPrefix(s, reloadNext) })
 		if marker < 0 || reload < 0 || (marker > reload) != c.after {
 			t.Errorf("revision %d: marker at %d, reload at %d: %v", c.p.Revision, marker, reload, calls)
 		}
