@@ -29,7 +29,7 @@ const cronLock = ".boks/crontab.lock"
 // runner finds the copy that serves from release.ServingPath — the release and its container,
 // written together after the release is recorded — and runs that release's command for the job in
 // it. It skips, and says why in the job's log, rather than guess: while the previous run of the same
-// job is still going, while a deploy of the app holds its lock (the serving copy is about to change),
+// job is still going, while a deploy of the app or the cleanup of a cut one holds its lock (the serving copy is about to change),
 // when the release has no such job (cron still carries a line of the release before), and when the
 // copy is not running. The command reaches the container on stdin, so nothing in it is ever quoted by
 // a shell or by cron (whose `%` would otherwise end the line).
@@ -55,7 +55,7 @@ exec 9> "$d/jobs/$job.lock"
 flock -n 9 || { echo "$(ts) skip: the previous run of $job is still going" >> "$log"; exit 0; }
 if [ -f "$log" ] && [ "$(wc -c < "$log")" -gt 1048576 ]; then mv "$log" "$log.1"; fi
 exec >> "$log" 2>&1
-if [ -d "/tmp/boks-$app.lock" ]; then echo "$(ts) skip: a deploy of $app is in progress"; exit 0; fi
+if [ -e "/tmp/boks-$app.lock" ]; then echo "$(ts) skip: a deploy of $app is in progress"; exit 0; fi
 read -r rel c < "$d/serving" || { echo "$(ts) skip: no serving release recorded"; exit 0; }
 f="$d/jobs/$rel/$job.sh"
 [ -f "$f" ] || { echo "$(ts) skip: release $rel has no job $job"; exit 0; }

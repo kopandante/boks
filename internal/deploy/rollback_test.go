@@ -73,7 +73,7 @@ func TestRollbackRefusesWhenTheReleaseEnvIsGone(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cannot be reproduced") {
 		t.Fatalf("want a refusal about the missing environment, got %v", err)
 	}
-	if f.has("docker") || len(f.appends) > 0 {
+	if f.touched() || len(f.appends) > 0 {
 		t.Errorf("the refusal must come before anything on the server changes: %v", f.calls)
 	}
 
@@ -83,7 +83,7 @@ func TestRollbackRefusesWhenTheReleaseEnvIsGone(t *testing.T) {
 	if err := Rollback(context.Background(), bot, io.Discard, parse(t, noPorts), "", quick()); err == nil {
 		t.Fatal("want a refusal about the missing environment")
 	}
-	if bot.has("docker") || len(bot.appends) > 0 {
+	if bot.touched() || len(bot.appends) > 0 {
 		t.Errorf("the running copy must be left alone: %v", bot.calls)
 	}
 }
@@ -285,7 +285,7 @@ func TestRollbackDoesNotMistakeAFailedCheckForAMissingEnv(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "cannot be reproduced") || !strings.Contains(err.Error(), "connection reset") {
 		t.Fatalf("want the connection failure reported as such, got %v", err)
 	}
-	if f.has("docker") {
+	if f.touched() {
 		t.Errorf("nothing may change: %v", f.calls)
 	}
 }

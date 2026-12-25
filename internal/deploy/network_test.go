@@ -303,7 +303,7 @@ func TestRollbackRefusesDamagedNetworks(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "cannot be reproduced") {
 			t.Errorf("%s: want a refusal, got %v", name, err)
 		}
-		if f.has("docker") {
+		if f.touched() {
 			t.Errorf("%s: the refusal must come before anything changes: %v", name, f.calls)
 		}
 	}

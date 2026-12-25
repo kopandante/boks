@@ -389,6 +389,13 @@ func (f *fake) has(prefix string) bool {
 	return false
 }
 
+// touched is whether docker was asked for anything but the list of the app's containers, which every run begins with.
+func (f *fake) touched() bool {
+	return slices.ContainsFunc(f.calls, func(c string) bool {
+		return strings.HasPrefix(c, "docker") && !strings.HasPrefix(c, "docker ps -a --filter label=boks.app=")
+	})
+}
+
 func parse(t *testing.T, yaml string) *config.Config {
 	cfg, err := config.Parse([]byte(yaml))
 	if err != nil {
@@ -431,7 +438,8 @@ func TestRunHappyPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		// No other run holds the app, and what serves is remembered: the lock comes after the pull.
+		// No other run holds the app, and its copies and what serves are remembered: the lock comes after the pull.
+		"docker ps -a --filter label=boks.app=demo --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}",
 		"sh -c [ ! -d /tmp/boks-demo.lock ] || echo held",
 		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		`docker volume ls --quiet --filter name=^demo\.data$`,
@@ -598,7 +606,8 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		// No other run holds the app, and what serves is remembered: the lock comes after the pull.
+		// No other run holds the app, and its copies and what serves are remembered: the lock comes after the pull.
+		"docker ps -a --filter label=boks.app=bot --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}",
 		"sh -c [ ! -d /tmp/boks-bot.lock ] || echo held",
 		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",
 		netOwnerQuery("boks-bot"),
@@ -1259,7 +1268,7 @@ func TestRunLocked(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "boks unlock") {
 		t.Fatalf("want lock error, got %v", err)
 	}
-	if len(f.calls) != 1 {
+	if len(f.calls) != 2 || f.touched() {
 		t.Errorf("nothing must run while locked, got %v", f.calls)
 	}
 	// Taken by another run during the pull, it is not this run's to give back.

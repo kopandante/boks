@@ -249,7 +249,7 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 	case has("docker ps -a --filter label=boks.app="):
 		var out []string
 		for n, b := range s.boxes {
-			out = append(out, n+"\t"+b.ports+"\t"+b.replace)
+			out = append(out, n+"\t"+b.ports+"\t"+b.replace+"\t"+map[bool]string{true: "running", false: "exited"}[b.running])
 		}
 		return strings.Join(out, "\n"), nil
 	case has("docker ps --filter label=boks.app="):
