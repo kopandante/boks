@@ -187,8 +187,21 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	if attachsim.Is(args) {
 		return attachsim.Run(func(a ...string) (string, error) { return f.Run(ctx, a...) }, args)
 	}
+	guard := ""
+	if len(args) > 4 {
+		switch args[3] {
+		case StartName:
+			return f.Run(ctx, args[5:]...)
+		case GuardName:
+			guard = "guard " + args[4]
+		case DisarmName:
+			guard = "unguard " + strings.TrimPrefix(args[4], "/tmp/boks.guard.")
+		}
+	}
 	cmd := strings.Join(args, " ")
-	if c, names, ok := rejoined(args); ok {
+	if guard != "" {
+		cmd = guard
+	} else if c, names, ok := rejoined(args); ok {
 		// One script on the server, recorded as what it comes to.
 		if cmd = rejoinCall(c, names...); f.stopped[c] {
 			f.calls = append(f.calls, cmd)
@@ -270,7 +283,7 @@ func rejoinCall(c string, names ...string) string {
 	return strings.TrimSpace("rejoin " + c + " " + strings.Join(names, " "))
 }
 
-func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable) }
+func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable+"app=") }
 
 var quotedArg = regexp.MustCompile(`'([^']*)'`)
 
@@ -619,6 +632,8 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		// running copy is one: a run cut right after the stop must leave a trace.
 		"sh -c cat '.boks/bot/journal.jsonl' 2>/dev/null || true",
 		"sh -c cat '.boks/bot/current' 2>/dev/null || true",
+		// From the first stop until the new copy is ready, the server itself brings the old one back.
+		"guard bot-v2-1700000000",
 		"docker stop bot-v1-1",
 		// The stop is confirmed by the container's state, not by the command having returned.
 		isRunningQuery + "bot-v1-1",
@@ -626,6 +641,7 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 			"--label boks.app=bot --label boks.version=v2 --label boks.ports=[] --label boks.replace=stop-first --pids-limit 512 " +
 			"--env-file .boks/bot/bot-v2-1700000000.env ghcr.io/x/bot:v2@sha256:pulled",
 		"docker inspect --format {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} bot-v2-1700000000",
+		"unguard bot-v2-1700000000",
 		// In stop-first the admission lasts until the new copy is up.
 		admitGive("bot"),
 		"rm -f .boks/_pulling/claim",
