@@ -189,6 +189,11 @@ func recreate(ctx context.Context, r remote.Runner, log io.Writer, image string,
 		fmt.Fprintf(log, "warning: the proxy keeps its image %s: %s; `boks proxy upgrade` replaces it once proxy_image names one no older\n", current, why)
 	}
 	fmt.Fprintf(log, "proxy: creating %s (%s)\n", Container, use)
+	// Not running is not stopped: set aside while docker restarts it, or paused, it could not be removed, and
+	// after a restart of the daemon it would take 80 and 443 from the new one.
+	if _, err := r.Run(ctx, "docker", "stop", Container); err != nil {
+		return fmt.Errorf("stopping the proxy: %w", err)
+	}
 	if _, err := r.Run(ctx, "docker", "rename", Container, asideName); err != nil {
 		return fmt.Errorf("setting the proxy aside: %w", err)
 	}

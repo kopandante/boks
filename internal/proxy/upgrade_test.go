@@ -136,6 +136,9 @@ func (s *swap) act(cmd string, args []string) (string, error) {
 		b.state = "running"
 		s.boxes[args[2]] = b
 	case strings.HasPrefix(cmd, "docker rm "):
+		if st := s.boxes[args[len(args)-1]].state; args[2] != "-f" && slices.Contains([]string{"running", "restarting", "paused"}, st) {
+			return "", errors.New("cannot remove container: container is " + st)
+		}
 		delete(s.boxes, args[len(args)-1])
 	case strings.HasPrefix(cmd, "docker container ls -a --filter name=^"+Container+"$"):
 		return "boks", nil

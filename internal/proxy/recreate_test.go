@@ -127,3 +127,28 @@ func TestBootRefusesToMakeAgainWhatItCannotKeep(t *testing.T) {
 		}
 	}
 }
+
+// A proxy that docker keeps restarting, or a paused one, is not running and not stopped either: it is
+// stopped before it is set aside, or stays under its name. Aside as it was, docker would not remove it, and
+// with its restart policy it would take 80 and 443 from the new one when the daemon starts again.
+func TestBootStopsWhatItSetsAside(t *testing.T) {
+	for _, state := range []string{"restarting", "paused"} {
+		s := drifted(tagBan10)
+		s.boxes[Container] = box{state, tagBan10, Kind}
+		var log strings.Builder
+		if err := Boot(context.Background(), s, &log, tagBan9, false); err != nil || strings.Contains(log.String(), "could not be removed") {
+			t.Errorf("%s: %v %s", state, err, log.String())
+		}
+		if !maps.Equal(s.boxes, alone(tagBan10)) {
+			t.Errorf("%s: want one proxy, running: %v", state, s.boxes)
+		}
+
+		s = drifted(tagBan10)
+		s.boxes[Container] = box{state, tagBan10, Kind}
+		s.fail["docker stop"] = errors.New("did not stop")
+		before := maps.Clone(s.boxes)
+		if err := Boot(context.Background(), s, &log, tagBan9, false); err == nil || !maps.Equal(s.boxes, before) {
+			t.Errorf("%s, and it does not stop: want a refusal and the names as they were, got %v %v", state, err, s.boxes)
+		}
+	}
+}
