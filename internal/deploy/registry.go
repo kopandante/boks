@@ -49,20 +49,34 @@ func RollbackLogin(cfg *config.Config, lookup func(string) (string, bool)) *Logi
 	return &Login{Registry: cfg.Registry, Token: token, missing: err}
 }
 
-// CheckRollbackPull refuses, changing nothing, a rollback to id that would have to pull its image here
-// without a token. A command over several servers asks it of each before the first one changes.
+// Missing says the token is not there, so a rollback has to know its image is on every server first.
+func (l *Login) Missing() bool { return l != nil && l.missing != nil }
+
+// CheckRollbackPull refuses, changing nothing, a rollback to id without a token unless its image is
+// known to be here. An image docker did not answer for counts as one to pull: found absent later, it
+// would stop the rollback with the servers before this one already on the other version.
 func CheckRollbackPull(ctx context.Context, r remote.Runner, cfg *config.Config, id string, login *Login) error {
-	if login == nil || login.missing == nil {
+	if !login.Missing() {
 		return nil
 	}
 	snapshot, err := release.Load(ctx, r, cfg.App, id)
 	if err != nil {
 		return err
 	}
-	if ref := snapshot.Reference(); login.Logs(ref) && missing(ctx, r, ref) {
-		return fmt.Errorf("%s is not on this server and has to be pulled: %w", ref, login.missing)
+	ref := snapshot.Reference()
+	if !login.Logs(ref) {
+		return nil
 	}
-	return nil
+	switch state, err := imageState(ctx, r, ref); {
+	case err != nil:
+		return fmt.Errorf("could not tell whether %s is on this server (%w), and it cannot be pulled: %w", ref, err, login.missing)
+	case state == "present":
+		return nil
+	case state == "absent":
+		return fmt.Errorf("%s is not on this server and has to be pulled: %w", ref, login.missing)
+	default:
+		return fmt.Errorf("could not tell whether %s is on this server (docker's answer: %q), and it cannot be pulled: %w", ref, state, login.missing)
+	}
 }
 
 // registryLock serializes logins on a server. The credentials live in the docker config of the

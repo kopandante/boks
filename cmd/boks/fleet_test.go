@@ -332,6 +332,48 @@ func TestRollbackNeedsTheTokenOnlyToPull(t *testing.T) {
 	}
 }
 
+// Not knowing whether the image is there is not having it: without a token the rollback is refused while
+// every server is as it was, whether the last one answers unclearly or not at all (boks#215).
+func TestRollbackWithoutATokenRefusesAnUnknownImage(t *testing.T) {
+	lookup0 := lookupEnv
+	lookupEnv = func(string) (string, bool) { return "", false }
+	t.Cleanup(func() { lookupEnv = lookup0 })
+	const image = "sh -c out=$(docker image inspect"
+	for _, servers := range []string{"[a]", "[a, b]"} {
+		for _, answer := range []string{"unknown", "error"} {
+			t.Run(servers+" "+answer, func(t *testing.T) {
+				boxes := map[string]*recorder{"a": botServer("bot-v2-2", "bot-v1-1"), "b": botServer("bot-v2-2", "bot-v1-1")}
+				for _, s := range boxes {
+					s.server["cat .boks/bot/releases/bot-v1-1"] = `{"id":"bot-v1-1","app":"bot","image":"registry.depot.dev/p","tag":"v1","ports":[]}`
+					s.server["docker image inspect"] = `["CMD","true"]`
+					s.server["docker inspect --format"] = "healthy"
+					s.server[image] = "present"
+				}
+				last := boxes["a"]
+				if servers == "[a, b]" {
+					last = boxes["b"]
+				}
+				if last.server[image] = answer; answer == "error" {
+					delete(last.server, image)
+					last.server["fail"] = image
+				}
+				fleet(t, boxes, func() time.Time { return time.Unix(1700000000, 0) })
+				cfg := parseConfig(t, "app: bot\nimage: registry.depot.dev/p\nservers: "+servers+"\ndeploy_timeout: 2s\n"+
+					"registry: {host: registry.depot.dev, token_env: DEPOT_TOKEN}\n")
+				err := dispatch(context.Background(), cfg, []string{"rollback"}, io.Discard)
+				if err == nil || !strings.Contains(err.Error(), "DEPOT_TOKEN is not set") || !strings.Contains(err.Error(), "could not tell whether") {
+					t.Errorf("want the doubt and the missing token named, got %v", err)
+				}
+				for name, s := range boxes {
+					if s.changed() {
+						t.Errorf("%s must be left as it was: %v", name, s.calls)
+					}
+				}
+			})
+		}
+	}
+}
+
 // The token the environment holds is what deploy and rollback hand to the login on the server:
 // through dispatch, not only through a test that builds the options itself.
 func TestTheRegistryTokenReachesTheLogin(t *testing.T) {

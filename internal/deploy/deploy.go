@@ -323,7 +323,7 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if id == "" {
 		id = name
 	}
-	pruneReleases(ctx, r, log, cfg, id)
+	pruneReleases(ctx, r, log, cfg, id, name)
 	prune(ctx, r, log, cfg, l.tag)
 	return nil
 }
@@ -816,13 +816,13 @@ func record(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 	return serving(ctx, r, cfg.App, name, name, op.id, now)
 }
 
-// pruneReleases applies keep to the recorded releases once current is id, then sweeps what deploys
+// pruneReleases applies keep to the recorded releases once current is id, serving from container, then sweeps what deploys
 // that were never recorded left. A failure costs disk, not the operation.
-func pruneReleases(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, id string) {
+func pruneReleases(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, id, container string) {
 	if err := release.Prune(ctx, r, cfg.App, id, cfg.Keep); err != nil {
 		fmt.Fprintf(log, "warning: could not prune old releases: %v\n", err)
 	}
-	gone, err := release.Sweep(ctx, r, cfg.App, id)
+	gone, err := release.Sweep(ctx, r, cfg.App, id, container)
 	if err != nil {
 		fmt.Fprintf(log, "warning: could not remove the files of deploys that failed: %v\n", err)
 	}
@@ -928,10 +928,17 @@ func Unlock(ctx context.Context, r remote.Runner, app string) error {
 // connection, a daemon hiccup) says nothing about the image, and pulling then would fail a rollback
 // during a registry outage — the usual time for one — whose image is on the server all along.
 func missing(ctx context.Context, r remote.Runner, ref string) bool {
+	state, err := imageState(ctx, r, ref)
+	return err == nil && state == "absent"
+}
+
+// imageState is docker's answer about an image on the server: present, absent, or anything else when
+// it did not say.
+func imageState(ctx context.Context, r remote.Runner, ref string) (string, error) {
 	q := remote.Quote(ref)
 	out, err := r.Run(ctx, "sh", "-c", "out=$(docker image inspect --format '{{.Id}}' "+q+" 2>&1) && echo present || "+
 		"case \"$out\" in *'No such image'*) echo absent;; *) echo unknown;; esac")
-	return err == nil && strings.TrimSpace(out) == "absent"
+	return strings.TrimSpace(out), err
 }
 
 // pull is the one place an app's image is fetched, for a deploy and for a rollback alike. An image on

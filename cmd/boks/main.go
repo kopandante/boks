@@ -236,10 +236,10 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		if len(rest) == 1 {
 			id = rest[0]
 		}
-		// A rollback pulls only an image the server no longer has: a missing token refuses it there,
-		// before anything changes, and nowhere else.
+		// A rollback pulls only an image the server no longer has: without a token it goes on only when
+		// every server says it has the image, asked before anything changes.
 		login := deploy.RollbackLogin(cfg, lookupEnv)
-		if len(cfg.Servers) > 1 {
+		if len(cfg.Servers) > 1 || login.Missing() {
 			if err := sameRollback(ctx, cfg, id, login); err != nil {
 				return err
 			}
