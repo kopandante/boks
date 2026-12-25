@@ -618,6 +618,25 @@ func revive(ctx context.Context, r remote.Runner, log io.Writer, stopped []strin
 // evidence that a deploy worked.
 const healthFormat = "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
 
+// crashLoops is how many restarts of a new copy end the wait for it. Docker restarts a copy that exits
+// after 0.1s, then twice as long each time, so the fifth comes 3s of pauses after the first exit; fewer
+// are left to an app that exits until what it needs is up.
+const crashLoops = 5
+
+// crashLoop is an error once docker has restarted the new copy crashLoops times: it will not come up,
+// and a stop-first app is down while it is waited for (boks#40). No answer says nothing, and the wait
+// goes on to its own bound.
+func crashLoop(ctx context.Context, r remote.Runner, name string) error {
+	out, err := r.Run(ctx, "docker", "container", "inspect", "--format", "{{.RestartCount}}", name)
+	if err != nil {
+		return nil
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(out)); err == nil && n >= crashLoops {
+		return fmt.Errorf("%s keeps crashing: docker has restarted it %d times since it started", name, n)
+	}
+	return nil
+}
+
 func waitHealthy(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, poll time.Duration) error {
 	if poll <= 0 {
 		poll = time.Second
@@ -640,6 +659,9 @@ func waitHealthy(ctx context.Context, r remote.Runner, log io.Writer, cfg *confi
 			return noHealthcheck(cfg)
 		case "unhealthy":
 			return fmt.Errorf("%s reported unhealthy", name)
+		}
+		if err := crashLoop(ctx, r, name); err != nil {
+			return err
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("%s did not become healthy within %s (last state %q)", name, cfg.DeployTimeout, state)
@@ -794,11 +816,18 @@ func record(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 	return serving(ctx, r, cfg.App, name, name, op.id, now)
 }
 
-// pruneReleases applies keep to the recorded releases once current is id. A failure costs disk,
-// not the operation.
+// pruneReleases applies keep to the recorded releases once current is id, then sweeps what deploys
+// that were never recorded left. A failure costs disk, not the operation.
 func pruneReleases(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, id string) {
 	if err := release.Prune(ctx, r, cfg.App, id, cfg.Keep); err != nil {
 		fmt.Fprintf(log, "warning: could not prune old releases: %v\n", err)
+	}
+	gone, err := release.Sweep(ctx, r, cfg.App, id)
+	if err != nil {
+		fmt.Fprintf(log, "warning: could not remove the files of deploys that failed: %v\n", err)
+	}
+	for _, id := range gone {
+		fmt.Fprintf(log, "prune the files of %s, which was never recorded\n", id)
 	}
 }
 
@@ -945,6 +974,9 @@ var (
 
 func pullOnce(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) error {
 	if login != nil && login.Logs(ref) {
+		if login.missing != nil {
+			return fmt.Errorf("%s is not on this server and has to be pulled: %w\nnothing was changed on this server", ref, login.missing)
+		}
 		fmt.Fprintf(log, "pull %s (logged in to %s for the pull)\n", ref, login.Host)
 		return pullWithLogin(ctx, r, login, ref)
 	}
@@ -1345,6 +1377,9 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 		if time.Now().After(deadline) {
 			return fmt.Errorf("%s did not pass its health check within %s, so no route moved: port %s (%s:%d%s): %w",
 				name, cfg.DeployTimeout, p.Name, name, port, path, err)
+		}
+		if err := crashLoop(pctx, r, name); err != nil {
+			return fmt.Errorf("%w, so no route moved", err)
 		}
 		select {
 		case <-ctx.Done():

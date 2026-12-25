@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kopandante/boks/internal/config"
+	"github.com/kopandante/boks/internal/release"
 	"github.com/kopandante/boks/internal/remote"
 )
 
@@ -19,6 +20,8 @@ import (
 type Login struct {
 	*config.Registry
 	Token string
+	// missing is why there is no token: a rollback's login, refused only if the image has to be pulled.
+	missing error
 }
 
 // NewLogin reads the token of the config's registry from the environment through lookup, or is nil
@@ -33,6 +36,33 @@ func NewLogin(cfg *config.Config, lookup func(string) (string, bool)) (*Login, e
 		return nil, fmt.Errorf("%w\nnothing was changed on the servers", err)
 	}
 	return &Login{Registry: cfg.Registry, Token: token}, nil
+}
+
+// RollbackLogin is NewLogin for a rollback, which runs an image the server is meant to have kept: a
+// missing token refuses it only where the image has to be pulled, so that the way back in an emergency
+// does not hang on where the secrets come from (boks#59).
+func RollbackLogin(cfg *config.Config, lookup func(string) (string, bool)) *Login {
+	if cfg.Registry == nil {
+		return nil
+	}
+	token, err := cfg.Registry.Token(lookup)
+	return &Login{Registry: cfg.Registry, Token: token, missing: err}
+}
+
+// CheckRollbackPull refuses, changing nothing, a rollback to id that would have to pull its image here
+// without a token. A command over several servers asks it of each before the first one changes.
+func CheckRollbackPull(ctx context.Context, r remote.Runner, cfg *config.Config, id string, login *Login) error {
+	if login == nil || login.missing == nil {
+		return nil
+	}
+	snapshot, err := release.Load(ctx, r, cfg.App, id)
+	if err != nil {
+		return err
+	}
+	if ref := snapshot.Reference(); login.Logs(ref) && missing(ctx, r, ref) {
+		return fmt.Errorf("%s is not on this server and has to be pulled: %w", ref, login.missing)
+	}
+	return nil
 }
 
 // registryLock serializes logins on a server. The credentials live in the docker config of the

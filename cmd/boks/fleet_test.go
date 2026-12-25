@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -269,8 +270,8 @@ func TestProxyMigrateTakesTheAdmissionLock(t *testing.T) {
 	}
 }
 
-// A token the config declares and the environment lacks refuses deploy and rollback before any
-// server is reached (E6): not one command runs, not even the lock.
+// A token the config declares and the environment lacks refuses a deploy before any server is reached
+// (E6): not one command runs, not even the lock.
 func TestAMissingRegistryTokenReachesNoServer(t *testing.T) {
 	a, b := &recorder{server: server{}}, &recorder{server: server{}}
 	fleet(t, map[string]*recorder{"a": a, "b": b}, time.Now)
@@ -279,14 +280,55 @@ func TestAMissingRegistryTokenReachesNoServer(t *testing.T) {
 	t.Cleanup(func() { lookupEnv = lookup0 })
 	cfg := parseConfig(t, "app: bot\nimage: registry.depot.dev/p\nservers: [a, b]\n"+
 		"registry: {host: registry.depot.dev, token_env: DEPOT_TOKEN}\n")
-	for _, args := range [][]string{{"deploy", "v2"}, {"rollback"}} {
-		err := dispatch(context.Background(), cfg, args, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "DEPOT_TOKEN is not set") {
-			t.Errorf("%v: want the missing token named, got %v", args, err)
-		}
+	if err := dispatch(context.Background(), cfg, []string{"deploy", "v2"}, io.Discard); err == nil || !strings.Contains(err.Error(), "DEPOT_TOKEN is not set") {
+		t.Errorf("want the missing token named, got %v", err)
 	}
 	if len(a.calls)+len(b.calls) != 0 {
 		t.Errorf("no server is reached: %v %v", a.calls, b.calls)
+	}
+}
+
+// Without the token a rollback goes through where the images are kept, and is refused before any server
+// changes when one of them would have to pull (boks#59).
+func TestRollbackNeedsTheTokenOnlyToPull(t *testing.T) {
+	lookup0 := lookupEnv
+	lookupEnv = func(string) (string, bool) { return "", false }
+	t.Cleanup(func() { lookupEnv = lookup0 })
+	const image = "sh -c out=$(docker image inspect"
+	for _, servers := range []string{"[a]", "[a, b]"} {
+		for _, kept := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s kept=%v", servers, kept), func(t *testing.T) {
+				boxes := map[string]*recorder{"a": botServer("bot-v2-2", "bot-v1-1"), "b": botServer("bot-v2-2", "bot-v1-1")}
+				for _, s := range boxes {
+					s.server["cat .boks/bot/releases/bot-v1-1"] = `{"id":"bot-v1-1","app":"bot","image":"registry.depot.dev/p","tag":"v1","ports":[]}`
+					s.server["docker image inspect"] = `["CMD","true"]`
+					s.server["docker inspect --format"] = "healthy"
+					s.server[image] = "present"
+				}
+				last := boxes[strings.Trim(servers[len(servers)-2:], "]")]
+				if !kept {
+					last.server[image] = "absent"
+				}
+				fleet(t, boxes, func() time.Time { return time.Unix(1700000000, 0) })
+				cfg := parseConfig(t, "app: bot\nimage: registry.depot.dev/p\nservers: "+servers+"\ndeploy_timeout: 2s\n"+
+					"registry: {host: registry.depot.dev, token_env: DEPOT_TOKEN}\n")
+				err := dispatch(context.Background(), cfg, []string{"rollback"}, io.Discard)
+				if kept {
+					if err != nil || !last.ran("docker run -d --name bot-v1-1700000000") {
+						t.Errorf("want the rollback done without a token: %v %v", err, last.calls)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), "DEPOT_TOKEN is not set") || !strings.Contains(err.Error(), "has to be pulled") {
+					t.Errorf("want the missing token and the reason named, got %v", err)
+				}
+				for name, s := range boxes {
+					if s.ran("docker run") || s.ran("docker stop") || s.ran("sh -c conf=") {
+						t.Errorf("%s must be left as it was: %v", name, s.calls)
+					}
+				}
+			})
+		}
 	}
 }
 
