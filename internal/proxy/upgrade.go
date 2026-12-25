@@ -74,7 +74,7 @@ func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, 
 		return err
 	}
 	fmt.Fprintf(log, "pull %s\n", image)
-	if _, err := r.Run(ctx, "docker", "pull", image); err != nil {
+	if _, err := r.Run(remote.Cuttable(ctx), "docker", "pull", image); err != nil {
 		return fmt.Errorf("%w; the proxy was not touched", err)
 	}
 	fs, err := Fragments(ctx, r)
@@ -157,7 +157,8 @@ func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, ima
 	if err := startNew(ctx, r, log, image, abs, fs, s); err != nil {
 		return putBack(ctx, r, current, fmt.Errorf("the new proxy failed: %w", err))
 	}
-	if _, err := r.Run(ctx, "docker", "rm", "-v", asideName); err != nil {
+	// Past an interrupt too: the swap is done, and an old proxy left aside has the next upgrade refuse.
+	if _, err := r.Run(context.WithoutCancel(ctx), "docker", "rm", "-v", asideName); err != nil {
 		fmt.Fprintf(log, "warning: the old proxy %s could not be removed: %v\n", asideName, err)
 	}
 	return nil

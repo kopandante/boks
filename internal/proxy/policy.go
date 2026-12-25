@@ -500,14 +500,12 @@ func SetPolicy(ctx context.Context, r remote.Runner, log io.Writer, p Policy) er
 	if _, err := assembleOf(ctx, r, p, fs); err != nil {
 		return err
 	}
-	// A marker going up first: alone, it only stops an older boks. One going down — the gate removed —
-	// last, once Caddy runs the policy without the gate: written first, a run cut before the policy
-	// would leave the gate in place behind a 7, for a boks of format 7 to drop with its next deploy.
-	// Then the secrets, before the policy that needs them; until the policy is applied, a failure puts the previous marker and secrets back — or
-	// removes those written — with the previous policy: a secret left changed under the old policy
-	// would be taken by the next deploy's reload, and clients on the old password refused; a marker
-	// left at the new format would turn away every boks of format 7 for nothing (a gate added), or let
-	// one drop the gate (a gate removed). Everything to put back is read before anything is written.
+	// The policy, the secrets it needs and the marker of its format change together, and go back
+	// together (replaceTogether): a secret ahead of its policy would be taken by the next deploy's
+	// reload, and clients on the old password refused. Everything to put back is read before
+	// anything is written. A marker going down — the gate removed — goes last instead, once Caddy runs
+	// the policy without the gate: a run cut before that would leave the gate in place behind a 7, for
+	// a boks of format 7 to drop with its next deploy.
 	prevMarker, markerPresent, err := readFile(ctx, r, policyMarker())
 	if err != nil {
 		return err
@@ -520,44 +518,30 @@ func SetPolicy(ctx context.Context, r remote.Runner, log io.Writer, p Policy) er
 	if err != nil {
 		return err
 	}
-	putBack := func(back context.Context, path, prev string, present bool) error {
-		if present {
-			return remote.UploadAtomic(back, r, []byte(prev), path)
-		}
-		_, err := r.Run(back, "rm", "-f", path)
-		return err
-	}
-	restoreSecret := func(back context.Context) error {
-		return errors.Join(putBack(back, policyMarker(), prevMarker, markerPresent),
-			putBack(back, egressSecretPath(), prevSecret, secretPresent),
-			putBack(back, gateSecretPath(), prevGate, gatePresent))
-	}
-	marker := fmt.Appendf(nil, "%d\n", policyFormat(p))
+	marker := fmt.Sprintf("%d\n", policyFormat(p))
 	was, err := strconv.Atoi(strings.TrimSpace(prevMarker))
 	down := markerPresent && err == nil && was > policyFormat(p)
+	var next, prior []stateFile
+	change := func(path, body, prevBody string, present bool) {
+		next = append(next, stateFile{path, body, true})
+		prior = append(prior, stateFile{path, prevBody, present})
+	}
 	if !down {
-		if err := remote.UploadAtomic(ctx, r, marker, policyMarker()); err != nil {
-			// Its answer may be lost after the file was replaced.
-			return fmt.Errorf("marking the server's routes for this boks: %w", errors.Join(err, restoreSecret(context.WithoutCancel(ctx))))
-		}
+		change(policyMarker(), marker, prevMarker, markerPresent)
 	}
 	if e := p.Egress; e != nil && e.User != "" && prevSecret != e.User+":"+e.Password+"\n" {
-		if err := remote.UploadAtomic(ctx, r, []byte(e.User+":"+e.Password+"\n"), egressSecretPath()); err != nil {
-			// Its answer may be lost after the file was replaced.
-			return fmt.Errorf("recording the egress login: %w", errors.Join(err, restoreSecret(context.WithoutCancel(ctx))))
-		}
+		change(egressSecretPath(), e.User+":"+e.Password+"\n", prevSecret, secretPresent)
 	}
 	// The gate's secrets: every one the server was given, those p brings replacing theirs.
 	if len(p.GateSecrets) > 0 {
-		if file := gateSecretFile(p.GateSecrets); string(file) != prevGate {
-			if err := remote.UploadAtomic(ctx, r, file, gateSecretPath()); err != nil {
-				return fmt.Errorf("recording the gate's secrets: %w", errors.Join(err, restoreSecret(context.WithoutCancel(ctx))))
-			}
+		if file := string(gateSecretFile(p.GateSecrets)); file != prevGate {
+			change(gateSecretPath(), file, prevGate, gatePresent)
 		}
 	}
-	// A failed write is put back as a failed reload is: its answer can be lost after the file was
+	change(policyPath(), string(marshal(p)), prevBody, prevPresent)
+	// A failed write is put back as a failed reload is: its answer can be lost after the files were
 	// replaced, and left there the next run of any app would load the policy this run reported failed.
-	err = remote.UploadAtomic(ctx, r, marshal(p), policyPath())
+	err = replaceTogether(ctx, r, next)
 	if err != nil {
 		err = fmt.Errorf("recording the server's policy: %w", err)
 	} else {
@@ -569,39 +553,51 @@ func SetPolicy(ctx context.Context, r remote.Runner, log io.Writer, p Policy) er
 	}
 	if err != nil {
 		back := context.WithoutCancel(ctx)
-		var undo error
-		if prevPresent {
-			undo = remote.UploadAtomic(back, r, []byte(prevBody), policyPath())
-		} else {
-			_, undo = r.Run(back, "rm", "-f", policyPath())
-		}
-		err = errors.Join(err, undo)
-		// The secret follows the policy on disk, never ahead of it: beside a new policy left in place,
-		// the previous secret — or none — would refuse its clients, or every deploy. A failed undo
-		// says nothing of which one is there — the new policy may never have got there, or the undo's
-		// answer was lost after it acted — so the file decides.
-		restore := undo == nil
-		if !restore {
-			body, present, readErr := readFile(back, r, policyPath())
-			err = errors.Join(err, readErr)
-			restore = readErr == nil && present == prevPresent && body == prevBody
-		}
-		if restore {
-			err = errors.Join(err, restoreSecret(back))
-		}
+		undo := replaceTogether(back, r, prior)
 		_, backErr := converge(back, r, log, fs, true, "the previous policy")
-		return fmt.Errorf("the policy was not applied; the previous one is back: %w", errors.Join(err, backErr))
+		return fmt.Errorf("the policy was not applied; the previous one is back: %w", errors.Join(err, undo, backErr))
 	}
+	// The proxy runs the policy: an interrupt no longer undoes it, and only its record is left.
+	ctx = context.WithoutCancel(ctx)
 	if err := recordHistory(ctx, r, p); err != nil {
 		return err
 	}
 	if down {
-		if err := remote.UploadAtomic(ctx, r, marker, policyMarker()); err != nil {
+		if err := remote.UploadAtomic(ctx, r, []byte(marker), policyMarker()); err != nil {
 			// The policy runs; the marker left above it only turns an older boks away until the next apply.
 			return fmt.Errorf("the policy is applied, but marking the server's routes for an older boks again failed (apply again): %w", err)
 		}
 	}
 	return nil
+}
+
+// stateFile is a file of the server's state and what it is to hold; not present, it is to be gone.
+type stateFile struct {
+	path, body string
+	present    bool
+}
+
+// replaceTogether replaces files as one step a run cut anywhere does not split: each is written whole
+// beside its place, where nothing reads it, and one command on the server renames them all. That
+// command neither reads from the connection nor writes to it, so boks gone meanwhile does not stop it
+// (boks#83). Only the server itself going down between two renames could.
+func replaceTogether(ctx context.Context, r remote.Runner, files []stateFile) error {
+	var steps, staged []string
+	for _, f := range files {
+		if !f.present {
+			steps = append(steps, "rm -f "+remote.Quote(f.path))
+			continue
+		}
+		next := f.path + ".next"
+		staged = append(staged, next)
+		if err := remote.UploadAtomic(ctx, r, []byte(f.body), next); err != nil {
+			_, _ = r.Run(context.WithoutCancel(ctx), append([]string{"rm", "-f"}, staged...)...)
+			return err
+		}
+		steps = append(steps, "mv "+remote.Quote(next)+" "+remote.Quote(f.path))
+	}
+	_, err := r.Run(ctx, "sh", "-c", strings.Join(steps, " && "))
+	return err
 }
 
 // recordHistory keeps the policy of p's revision, without the server's floor: it is what a rollback puts back.

@@ -95,6 +95,10 @@ IP. Export the provider's credentials (e.g. CLOUDFLARE_DNS_API_TOKEN) before cer
 An image on a private registry (a registry block in boks.yml) is pulled with the token from the
 environment boks runs in, under the name registry.token_env; deploy and rollback refuse without it.
 The server is logged in for the pull only and logged out after it.
+
+Interrupted (Ctrl-C, SIGTERM, SIGHUP), boks lets the command under way on the server finish, undoes what
+it began — or records the new version, if it already serves — and gives its locks back. A second
+signal exits at once and may leave the app down and the locks held.
 `
 
 func main() {
@@ -129,7 +133,9 @@ func run(args []string, out, errw io.Writer) int {
 	// The forced command of an app's deploy key (#154, stage 3): the tag from the client, the rest from
 	// the server's own files; no boks.yml beside it and no ssh.
 	if fs.Arg(0) == "deploy-hook" && fs.NArg() == 2 {
-		if err := deployHook(context.Background(), fs.Arg(1), out); err != nil {
+		ctx, stop := interruptible(errw)
+		defer stop()
+		if err := deployHook(ctx, fs.Arg(1), out); err != nil {
 			fmt.Fprintln(errw, "error:", err)
 			return 1
 		}
@@ -151,7 +157,9 @@ func run(args []string, out, errw io.Writer) int {
 	}
 	// server.yml belongs to the server, not to an app: no boks.yml is read for it.
 	if fs.Arg(0) == "server" {
-		if err := serverCmd(context.Background(), fs.Args()[1:], out); err != nil {
+		ctx, stop := interruptible(errw)
+		defer stop()
+		if err := serverCmd(ctx, fs.Args()[1:], out); err != nil {
 			fmt.Fprintln(errw, "error:", err)
 			return 1
 		}
@@ -162,7 +170,9 @@ func run(args []string, out, errw io.Writer) int {
 		fmt.Fprintln(errw, "error:", err)
 		return 1
 	}
-	if err := dispatch(context.Background(), cfg, fs.Args(), out); err != nil {
+	ctx, stop := interruptible(errw)
+	defer stop()
+	if err := dispatch(ctx, cfg, fs.Args(), out); err != nil {
 		fmt.Fprintln(errw, "error:", err)
 		return 1
 	}
@@ -299,10 +309,6 @@ var (
 // and registry token are the ones `server apply` wrote under ~/.boks/_server/apps/<app>. What the
 // deploy prints goes back to the client, and its exit is the deploy's.
 func deployHook(ctx context.Context, app string, out io.Writer) error {
-	// A CI that goes away mid-deploy (a job cancelled) closes the pipe the hook prints into. Go would end
-	// the hook on its next line with SIGPIPE, the deploy cut short and its lock left behind, which the key
-	// cannot clear: with SIGPIPE taken, the line is lost and the deploy runs to its end and unlocks.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	if !config.ValidAppName(app) {
 		return fmt.Errorf("deploy-hook: %q is not an app name", app)
 	}

@@ -24,7 +24,12 @@ func (l Local) Pipe(ctx context.Context, content []byte, args ...string) (string
 }
 
 func (l Local) exec(ctx context.Context, stdin []byte, args []string) (string, error) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", Shell(args...))
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("%s: not started: %w", args[0], context.Cause(ctx))
+	}
+	call, done := outlast(ctx)
+	defer done()
+	cmd := exec.CommandContext(call, "sh", "-c", Shell(args...))
 	cmd.Dir = l.Dir
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -33,7 +38,7 @@ func (l Local) exec(ctx context.Context, stdin []byte, args []string) (string, e
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	// As SSH: a cancelled call ends at its context even when a child of the command holds its output.
 	cmd.WaitDelay = waitDelay
-	if err := cmd.Run(); err != nil {
+	if err := run(cmd); err != nil {
 		return "", fmt.Errorf("%s: %w: %s", args[0], err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil

@@ -15,7 +15,8 @@ import (
 	"time"
 )
 
-// Runner executes commands on one server.
+// Runner executes commands on one server. A context cancelled with ErrInterrupted starts no further
+// command and lets the one under way finish; cancelled otherwise, it cuts that one too.
 type Runner interface {
 	// Run executes args as a single command and returns its trimmed stdout.
 	Run(ctx context.Context, args ...string) (string, error)
@@ -157,7 +158,12 @@ func (s SSH) exec(ctx context.Context, stdin []byte, label, script string) (stri
 	} else if s.Alone {
 		args = append(args, "-o", "ControlMaster=no", "-o", "ControlPath=none")
 	}
-	cmd := exec.CommandContext(ctx, "ssh", append(args, s.Host, script)...)
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("%s: not started: %w", label, context.Cause(ctx))
+	}
+	call, done := outlast(ctx)
+	defer done()
+	cmd := exec.CommandContext(call, "ssh", append(args, s.Host, script)...)
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
@@ -167,7 +173,7 @@ func (s SSH) exec(ctx context.Context, stdin []byte, label, script string) (stri
 	// ControlMaster keeps the descriptors of a session whose remote command still runs, and without
 	// this bound a call cut off by its deadline would wait for that command to finish.
 	cmd.WaitDelay = waitDelay
-	if err := cmd.Run(); err != nil {
+	if err := run(cmd); err != nil {
 		return "", fmt.Errorf("%s: %w: %s", label, err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil

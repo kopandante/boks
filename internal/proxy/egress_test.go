@@ -434,9 +434,8 @@ func (f *uploadFault) Pipe(ctx context.Context, content []byte, args ...string) 
 	return f.disk.Pipe(ctx, content, args...)
 }
 
-// The secret follows the policy on disk when the policy cannot be put back by the book: a new policy
-// left in place keeps the secret it needs, and a previous one still there — the new never got there,
-// or the undo's answer was lost — gets its own back.
+// The secret is the policy's on disk whichever of the writes failed: a new policy that could not be put
+// back keeps the secret it needs, and one that never got there leaves the previous both.
 func TestSetPolicyKeepsTheSecretWithThePolicyOnDisk(t *testing.T) {
 	open := *encar
 	open.User, open.Password = "", ""
@@ -451,7 +450,7 @@ func TestSetPolicyKeepsTheSecretWithThePolicyOnDisk(t *testing.T) {
 	}{
 		{"the undo refused, the new policy stays", &open, uploadFault{from: 2}, `"revision": 2,`, "encar:s3cret\n"},
 		{"neither write acted", encar, uploadFault{from: 1}, `"revision": 1,`, "encar:s3cret\n"},
-		{"the undo's answer lost", encar, uploadFault{from: 2, lost: true}, `"revision": 1,`, "encar:s3cret\n"},
+		{"the undo's upload lost its answer", encar, uploadFault{from: 2, lost: true}, `"revision": 2,`, "encar:n3w\n"},
 	} {
 		d := newDisk()
 		if err := SetPolicy(context.Background(), d, io.Discard, Policy{Revision: 1, Egress: c.prev}); err != nil {
@@ -463,7 +462,7 @@ func TestSetPolicyKeepsTheSecretWithThePolicyOnDisk(t *testing.T) {
 			next = &rotated
 		}
 		f := c.fault
-		f.disk, f.path = d, policyPath()
+		f.disk, f.path = d, policyPath()+".next"
 		if err := SetPolicy(context.Background(), &f, io.Discard, Policy{Revision: 2, Egress: next}); err == nil {
 			t.Fatalf("%s: want the failure reported", c.name)
 		}
@@ -472,6 +471,82 @@ func TestSetPolicyKeepsTheSecretWithThePolicyOnDisk(t *testing.T) {
 		}
 		if got := d.files[egressSecretPath()]; got != c.secret {
 			t.Errorf("%s: want the secret %q, got %q: %v", c.name, c.secret, got, d.calls)
+		}
+	}
+}
+
+// cutAfter is a server boks reaches n more times: call n+1 and every later one find boks gone, as a
+// killed process sends nothing more. lost is whether call n's answer was lost too, the call having acted.
+type cutAfter struct {
+	*disk
+	n    int
+	lost bool
+}
+
+func (c *cutAfter) call(f func() (string, error)) (string, error) {
+	if c.n--; c.n < 0 {
+		return "", errors.New("killed")
+	}
+	out, err := f()
+	if c.n == 0 && c.lost {
+		return "", errors.New("killed")
+	}
+	return out, err
+}
+
+func (c *cutAfter) Run(ctx context.Context, args ...string) (string, error) {
+	return c.call(func() (string, error) { return c.disk.Run(ctx, args...) })
+}
+
+func (c *cutAfter) Pipe(ctx context.Context, content []byte, args ...string) (string, error) {
+	return c.call(func() (string, error) { return c.disk.Pipe(ctx, content, args...) })
+}
+
+// Killed after any of its calls, SetPolicy leaves the secrets of the policy on disk: the next converge —
+// any app's deploy — assembles a config whose password is that policy's (boks#83). So does a refused
+// reload, whose undo is cut at each of its calls. The policies tell their passwords apart by revision.
+func TestSetPolicyCutAnywhereKeepsSecretAndPolicyTogether(t *testing.T) {
+	for _, user := range []string{"encar", "bravo"} {
+		for _, refused := range []bool{false, true} {
+			for _, lost := range []bool{false, true} {
+				cut, old, now := 0, 0, 0
+				for ; ; cut++ {
+					d := newDisk()
+					if err := SetPolicy(context.Background(), d, io.Discard, Policy{Revision: 1, Egress: encar}); err != nil {
+						t.Fatal(err)
+					}
+					if refused {
+						d.fail[reloadNext] = errors.New("refused")
+					}
+					next := *encar
+					next.User, next.Password = user, "n3w"
+					c := &cutAfter{disk: d, n: cut, lost: lost}
+					_ = SetPolicy(context.Background(), c, io.Discard, Policy{Revision: 2, Egress: &next})
+					delete(d.fail, reloadNext)
+					p, err := appliedPolicy(context.Background(), d)
+					if err != nil {
+						t.Fatalf("user %s, refused %v, cut after %d calls: the next converge fails: %v", user, refused, cut, err)
+					}
+					want := map[int]string{1: "encar:s3cret", 2: user + ":n3w"}[p.Revision]
+					if got := p.Egress.User + ":" + p.Egress.Password; got != want {
+						t.Fatalf("user %s, refused %v, cut after %d calls: revision %d runs with %s, want %s", user, refused, cut, p.Revision, got, want)
+					}
+					if _, err := converge(context.Background(), d, io.Discard, nil, false, "the next deploy"); err != nil {
+						t.Fatal(err)
+					}
+					if p.Revision == 1 {
+						old++
+					} else {
+						now++
+					}
+					if c.n > 0 { // SetPolicy ended with calls to spare: every cut was tried
+						break
+					}
+				}
+				if old == 0 || now == 0 {
+					t.Errorf("user %s, refused %v: the cuts must fall on both sides of the change: %d old, %d new", user, refused, old, now)
+				}
+			}
 		}
 	}
 }

@@ -121,6 +121,11 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 		if err == nil {
 			return &admission{r: r, log: log, token: token, held: true}, nil
 		}
+		if ctx.Err() != nil {
+			// Nothing can be asked any more, and this `ln` may have acted with its answer lost.
+			removeAdmitLock(context.WithoutCancel(ctx), r, log, token)
+			return nil, context.Cause(ctx)
+		}
 		held, _ := r.Run(ctx, "sh", "-c", "readlink "+admitLock+" 2>/dev/null || true")
 		// The link may be this run's own: `ln` succeeded and only its answer was lost on the way back.
 		if strings.TrimSpace(held) == token {
@@ -170,7 +175,7 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, context.Cause(ctx)
 		case <-time.After(poll):
 		}
 	}

@@ -85,6 +85,17 @@ func (d *disk) run(_ context.Context, args ...string) (string, error) {
 		return "absent", nil
 	case strings.HasPrefix(cmd, reloadNext):
 		d.caddy = d.files[Dir+"/caddy.next.json"]
+	case strings.HasPrefix(cmd, "sh -c mv ") || strings.HasPrefix(cmd, "sh -c rm -f "):
+		// The renames SetPolicy's files go into place with (replaceTogether).
+		for _, step := range strings.Split(args[2], " && ") {
+			f := strings.Fields(strings.ReplaceAll(step, "'", ""))
+			if f[0] == "mv" {
+				d.files[f[2]] = d.files[f[1]]
+				delete(d.files, f[1])
+			} else {
+				delete(d.files, f[2])
+			}
+		}
 	case args[0] == "mv":
 		d.files[args[2]] = d.files[args[1]]
 		delete(d.files, args[1])

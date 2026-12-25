@@ -203,6 +203,18 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	if p, ok := strings.CutPrefix(cmd, "sh -c if [ -e '"); ok && strings.HasSuffix(p, "/images.jsonl'; fi") {
 		return f.files[p[:strings.Index(p, "'")]], nil
 	}
+	// The files a policy change stages and then renames into place together.
+	if strings.HasPrefix(cmd, "sh -c mv '") {
+		for _, step := range strings.Split(args[2], " && ") {
+			p := strings.Fields(strings.ReplaceAll(step, "'", ""))
+			if err := f.wrote(p[2], f.files[p[1]], false); err != nil {
+				return "", err
+			}
+			delete(f.files, p[1])
+			delete(f.uploads, p[1])
+		}
+		return "", nil
+	}
 	switch c := args[len(args)-1]; {
 	case strings.HasPrefix(cmd, "docker stop "):
 		f.stopped[c] = true

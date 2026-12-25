@@ -295,21 +295,29 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if err != nil {
 		return err
 	}
+	// The new copy serves: an interrupt from here on no longer undoes the run, it only leaves out what
+	// can wait. Left unrecorded, the serving copy would be one the server's memory does not know.
+	commit := context.WithoutCancel(ctx)
 	if dropRoutes {
-		err := underAdmission(ctx, r, log, cfg.App, o, nil, func() error {
-			_, err := proxy.SetRoutes(ctx, r, log, cfg.App, nil)
+		err := underAdmission(commit, r, log, cfg.App, o, nil, func() error {
+			_, err := proxy.SetRoutes(commit, r, log, cfg.App, nil)
 			return err
 		})
 		if err != nil {
 			return keptOld(err, l.again, old)
 		}
 	}
-	if err := l.record(ctx, name, op); err != nil {
+	if err := l.record(commit, name, op); err != nil {
 		return unrecorded(err, l.again, name, old)
 	}
 	// Cron follows the release that now serves, the one just recorded.
-	if err := applySchedules(ctx, r, log, cfg); err != nil {
+	if err := applySchedules(commit, r, log, cfg); err != nil {
 		fmt.Fprintf(log, "warning: the release serves, but its schedules were not applied: %v\nrun `%s` again to apply them\n", err, l.again)
+	}
+	// The old copies may still hold requests an interrupt stopped draining, so they are not stopped here.
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w once %s served: it is recorded as the current release; the previous containers %v were not removed, "+
+			"and the next deploy retires them", context.Cause(ctx), name, names(old))
 	}
 	// Once the release is recorded: leaving waits for the server's admission lock, and a wait before
 	// the record would be one more window in which a cut run leaves the new version unrecorded.
@@ -668,7 +676,7 @@ func waitHealthy(ctx context.Context, r remote.Runner, log io.Writer, cfg *confi
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-time.After(poll):
 		}
 	}
@@ -889,6 +897,9 @@ func envFile(app, name string, env []byte) string {
 
 func lock(ctx context.Context, r remote.Runner, app string) error {
 	if _, err := r.Run(ctx, "mkdir", lockPath(app)); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("the deploy lock of %s was not taken: %w", app, context.Cause(ctx))
+		}
 		return fmt.Errorf("another deploy of %s seems to be in progress (run `boks unlock` to clear %s)", app, lockPath(app))
 	}
 	return nil
@@ -966,7 +977,7 @@ func pull(ctx context.Context, r remote.Runner, log io.Writer, ref string, enabl
 			strings.ReplaceAll(err.Error(), "\n", "; "), pullPause, try+1, pullTries)
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w; stopped waiting to try again: %w", err, ctx.Err())
+			return fmt.Errorf("%w; stopped waiting to try again: %w", err, context.Cause(ctx))
 		case <-time.After(pullPause):
 		}
 	}
@@ -980,6 +991,8 @@ var (
 )
 
 func pullOnce(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) error {
+	// Nothing of the app has changed yet, and a cut pull logs itself out (loginPull).
+	ctx = remote.Cuttable(ctx)
 	if login != nil && login.Logs(ref) {
 		if login.missing != nil {
 			return fmt.Errorf("%s is not on this server and has to be pulled: %w\nnothing was changed on this server", ref, login.missing)
@@ -1374,7 +1387,7 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 		path = "/" + path
 	}
 	deadline := time.Now().Add(timeout)
-	pctx, cancel := context.WithDeadline(ctx, deadline)
+	pctx, cancel := context.WithDeadline(remote.Cuttable(ctx), deadline)
 	defer cancel()
 	for {
 		err := proxy.Probe(pctx, r, name, port, path)
@@ -1390,7 +1403,7 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-pctx.Done():
 		case <-time.After(poll):
 		}
@@ -1459,7 +1472,7 @@ func drain(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Conf
 	}
 	deadline := time.Now().Add(timeout)
 	// The bound covers the questions themselves: one that hangs is cut off at it.
-	bctx, cancel := context.WithDeadline(ctx, deadline)
+	bctx, cancel := context.WithDeadline(remote.Cuttable(ctx), deadline)
 	defer cancel()
 	// held is the proxy's last answer: a question the bound cuts off says nothing new, and the warning
 	// reports what the proxy did say.
