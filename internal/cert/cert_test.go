@@ -535,7 +535,7 @@ func TestStoredNeedsTheCertificateAndItsKey(t *testing.T) {
 		t.Errorf("no certificate: %v", err)
 	}
 	put("_.example.com.crt", crt)
-	if _, err := Stored(context.Background(), remote.Local{Dir: vol}, c); err == nil || !strings.Contains(err.Error(), "no private key at /certs/boks/_.example.com.key") {
+	if _, err := Stored(context.Background(), remote.Local{Dir: vol}, c); err == nil || !strings.Contains(err.Error(), "Could not find the file _.example.com.key") {
 		t.Errorf("no key: %v", err)
 	}
 	put("_.example.com.key", nil)
@@ -549,5 +549,32 @@ func TestStoredNeedsTheCertificateAndItsKey(t *testing.T) {
 	put("_.example.com.crt", []byte("junk"))
 	if _, err := Stored(context.Background(), remote.Local{Dir: vol}, c); err == nil || strings.Contains(err.Error(), "PRIVATE") {
 		t.Errorf("want junk refused, the key unsaid: %v", err)
+	}
+}
+
+// Only what a new certificate mends is Unfit: a docker that does not answer, at the certificate or at the
+// key after it, and a proxy that is gone are not.
+func TestStoredTellsABadCertificateFromADeadDocker(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	const good = "d=$(mktemp -d); echo PRIVATE KEY > $d/f; tar -C $d -cf - f"
+	for _, c := range []struct {
+		name, crt, key string
+		unfit          bool
+	}{
+		{"no certificate", "echo 'Error response from daemon: Could not find the file /certs/x in container boks-proxy' >&2; exit 1", good, true},
+		{"no key", good, "echo 'Error response from daemon: Could not find the file /certs/x in container boks-proxy' >&2; exit 1", true},
+		{"docker down", "echo 'Cannot connect to the Docker daemon' >&2; exit 1", good, false},
+		{"docker down at the key", good, "echo 'Cannot connect to the Docker daemon' >&2; exit 1", false},
+		{"no proxy", "echo 'Error response from daemon: No such container: boks-proxy' >&2; exit 1", good, false},
+	} {
+		stub := "#!/bin/sh\ncase \"$2\" in *.crt) " + c.crt + ";; *.key) " + c.key + ";; esac\n"
+		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(stub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Stored(context.Background(), remote.Local{Dir: bin}, &config.Cert{Domains: []string{"*.example.com"}})
+		if err == nil || errors.As(err, new(Unfit)) != c.unfit {
+			t.Errorf("%s: want unfit %v, got %v", c.name, c.unfit, err)
+		}
 	}
 }

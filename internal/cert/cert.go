@@ -18,6 +18,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/proxy"
@@ -324,6 +326,13 @@ func parse(content []byte, path string) (*x509.Certificate, error) {
 	return x509.ParseCertificate(block.Bytes)
 }
 
+// Unfit is a refusal for the certificate's own sake — missing, broken, not for this use — which a newly
+// issued one mends. A docker that does not answer, or a proxy that is gone, says nothing of it.
+type Unfit struct{ Err error }
+
+func (u Unfit) Error() string { return u.Err.Error() }
+func (u Unfit) Unwrap() error { return u.Err }
+
 // Stored is the certificate of c on the server, once its private key is known to be there too. It is
 // read with `docker cp`, which a stopped proxy answers as well as a running one, so that it can be judged
 // before anything is started. The key is looked at on the server and does not leave it.
@@ -333,12 +342,47 @@ func Stored(ctx context.Context, r remote.Runner, c *config.Cert) (*x509.Certifi
 		return "docker cp " + remote.Quote(proxy.Container+":"+path) + " - | tar -xOf -"
 	}
 	out, err := r.Run(ctx, "sh", "-c", "crt=$("+from(crt)+") || exit 1\n"+
-		from(key)+" | grep 'PRIVATE KEY' >/dev/null || { echo "+remote.Quote("no private key at "+key)+" >&2; exit 1; }\n"+
+		// Asked for on its own first: in a pipe, a docker that failed would pass for a file without a key.
+		"docker cp "+remote.Quote(proxy.Container+":"+key)+" - >/dev/null || exit 1\n"+
+		from(key)+" | grep 'PRIVATE KEY' >/dev/null || { echo "+remote.Quote(noKey+key)+" >&2; exit 1; }\n"+
 		"echo \"$crt\"")
 	if err != nil {
+		if s := err.Error(); strings.Contains(s, "Could not find the file") || strings.Contains(s, noKey) {
+			err = Unfit{err}
+		}
 		return nil, err
 	}
-	return parse([]byte(out), crt)
+	held, err := parse([]byte(out), crt)
+	if err != nil {
+		return nil, Unfit{err}
+	}
+	return held, nil
+}
+
+const noKey = "no private key at "
+
+// CheckPair refuses a certificate of c whose key on the server is another certificate's. The key stays
+// there: Caddy itself loads the pair, in a container of its own from the proxy's image, which a stopped
+// proxy has as well as a running one.
+func CheckPair(ctx context.Context, r remote.Runner, c *config.Cert) error {
+	image, err := proxy.Image(ctx, r)
+	if err != nil {
+		return err
+	}
+	crt, key := ServerPaths(c)
+	probe, _ := json.Marshal(map[string]any{"admin": map[string]any{"disabled": true}, "apps": map[string]any{"tls": map[string]any{
+		"certificates": map[string]any{"load_files": []map[string]string{{"certificate": crt, "key": key}}}}}})
+	_, err = r.Pipe(ctx, probe, "docker", "run", "--rm", "-i", "--network", "none", "-v", proxy.CertsVolume+":/certs:ro",
+		"--entrypoint", "caddy", image, "validate", "--config", "/dev/stdin")
+	if err == nil {
+		return nil
+	}
+	// Caddy logs in JSON lines; what it says of the pair is the end of one.
+	if _, why, ok := strings.Cut(err.Error(), "loading certificates: "); ok {
+		why, _, _ = strings.Cut(why, `"`)
+		return Unfit{fmt.Errorf("Caddy does not take it with the key %s: %s", key, why)}
+	}
+	return fmt.Errorf("asking Caddy whether it takes it: %w", err)
 }
 
 func fingerprint(pemBytes []byte) string {

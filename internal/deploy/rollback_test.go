@@ -769,7 +769,7 @@ func certPEM(t *testing.T, notAfter time.Time, names ...string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: notAfter.Add(-time.Hour), NotAfter: notAfter, DNSNames: names}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: notAfter.Add(-48 * time.Hour), NotAfter: notAfter, DNSNames: names}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
@@ -804,6 +804,8 @@ func TestRollbackServesTheRoutesOfTheRelease(t *testing.T) {
 		tls                        bool
 		certFile                   string // the certificate the host is routed at; "" is automatic HTTPS
 		refused                    string
+		pair                       string // what Caddy says of the certificate with its key; "" is that it takes them
+		notCert                    bool   // the refusal is not for the certificate, so a new one is not advised
 	}{
 		// Today's tls: true is what main does: the release's certificate is not looked for.
 		{name: "tls today, own cert expired", config: app + ports + tls, host: exact, fields: own, held: expired, tls: true},
@@ -827,6 +829,13 @@ func TestRollbackServesTheRoutesOfTheRelease(t *testing.T) {
 		{name: "wildcard, cert expired", config: app, host: wild, fields: own, held: expired, refused: "expired on"},
 		{name: "wildcard, cert expired, proxy down", config: app, host: wild, fields: own, held: expired, down: true, refused: "expired on"},
 		{name: "wildcard, cert narrowed", config: app, host: wild, fields: second, held: certPEM(t, later, "example.com"), refused: "not for *.example.com"},
+		{name: "wildcard, cert not valid yet", config: app, host: wild, fields: own, held: certPEM(t, later.Add(240*time.Hour), wild), refused: "valid only from"},
+		{name: "wildcard, another key", config: app, host: wild, fields: own, held: valid, refused: "private key does not match public key",
+			pair: `docker: exit status 1: {"level":"error","msg":"loading tls app module: provision tls: loading certificates: tls: private key does not match public key"}`},
+		{name: "wildcard, another key, proxy down", config: app, host: wild, fields: own, held: valid, down: true, refused: "private key does not match public key",
+			pair: `docker: exit status 1: {"level":"error","msg":"loading tls app module: provision tls: loading certificates: tls: private key does not match public key"}`},
+		{name: "wildcard, docker fails at the key", config: app, host: wild, fields: own, held: valid, refused: "Cannot connect", notCert: true,
+			pair: "docker: exit status 125: Cannot connect to the Docker daemon"},
 		{name: "wildcard, none recorded", config: app, host: wild, fields: `,"tls":true`, refused: "needs a cert: block"},
 		// No TLS then and none now.
 		{name: "ran without tls", config: app, host: exact, fields: `,"tls":false`},
@@ -839,7 +848,11 @@ func TestRollbackServesTheRoutesOfTheRelease(t *testing.T) {
 			const cp = "sh -c crt=$(docker cp"
 			if c.held == "" {
 				f.fail[cp] = errors.New("Could not find the file in container boks-proxy")
-			} else {
+			}
+			if c.pair != "" {
+				f.fail["docker run --rm -i --network none -v boks-certs:/certs:ro --entrypoint caddy"] = errors.New(c.pair)
+			}
+			if c.held != "" {
 				f.out[cp] = c.held
 				for _, p := range []string{file, apex} {
 					f.out["docker exec boks-proxy cat "+p] = c.held
@@ -862,9 +875,11 @@ func TestRollbackServesTheRoutesOfTheRelease(t *testing.T) {
 				for _, err := range []error{checked, err} {
 					if err == nil || !strings.Contains(err.Error(), c.refused) {
 						t.Errorf("want a refusal with %q, got %v", c.refused, err)
+					} else if c.notCert && strings.Contains(err.Error(), "cert issue") {
+						t.Errorf("a new certificate would not mend this: %v", err)
 					}
 				}
-				if f.has("docker run") || f.has("docker start") || f.has("docker stop") || f.has("docker pull") || f.has("docker network create") || len(f.uploads) > 0 || len(f.appends) > 0 {
+				if f.has("docker run -d") || f.has("docker start") || f.has("docker stop") || f.has("docker pull") || f.has("docker network create") || len(f.uploads) > 0 || len(f.appends) > 0 {
 					t.Errorf("a refusal must leave the server as it was: %v", f.calls)
 				}
 				return
@@ -903,5 +918,60 @@ func TestWildcardCertLeavesOtherHostsToAutomaticHTTPS(t *testing.T) {
 	s := &release.Snapshot{CertDomains: []string{"*.a.com", "b.com"}, Ports: []config.Port{{Host: "*.a.com"}, {Host: "b.com"}}}
 	if c := wildcardCert(s); !c.Covers("*.a.com") || c.Covers("b.com") || c.Slug() != "_.a.com" {
 		t.Errorf("want the wildcard alone: %+v", c)
+	}
+}
+
+// Another app that serves the release's host the other way — over HTTP where the release had TLS, or the
+// reverse — refuses the rollback in the check every server is asked first: found at the switch, it would
+// leave the servers before this one rolled back (boks#236).
+func TestCheckRollbackAsksTheNeighbourOnTheHost(t *testing.T) {
+	const app = "app: demo\nimage: ghcr.io/x/y\nservers: [lab]\n"
+	for _, c := range []struct {
+		fields string
+		theirs bool
+	}{{`,"tls":true`, false}, {`,"tls":false`, true}} {
+		f := routedReleases(t, "demo.example.com", c.fields)
+		b, _ := json.Marshal(proxy.Fragment{App: "docs", Routes: []proxy.Route{{Host: "demo.example.com", Path: "/docs", Dial: "docs:80", TLS: c.theirs}}})
+		f.out[frags] = string(b)
+		_, err := CheckRollback(context.Background(), f, parse(t, app), "")
+		if err == nil || !strings.Contains(err.Error(), "one host is one or the other") {
+			t.Errorf("release %s beside TLS %v: want the check to refuse, got %v", c.fields, c.theirs, err)
+		}
+	}
+}
+
+// A rollback that hands a host back to automatic HTTPS under a config without TLS says how the certificate
+// comes and what it needs; one that does not has nothing to say.
+func TestRollbackSaysHowHTTPSComesBack(t *testing.T) {
+	const app = "app: demo\nimage: ghcr.io/x/y\nservers: [lab]\n"
+	for _, c := range []struct {
+		config, host, fields string
+		said                 bool
+	}{
+		{app, "demo.example.com", `,"tls":true`, true},
+		{app, "demo.example.com", `,"tls":false`, false},
+		{app + "ports: [{name: web, port: 3000, host: demo.example.com}]\ntls: true\n", "demo.example.com", `,"tls":true`, false},
+		{app, "*.example.com", `,"tls":true,"cert_domains":["*.example.com"]`, false},
+	} {
+		f := routedReleases(t, c.host, c.fields)
+		held := certPEM(t, time.Now().Add(30*time.Minute), "*.example.com")
+		f.out["sh -c crt=$(docker cp"], f.out["docker exec boks-proxy cat /certs/boks/_.example.com.crt"] = held, held
+		var log strings.Builder
+		if err := Rollback(context.Background(), f, &log, parse(t, c.config), "", quick()); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(log.String(), "HTTPS of demo.example.com") && strings.Contains(log.String(), "HTTP-01") && strings.Contains(log.String(), "port 80"); got != c.said {
+			t.Errorf("%s %s under %q: said %v\n%s", c.host, c.fields, c.config, got, log.String())
+		}
+	}
+}
+
+// A proxy that is gone is not mended by a new certificate: the refusal says to start it again.
+func TestRollbackWithoutAProxyDoesNotAdviseACertificate(t *testing.T) {
+	f := routedReleases(t, "*.example.com", `,"tls":true,"cert_domains":["*.example.com"]`)
+	f.fail["sh -c crt=$(docker cp"] = errors.New("sh: exit status 1: Error response from daemon: No such container: boks-proxy")
+	_, err := CheckRollback(context.Background(), f, parse(t, "app: demo\nimage: ghcr.io/x/y\nservers: [lab]\n"), "")
+	if err == nil || strings.Contains(err.Error(), "cert issue") || !strings.Contains(err.Error(), "boks proxy boot") {
+		t.Errorf("got %v", err)
 	}
 }

@@ -364,8 +364,8 @@ func CheckDeploy(ctx context.Context, r remote.Runner, cfg *config.Config, tag s
 }
 
 // preflight asks, changing nothing, the refusals of put that can be known before the pull: checkFirst,
-// a server still on kamal-proxy, and the preliminary memory check with the copies that would be
-// stopped. put asks them itself, the memory under the server's admission lock.
+// a server still on kamal-proxy, a host another app routes, and the preliminary memory check with the
+// copies that would be stopped. put asks them itself, the memory under the server's admission lock.
 func preflight(ctx context.Context, r remote.Runner, cfg *config.Config, name string, voted bool) error {
 	if err := checkFirst(ctx, r, cfg, name); err != nil {
 		return err
@@ -383,6 +383,19 @@ func preflight(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 		}
 		if state != "" && kind != proxy.Kind {
 			return proxy.NotCaddy()
+		}
+	}
+	if len(cfg.Ports) > 0 {
+		fs, err := proxy.Fragments(ctx, r)
+		if err != nil {
+			return err
+		}
+		pol, err := proxy.ReadPolicy(ctx, r)
+		if err != nil {
+			return err
+		}
+		if err := proxy.CheckHosts(pol, fs, cfg.App, routesTo(cfg, name)); err != nil {
+			return err
 		}
 	}
 	if cfg.Memory == "" {
