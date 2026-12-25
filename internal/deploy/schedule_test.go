@@ -3,6 +3,8 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -129,14 +131,22 @@ func (l local) cmd(ctx context.Context, args []string) *exec.Cmd {
 }
 
 func (l local) Run(ctx context.Context, args ...string) (string, error) {
-	out, err := l.cmd(ctx, args).Output()
-	return strings.TrimSpace(string(out)), err
+	return output(l.cmd(ctx, args))
 }
 
 func (l local) Pipe(ctx context.Context, content []byte, args ...string) (string, error) {
 	c := l.cmd(ctx, args)
 	c.Stdin = bytes.NewReader(content)
+	return output(c)
+}
+
+// output is what c prints, or an error with its stderr, as remote's runners give them.
+func output(c *exec.Cmd) (string, error) {
 	out, err := c.Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+	}
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -243,6 +253,66 @@ cp "$1" "$HOME/installed"
 	}
 }
 
+// A crontab that cannot be read is not an empty one: neither adding an app's jobs nor removing them
+// touches it, and the deploy is refused before it starts (boks#230). A read that breaks off after some
+// lines, and one that says nothing, are failures as well.
+func TestAnUnreadableCrontabIsLeftAlone(t *testing.T) {
+	for name, fail := range map[string]string{
+		"refused":  `echo "You (u) are not allowed to use this program (crontab)" >&2; exit 1`,
+		"silent":   `exit 1`,
+		"cut read": `head -n 1 "$HOME/installed"; echo "crontab: input/output error" >&2; exit 1`,
+		"killed":   `kill -9 $$`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, bin := t.TempDir(), t.TempDir()
+			stub(t, bin, "crontab", `if [ "$1" = -l ]; then `+fail+`; fi
+cp "$1" "$HOME/installed"
+`)
+			realFlock(t, bin)
+			r := local{home, bin + ":/usr/bin:/bin"}
+			app := "# boks:app begin\n* * * * * sh $HOME/.boks/app/boks-job app j\n# boks:app end\n"
+			before := "0 1 * * * backup\n# boks:other begin\n* * * * * other\n# boks:other end\n" + app
+			os.WriteFile(filepath.Join(home, "installed"), []byte(before), 0o600)
+			with := &config.Config{App: "app", Schedules: []config.Schedule{{Name: "j", Cron: "0 3 * * *", Command: "true"}}}
+			if err := checkCron(context.Background(), r, with); !errors.Is(err, errCrontabUnread) {
+				t.Errorf("the check before a deploy: %v", err)
+			}
+			for what, cfg := range map[string]*config.Config{"adding": with, "removing": {App: "app"}} {
+				os.MkdirAll(filepath.Join(home, ".boks", "app"), 0o700)
+				os.WriteFile(filepath.Join(home, ".boks", "app", "crontab"), []byte(app), 0o600)
+				if err := applySchedules(context.Background(), r, io.Discard, cfg); !errors.Is(err, errCrontabUnread) {
+					t.Errorf("%s: %v", what, err)
+				}
+				if b, _ := os.ReadFile(filepath.Join(home, "installed")); string(b) != before {
+					t.Errorf("%s: the crontab was changed:\n%s", what, b)
+				}
+				// Still there for the next deploy to try again.
+				if b, _ := os.ReadFile(filepath.Join(home, ".boks", "app", "crontab")); len(b) == 0 {
+					t.Errorf("%s: the app's block is taken for removed", what)
+				}
+			}
+		})
+	}
+}
+
+// A crontab that stops being readable while the deploy runs fails it, though the release serves: its
+// copy is recorded and the old one is retired. A table that would not install is a warning, as before.
+func TestDeployFailsWhenTheCrontabCannotBeRead(t *testing.T) {
+	for reason, fails := range map[string]bool{crontabUnread + ": input/output error": true, "crontab: installing: no space left": false} {
+		f := routelessFake("healthy")
+		f.out["docker ps -a --filter label=boks.app=bot"] = "bot-v1-1\t[]"
+		f.out["sh -c command -v crontab"] = "yes"
+		f.fail["sh -c mkdir -p .boks && exec 9>> .boks/crontab.lock"] = errors.New("sh: exit status 1: " + reason)
+		err := Run(context.Background(), f, io.Discard, parse(t, withSchedule), "v2", quick())
+		if errors.Is(err, errCrontabUnread) != fails || (err != nil) != fails {
+			t.Errorf("%s: err = %v", reason, err)
+		}
+		if !strings.HasPrefix(f.uploads[".boks/bot/current"], "bot-v2-") || !f.has("docker rm -v bot-v1-1") {
+			t.Errorf("%s: the release must be recorded and the old copy retired: %v", reason, f.calls)
+		}
+	}
+}
+
 // A log past 1 MB is moved aside before the run writes to it, so a chatty job cannot fill the disk.
 func TestRunnerRotatesALargeLog(t *testing.T) {
 	big := strings.Repeat("x", 1048577)
@@ -283,7 +353,7 @@ func TestJobsPresentChecksEveryCommand(t *testing.T) {
 func TestApplySchedulesOfTwoAppsAtOnceKeepsBoth(t *testing.T) {
 	home, bin := t.TempDir(), t.TempDir()
 	// A read that returns before the edit is done makes the window in which two unserialized edits would overwrite each other.
-	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null; rc=$?; sleep 0.3; exit $rc; fi
+	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null || { echo "no crontab for u" >&2; exit 1; }; sleep 0.3; exit 0; fi
 cp "$1" "$HOME/installed"
 `)
 	realFlock(t, bin)
@@ -309,7 +379,7 @@ cp "$1" "$HOME/installed"
 // Removing one app's block while another app adds its own: the removal is serialized too.
 func TestApplySchedulesRemovalAlongsideAnotherAppsEdit(t *testing.T) {
 	home, bin := t.TempDir(), t.TempDir()
-	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null; rc=$?; sleep 0.3; exit $rc; fi
+	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null || { echo "no crontab for u" >&2; exit 1; }; sleep 0.3; exit 0; fi
 cp "$1" "$HOME/installed"
 `)
 	realFlock(t, bin)

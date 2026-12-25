@@ -295,9 +295,15 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if err := l.record(ctx, name, op); err != nil {
 		return unrecorded(err, l.again, name, old)
 	}
+	var unread error
 	// Cron follows the release that now serves, the one just recorded.
 	if err := applySchedules(ctx, r, log, cfg); err != nil {
 		fmt.Fprintf(log, "warning: the release serves, but its schedules were not applied: %v\nrun `%s` again to apply them\n", err, l.again)
+		// An error in the end, once the copies that no longer serve are gone: a release is there without its
+		// jobs, or with those of the one before.
+		if errors.Is(err, errCrontabUnread) {
+			unread = fmt.Errorf("%s serves, but its schedules were not applied: %w", name, err)
+		}
 	}
 	// Once the release is recorded: leaving waits for the server's admission lock, and a wait before
 	// the record would be one more window in which a cut run leaves the new version unrecorded.
@@ -313,7 +319,7 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	}
 	pruneReleases(ctx, r, log, cfg, id, name)
 	prune(ctx, r, log, cfg, l.tag)
-	return nil
+	return unread
 }
 
 // checkFirst is what a server is asked before anything on it changes, the pull included.

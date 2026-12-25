@@ -460,7 +460,7 @@ func cronClear(app string) string {
 	b := "'.boks/" + app + "/crontab'"
 	return "sh -c [ -s " + b + " ] || exit 0; command -v crontab >/dev/null || { : > " + b + "; exit 0; }; " +
 		"{ ! command -v flock >/dev/null || { mkdir -p .boks && exec 9>> .boks/crontab.lock && flock 9; }; } && " +
-		"{ crontab -l 2>/dev/null || true; } | sed -e '/^# boks:" + app + " begin$/','/^# boks:" + app + " end$/'d > " + b + ".new && " +
+		readCrontab(b+".tmp") + " && sed -e '/^# boks:" + app + " begin$/','/^# boks:" + app + " end$/'d " + b + ".tmp > " + b + ".new && rm -f " + b + ".tmp && " +
 		"crontab " + b + ".new && rm -f " + b + ".new && : > " + b
 }
 
@@ -2282,7 +2282,7 @@ func TestDeployWithSchedules(t *testing.T) {
 	if block != "# boks:bot begin\n*/4 * * * * sh $HOME/.boks/bot/boks-job bot warm\n# boks:bot end\n" {
 		t.Errorf("unexpected crontab block: %q", block)
 	}
-	if !f.has("sh -c mkdir -p .boks && exec 9>> .boks/crontab.lock && flock 9 && { crontab -l 2>/dev/null || true; } | sed -e '/^# boks:bot begin$/','/^# boks:bot end$/'d") {
+	if !f.has("sh -c mkdir -p .boks && exec 9>> .boks/crontab.lock && flock 9 && " + readCrontab("'.boks/bot/crontab'.tmp") + " && sed -e '/^# boks:bot begin$/','/^# boks:bot end$/'d") {
 		t.Errorf("the app's block must replace its earlier one in the crontab: %v", f.calls)
 	}
 	if !strings.Contains(f.uploads[".boks/bot/releases/bot-v2-1700000000.json"], `"name": "warm"`) {
