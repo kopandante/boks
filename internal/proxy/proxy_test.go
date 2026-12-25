@@ -85,7 +85,7 @@ func (f *fake) Pipe(ctx context.Context, _ []byte, args ...string) (string, erro
 
 func TestBootIdempotent(t *testing.T) {
 	f := &fake{state: running}
-	if err := Boot(context.Background(), f, io.Discard, "img"); err != nil {
+	if err := Boot(context.Background(), f, io.Discard, "img", true); err != nil {
 		t.Fatal(err)
 	}
 	for _, c := range f.calls {
@@ -100,7 +100,7 @@ func TestBootIdempotent(t *testing.T) {
 func TestBootStartsMissingProxy(t *testing.T) {
 	f := &fake{state: "", out: routes()}
 	f.out[networksOf] = "boks"
-	if err := Boot(context.Background(), f, io.Discard, "img"); err != nil {
+	if err := Boot(context.Background(), f, io.Discard, "img", true); err != nil {
 		t.Fatal(err)
 	}
 	created, joined, started := at(f.calls, "docker create --name boks-proxy "), at(f.calls, "docker network connect boks-a"), at(f.calls, "docker start boks-proxy")
@@ -118,7 +118,7 @@ func TestBootStartsMissingProxy(t *testing.T) {
 // fragments — none — before the container is created.
 func TestANewProxyGetsAConfigToLoad(t *testing.T) {
 	f := &fake{state: "", out: map[string]string{"sh -c if [ -f ": "absent"}}
-	if err := Boot(context.Background(), f, io.Discard, "img"); err != nil {
+	if err := Boot(context.Background(), f, io.Discard, "img", true); err != nil {
 		t.Fatal(err)
 	}
 	if at(f.calls, "sh -c umask 077") < 0 || at(f.calls, "sh -c umask 077") > at(f.calls, "docker create") {
@@ -126,12 +126,12 @@ func TestANewProxyGetsAConfigToLoad(t *testing.T) {
 	}
 	empty, _ := Config(Policy{}, nil)
 	g := &fake{state: "", out: map[string]string{"sh -c if [ -f ": "present\n" + strings.TrimSuffix(string(empty), "\n")}}
-	if err := Boot(context.Background(), g, io.Discard, "img"); err != nil || at(g.calls, "sh -c umask 077") >= 0 {
+	if err := Boot(context.Background(), g, io.Discard, "img", true); err != nil || at(g.calls, "sh -c umask 077") >= 0 {
 		t.Errorf("an applied config that is what the fragments make is kept as it is: %v %v", err, g.calls)
 	}
 	// One a cut run left behind the fragments is replaced before Caddy loads it.
 	h := &fake{state: ""}
-	if err := Boot(context.Background(), h, io.Discard, "img"); err != nil || at(h.calls, "sh -c umask 077") < 0 ||
+	if err := Boot(context.Background(), h, io.Discard, "img", true); err != nil || at(h.calls, "sh -c umask 077") < 0 ||
 		at(h.calls, "sh -c umask 077") > at(h.calls, "docker start") {
 		t.Errorf("want the lagging applied config replaced before the start: %v %v", err, h.calls)
 	}
@@ -141,7 +141,7 @@ func TestANewProxyGetsAConfigToLoad(t *testing.T) {
 // reloaded with what the fragments make; one that does not lag is left alone.
 func TestBootCatchesARunningProxyUp(t *testing.T) {
 	f := &fake{state: "running\tcaddy"}
-	if err := Boot(context.Background(), f, io.Discard, "img"); err != nil {
+	if err := Boot(context.Background(), f, io.Discard, "img", true); err != nil {
 		t.Fatal(err)
 	}
 	if at(f.calls, "docker exec boks-proxy caddy reload --config /etc/boks/caddy.next.json") < 0 {
@@ -149,14 +149,14 @@ func TestBootCatchesARunningProxyUp(t *testing.T) {
 	}
 	empty, _ := Config(Policy{}, nil)
 	g := &fake{state: "running\tcaddy", out: map[string]string{"sh -c if [ -f ": "present\n" + strings.TrimSuffix(string(empty), "\n")}}
-	if err := Boot(context.Background(), g, io.Discard, "img"); err != nil || at(g.calls, "docker exec boks-proxy caddy reload") >= 0 {
+	if err := Boot(context.Background(), g, io.Discard, "img", true); err != nil || at(g.calls, "docker exec boks-proxy caddy reload") >= 0 {
 		t.Errorf("want no reload of a proxy that runs what the fragments make: %v %v", err, g.calls)
 	}
 	// A catch-up Caddy refuses is a warning, not a failed boot: `boks cert`, which boots first, is what
 	// repairs a certificate file a cut run left broken.
 	h := &fake{state: "running\tcaddy", fail: map[string]error{"docker exec boks-proxy caddy reload": errors.New("loading new config: tls: failed to find any PEM data in key input")}}
 	var log strings.Builder
-	if err := Boot(context.Background(), h, &log, "img"); err != nil || !strings.Contains(log.String(), "warning: the proxy may run an older config") {
+	if err := Boot(context.Background(), h, &log, "img", true); err != nil || !strings.Contains(log.String(), "warning: the proxy may run an older config") {
 		t.Errorf("want a warning and a boot: %v %q", err, log.String())
 	}
 }
@@ -166,7 +166,7 @@ func TestBootCatchesARunningProxyUp(t *testing.T) {
 func TestBootRefusesKamalProxy(t *testing.T) {
 	for _, state := range []string{"running", "running\t", "exited"} {
 		f := &fake{state: state}
-		err := Boot(context.Background(), f, io.Discard, "img")
+		err := Boot(context.Background(), f, io.Discard, "img", true)
 		if err == nil || !strings.Contains(err.Error(), "boks proxy migrate") || at(f.calls, "docker start") >= 0 || at(f.calls, "docker create") >= 0 {
 			t.Errorf("%q: want the migration named and nothing touched, got %v %v", state, err, f.calls)
 		}
@@ -179,12 +179,12 @@ func TestBootRefusesKamalProxy(t *testing.T) {
 func TestBootRefusesAProxyWithoutMigrateReq(t *testing.T) {
 	for _, state := range []string{running, "exited\tcaddy"} {
 		f := &fake{state: state, out: map[string]string{sysctl: "0"}}
-		if err := Boot(context.Background(), f, io.Discard, "img"); err == nil || !strings.Contains(err.Error(), "tcp_migrate_req=0") {
+		if err := Boot(context.Background(), f, io.Discard, "img", true); err == nil || !strings.Contains(err.Error(), "tcp_migrate_req=0") {
 			t.Errorf("%q: want the sysctl refused, got %v", state, err)
 		}
 	}
 	g := &fake{state: "exited\tcaddy", fail: map[string]error{"docker start": errors.New("sysctl net.ipv4.tcp_migrate_req: invalid argument")}}
-	if err := Boot(context.Background(), g, io.Discard, "img"); err == nil || !strings.Contains(err.Error(), "Linux 5.14") {
+	if err := Boot(context.Background(), g, io.Discard, "img", true); err == nil || !strings.Contains(err.Error(), "Linux 5.14") {
 		t.Errorf("want the kernel named, got %v", err)
 	}
 }
@@ -194,7 +194,7 @@ func TestBootRefusesAProxyWithoutMigrateReq(t *testing.T) {
 func TestANewProxyJoinsTheNetworksItsRoutesNeed(t *testing.T) {
 	f := &fake{state: running, out: routes()}
 	f.out[networksOf] = "boks" // where a new proxy is started
-	if err := Boot(context.Background(), f, io.Discard, "img"); err != nil {
+	if err := Boot(context.Background(), f, io.Discard, "img", true); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(joins(f.calls), "\n"); got != "docker network connect boks-a boks-proxy\ndocker network connect boks-test boks-proxy" {
@@ -203,7 +203,7 @@ func TestANewProxyJoinsTheNetworksItsRoutesNeed(t *testing.T) {
 	// A target that uses other apps is on their networks too; the proxy joins only its app's own.
 	u := &fake{state: running, out: routes()}
 	u.out[inspectOf+"'a-v1-1'"] = "a|boks-a boks-cache boks-convex"
-	if err := Boot(context.Background(), u, io.Discard, "img"); err != nil || at(u.calls, "docker network connect boks-cache") >= 0 ||
+	if err := Boot(context.Background(), u, io.Discard, "img", true); err != nil || at(u.calls, "docker network connect boks-cache") >= 0 ||
 		at(u.calls, "docker network connect boks-convex") >= 0 || at(u.calls, "docker network connect boks-a") < 0 {
 		t.Errorf("want only boks-a joined for a, not the networks it uses: %v %v", err, u.calls)
 	}
@@ -211,19 +211,19 @@ func TestANewProxyJoinsTheNetworksItsRoutesNeed(t *testing.T) {
 	// there makes it join.
 	v := &fake{state: running, out: routes()}
 	v.out[networksOf] = "boks-test,boks-a"
-	if err := Boot(context.Background(), v, io.Discard, "img"); err != nil || at(v.calls, "docker network connect boks boks-proxy") < 0 {
+	if err := Boot(context.Background(), v, io.Discard, "img", true); err != nil || at(v.calls, "docker network connect boks boks-proxy") < 0 {
 		t.Errorf("want boks joined for b: %v %v", err, v.calls)
 	}
 	// A proxy on every network its routes need joins none again.
 	g := &fake{state: running, out: routes()}
 	g.out[networksOf] = "boks,boks-a,boks-test"
-	if err := Boot(context.Background(), g, io.Discard, "img"); err != nil || len(joins(g.calls)) != 0 {
+	if err := Boot(context.Background(), g, io.Discard, "img", true); err != nil || len(joins(g.calls)) != 0 {
 		t.Errorf("the proxy is on its routes' networks already: %v %v", err, g.calls)
 	}
 	// A boot cut short after creating the proxy is finished by the next one, which finds it running.
 	k := &fake{state: running, out: routes()}
 	k.out[networksOf] = "boks"
-	if err := Boot(context.Background(), k, io.Discard, "img"); err != nil || len(joins(k.calls)) != 2 || at(k.calls, "docker create") >= 0 {
+	if err := Boot(context.Background(), k, io.Discard, "img", true); err != nil || len(joins(k.calls)) != 2 || at(k.calls, "docker create") >= 0 {
 		t.Errorf("a running proxy missing its routes' networks joins them: %v %v", err, k.calls)
 	}
 }
@@ -236,7 +236,7 @@ func TestTheProxyBootFailsOnARouteItCannotReach(t *testing.T) {
 	gone := &fake{state: running, out: routes()}
 	gone.out[inspectOf+"'a-v1-1'"] = "<gone>"
 	var log strings.Builder
-	if err := Boot(context.Background(), gone, &log, "img"); err != nil || !strings.Contains(log.String(), "a-v1-1, which is gone") ||
+	if err := Boot(context.Background(), gone, &log, "img", true); err != nil || !strings.Contains(log.String(), "a-v1-1, which is gone") ||
 		at(gone.calls, "docker network connect boks-test") < 0 {
 		t.Errorf("a gone target is a warning, the others still joined: %v %q %v", err, log.String(), gone.calls)
 	}
@@ -247,7 +247,7 @@ func TestTheProxyBootFailsOnARouteItCannotReach(t *testing.T) {
 		"its networks":    {networksOf: errors.New("connection reset")},
 	} {
 		f := &fake{state: running, out: routes(), fail: fail}
-		if err := Boot(context.Background(), f, io.Discard, "img"); err == nil {
+		if err := Boot(context.Background(), f, io.Discard, "img", true); err == nil {
 			t.Errorf("%s: want the boot to fail: %v", name, f.calls)
 		}
 	}
@@ -282,7 +282,7 @@ const inspectOf = "sh -c out=$(docker container inspect --format '{{index .Confi
 func TestBootWaitsForAJustStartedProxyToAnswer(t *testing.T) {
 	answerPoll = time.Nanosecond
 	f := &fake{state: "", silent: 3}
-	if err := Boot(context.Background(), f, io.Discard, "img"); err != nil {
+	if err := Boot(context.Background(), f, io.Discard, "img", true); err != nil {
 		t.Fatal(err)
 	}
 	asked := 0
@@ -296,14 +296,14 @@ func TestBootWaitsForAJustStartedProxyToAnswer(t *testing.T) {
 	}
 	answerWait = time.Millisecond
 	never := &fake{state: "exited\tcaddy", silent: 1 << 30}
-	if err := Boot(context.Background(), never, io.Discard, "img"); err == nil || !strings.Contains(err.Error(), "did not answer") {
+	if err := Boot(context.Background(), never, io.Discard, "img", true); err == nil || !strings.Contains(err.Error(), "did not answer") {
 		t.Errorf("a proxy that never answers must fail Boot, got %v", err)
 	}
 }
 
 func TestBootRestartsStoppedProxy(t *testing.T) {
 	f := &fake{state: "exited\tcaddy"}
-	if err := Boot(context.Background(), f, io.Discard, "img"); err != nil {
+	if err := Boot(context.Background(), f, io.Discard, "img", true); err != nil {
 		t.Fatal(err)
 	}
 	if started := at(f.calls, "docker start boks-proxy"); started < 0 || at(f.calls, answer) != started+1 {
@@ -335,12 +335,12 @@ func TestBootRejectsAnAnswerAfterTheBound(t *testing.T) {
 	w0, p0 := answerWait, answerPoll
 	t.Cleanup(func() { answerWait, answerPoll = w0, p0 })
 	answerWait, answerPoll = 5*time.Millisecond, time.Millisecond
-	if err := Boot(context.Background(), late{delay: 50 * time.Millisecond}, io.Discard, "img"); err == nil || !strings.Contains(err.Error(), "did not answer") {
+	if err := Boot(context.Background(), late{delay: 50 * time.Millisecond}, io.Discard, "img", true); err == nil || !strings.Contains(err.Error(), "did not answer") {
 		t.Fatalf("an answer after the bound must fail Boot as no answer, got %v", err)
 	}
 	// The same proxy answering within the bound boots: the failure above is the bound's.
 	answerWait = time.Second
-	if err := Boot(context.Background(), late{delay: 5 * time.Millisecond}, io.Discard, "img"); err != nil {
+	if err := Boot(context.Background(), late{delay: 5 * time.Millisecond}, io.Discard, "img", true); err != nil {
 		t.Fatalf("an answer within the bound boots, got %v", err)
 	}
 }
@@ -367,7 +367,7 @@ func (h hung) Pipe(ctx context.Context, _ []byte, args ...string) (string, error
 func TestBootCancelsACallThatHangs(t *testing.T) {
 	answerWait, answerPoll = 10*time.Millisecond, time.Millisecond
 	done := make(chan error, 1)
-	go func() { done <- Boot(context.Background(), hung{}, io.Discard, "img") }()
+	go func() { done <- Boot(context.Background(), hung{}, io.Discard, "img", true) }()
 	select {
 	case err := <-done:
 		if err == nil {

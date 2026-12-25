@@ -380,7 +380,7 @@ func TestAProxyBootWaitsForAnotherProxyBoot(t *testing.T) {
 	f.out["sh -c readlink /tmp/boks.admit.lock"] = "_proxy.1699999999000000000"
 	o := fixed
 	o.Poll, o.AdmitWait = time.Millisecond, 5*time.Millisecond
-	err := bootProxy(context.Background(), f, io.Discard, proxyHolder, "img", o)
+	err := bootProxy(context.Background(), f, io.Discard, proxyHolder, "img", true, o)
 	if err == nil || f.has("sh -c [ ") || f.has("docker network inspect") {
 		t.Errorf("want a wait that ends in a refusal, the other boot's lock left alone: %v %v", err, f.calls)
 	}
