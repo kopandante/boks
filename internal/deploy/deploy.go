@@ -150,18 +150,9 @@ type launch struct {
 func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options) error {
 	// Before anything on the server changes, the proxy included: a deploy that has to be refused
 	// for its data must leave the server as it found it.
-	if err := checkLegacyVolumes(ctx, r, cfg); err != nil {
-		return err
-	}
-	if err := checkCron(ctx, r, cfg); err != nil {
-		return err
-	}
-	if err := CheckCPUs(ctx, r, cfg); err != nil {
-		return fmt.Errorf("%w\nnothing of the app was changed", err)
-	}
 	routed := len(cfg.Ports) > 0
 	name := ContainerName(cfg.App, l.tag, o.stamp())
-	if _, err := checkNetworks(ctx, r, cfg, name); err != nil {
+	if err := checkFirst(ctx, r, cfg, name); err != nil {
 		return err
 	}
 	// The pull comes before the proxy is booted: a registry that refuses the login, or an image that
@@ -245,12 +236,9 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	// The copies on the server have a say in how they are replaced, and it is read from them, not
 	// from what the journal believes is serving: a release that started and failed to be recorded
 	// still writes its volume. Either side asking for stop-first is enough.
-	stopFirst := cfg.ReplaceMode() == config.ReplaceStopFirst || l.stopFirst || anyStopFirst(old)
-	var live []string
-	if stopFirst {
-		if live, err = running(ctx, r, cfg.App); err != nil {
-			return err
-		}
+	stopFirst, live, err := replacing(ctx, r, cfg, l.stopFirst, old)
+	if err != nil {
+		return err
 	}
 	// The failure path of stop-first force-removes the new container by name, so that name must not
 	// already belong to an earlier copy: two deploys of one tag within a second would otherwise remove
@@ -334,6 +322,77 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	pruneReleases(ctx, r, log, cfg, id, name)
 	prune(ctx, r, log, cfg, l.tag)
 	return nil
+}
+
+// checkFirst is what a server is asked before anything on it changes, the pull included.
+func checkFirst(ctx context.Context, r remote.Runner, cfg *config.Config, name string) error {
+	if err := checkLegacyVolumes(ctx, r, cfg); err != nil {
+		return err
+	}
+	if err := checkCron(ctx, r, cfg); err != nil {
+		return err
+	}
+	if err := checkCPUs(ctx, r, cfg); err != nil {
+		return fmt.Errorf("%w\nnothing of the app was changed", err)
+	}
+	_, err := checkNetworks(ctx, r, cfg, name)
+	return err
+}
+
+// replacing says whether the copies on the server are stopped before cfg starts, and which run now.
+// voted is a vote for stop-first from outside cfg (launch.stopFirst).
+func replacing(ctx context.Context, r remote.Runner, cfg *config.Config, voted bool, old []container) (stopFirst bool, live []string, err error) {
+	if cfg.ReplaceMode() != config.ReplaceStopFirst && !voted && !anyStopFirst(old) {
+		return false, nil, nil
+	}
+	live, err = running(ctx, r, cfg.App)
+	return true, live, err
+}
+
+// CheckDeploy says, changing nothing, why this server would refuse a deploy of tag. A command over
+// several servers asks every one of them first: refused halfway through the list, the deploy would
+// leave the app on two versions. Each server asks again when its turn comes.
+func CheckDeploy(ctx context.Context, r remote.Runner, cfg *config.Config, tag string, o Options) error {
+	tag, err := PinnedTag(cfg, tag)
+	if err != nil {
+		return err
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	return preflight(ctx, r, cfg, ContainerName(cfg.App, tag, o.stamp()), false)
+}
+
+// preflight asks, changing nothing, the refusals of put that can be known before the pull: checkFirst,
+// a server still on kamal-proxy, and the preliminary memory check with the copies that would be
+// stopped. put asks them itself, the memory under the server's admission lock.
+func preflight(ctx context.Context, r remote.Runner, cfg *config.Config, name string, voted bool) error {
+	if err := checkFirst(ctx, r, cfg, name); err != nil {
+		return err
+	}
+	// A server still on kamal-proxy refuses whenever routes are involved — those of cfg, or of the
+	// copies it would replace.
+	old, err := containers(ctx, r, cfg.App)
+	if err != nil {
+		return err
+	}
+	if len(cfg.Ports) > 0 || !allRouteless(old) {
+		state, kind, err := proxy.State(ctx, r)
+		if err != nil {
+			return err
+		}
+		if state != "" && kind != proxy.Kind {
+			return proxy.NotCaddy()
+		}
+	}
+	if cfg.Memory == "" {
+		return nil
+	}
+	_, live, err := replacing(ctx, r, cfg, voted, old)
+	if err != nil {
+		return err
+	}
+	return checkMemory(ctx, r, io.Discard, cfg, live)
 }
 
 // replaceOverlap starts the new copy beside the old one, waits for it to answer every port's health
@@ -969,7 +1028,7 @@ func pull(ctx context.Context, r remote.Runner, log io.Writer, ref string, enabl
 			return err
 		}
 		if try == pullTries {
-			return fmt.Errorf("%w\nthe pull failed on the network %d times, %s apart: the registry or this server's link to it", err, pullTries, pullPause)
+			return fmt.Errorf("%w\nthe pull failed on the network %d times, %s apart: the registry, this server's link to it, or boks's ssh to this server", err, pullTries, pullPause)
 		}
 		// The error may come over several lines (the login's ends in what was not changed): one line
 		// in the log says it, and the retry after it.
@@ -1009,7 +1068,7 @@ func pullOnce(ctx context.Context, r remote.Runner, log io.Writer, ref string, l
 // token turned down, the image not there and a registry name that does not resolve (no such host: a
 // typo, nothing to wait for) are answers, and trying again changes none. A reset or cut connection may
 // be boks's own ssh to the server rather than the registry; trying that again is as safe, so the words
-// do not tell the two apart and the refusal names both. The list is wide on purpose (boks#153): a try
+// do not tell them apart and the refusal names each. The list is wide on purpose (boks#153): a try
 // more is bounded and harmless, a failure not caught is a deploy started again by hand.
 func registryDown(err error) bool {
 	if refusedToken(err) {

@@ -68,7 +68,7 @@ func TestPullTriesAgainWhenTheRegistryDoesNotAnswer(t *testing.T) {
 func TestPullRefusesWhatTryingAgainWouldNotChange(t *testing.T) {
 	f, pulls := pullsUntil(9, handshake)
 	err := pull(context.Background(), f, io.Discard, "ghcr.io/x/y:v2", true, nil)
-	if err == nil || *pulls != pullTries || !strings.Contains(err.Error(), "failed on the network 3 times") || !strings.Contains(err.Error(), "TLS handshake timeout") {
+	if err == nil || *pulls != pullTries || !strings.Contains(err.Error(), "failed on the network 3 times") || !strings.Contains(err.Error(), "boks's ssh to this server") || !strings.Contains(err.Error(), "TLS handshake timeout") {
 		t.Errorf("%d pulls: %v", *pulls, err)
 	}
 	for _, msg := range []string{

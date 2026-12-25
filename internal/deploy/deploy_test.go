@@ -2368,3 +2368,37 @@ func TestPinnedTag(t *testing.T) {
 		t.Errorf("the pull is not of the pinned digest: %v", f.calls)
 	}
 }
+
+// CheckDeploy refuses what the deploy would, under the name the deploy's stamp gives, and only reads.
+func TestCheckDeployRefusesAsTheDeployWould(t *testing.T) {
+	for name, c := range map[string]struct {
+		cfg, tag, want string
+		set            func(*fake)
+	}{
+		"the new container's own name": {onePort, "v2", "answers to " + newCopy, func(f *fake) { f.out[boxes] = boxLine("x", "other", "abc", `["`+newCopy+`"]`) }},
+		"kamal-proxy":                  {onePort, "v2", "boks proxy migrate", func(f *fake) { f.out[proxyState] = "running\t" }},
+		"memory":                       {onePort + "memory: 1g\n", "v2", "preliminary memory check", func(f *fake) { f.server(700, nil) }},
+		"cron":                         {onePort + "schedules: [{name: j, cron: '0 3 * * *', command: 'true'}]\n", "v2", "no crontab", func(f *fake) { f.out["sh -c command -v crontab"] = "no" }},
+		"another digest than the pin": {strings.Replace(onePort, "image: ghcr.io/x/y", "image: ghcr.io/x/y@sha256:"+strings.Repeat("a", 64), 1),
+			"v2@sha256:" + strings.Repeat("b", 64), "boks.yml pins", func(*fake) {}},
+	} {
+		f := routedFake(t)
+		c.set(f)
+		cfg := parse(t, c.cfg)
+		if err := CheckDeploy(context.Background(), f, cfg, c.tag, fixed); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: want %q, got %v", name, c.want, err)
+		}
+		if f.has("mkdir") || f.has("ln -sn") || f.has("docker pull") || f.has("docker run") || f.has("docker stop") || len(f.appends)+len(f.uploads) != 0 {
+			t.Errorf("%s: a check changes nothing: %v", name, f.calls)
+		}
+		if err := Run(context.Background(), f, io.Discard, cfg, c.tag, fixed); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: the deploy must refuse the same: %v", name, err)
+		}
+	}
+	// The copy that stop-first stops gives its memory back in the check as in the deploy.
+	f := stopFirstFake(t)
+	f.server(700, map[string][2]int{"demo-v1-1": {1024, 800}})
+	if err := CheckDeploy(context.Background(), f, parse(t, stopFirst+"memory: 1g\n"), "v2", fixed); err != nil {
+		t.Errorf("the old copy's memory comes free: %v", err)
+	}
+}
