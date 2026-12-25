@@ -340,8 +340,8 @@ func TestYandexResolverDownSpares(t *testing.T) {
 		sig.yandex = newYandexStore(c.dns())
 		r := robot.request(sig, "GET", "/api/auctions/heydealer/cars")
 		r.Header.Set("Accept-Encoding", scraperAE)
-		if w := serve(t, sig, r); w.Code != code(200) || sig.bans.banned(sig.Name, netip.MustParseAddr(ip), now) == c.spare {
-			t.Errorf("%s, a signature: %d, banned %v", c.name, w.Code, sig.bans.banned(sig.Name, netip.MustParseAddr(ip), now))
+		if w := serve(t, sig, r); w.Code != code(200) || sig.bans.banned(sig.Name, netip.MustParseAddr(ip), yandexBotUA, now) == c.spare {
+			t.Errorf("%s, a signature: %d, banned %v", c.name, w.Code, sig.bans.banned(sig.Name, netip.MustParseAddr(ip), yandexBotUA, now))
 		}
 
 		pf := pageFirsting(t, &now, "enforce")

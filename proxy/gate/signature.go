@@ -10,17 +10,22 @@ package gate
 // group's hosts — pages, the token's issue and the exemptions too, as a scraper takes what it can.
 //
 // In log a match goes into the access log as gate_signature and nothing else changes; in enforce the
-// request is refused, and with signature_ban so is its address: every request of the group from it for
-// that long, gate_reason signature_ban. An enforced signature that matches is the verdict whatever
+// request is refused, and with signature_ban so is its client — its address together with its User-Agent —
+// on every request of the group for that long, gate_reason signature_ban. Not the address alone: homes and
+// offices share one, and a bot behind it closed the site to its neighbours for a day (kopandante/todo#505).
+// Nor the address with the signature: a request that matches again is refused without a ban, and the bot's
+// other requests, whose headers are clean, would pass. So a bot that changes its User-Agent leaves its ban,
+// not the signature; and a neighbour whose User-Agent is the bot's to the letter shares its ban. An enforced signature that matches is the verdict whatever
 // signature in log matches too. The bans are asked while the group has signature_ban and one signature
 // at least in enforce: a reload that moves them all to log or off, or drops signature_ban, lifts the
 // bans, and one that brings both back brings back those not yet over. A ban does not know the signature
-// that made it, so a wrong pattern corrected in enforce keeps the addresses it banned: lift them first.
-// The addresses are kept by the process — every deploy on the server reloads the proxy, which keeps
+// that made it, so a wrong pattern corrected in enforce keeps the clients it banned: lift them first.
+// The bans are kept by the process — every deploy on the server reloads the proxy, which keeps
 // them — and lost on its restart. Google's and Yandex's crawlers, the checks' exempt_ranges and a
 // partner's read with a valid Bearer are never matched nor banned.
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -68,9 +73,12 @@ const (
 	// request's own refusal, one longer than a week outlives the address a home line is given.
 	minSignatureBan = time.Minute
 	maxSignatureBan = 7 * 24 * time.Hour
-	// maxBanned bounds the addresses banned at once over every group: a day of the scraper is about
-	// 1 500 of them, and an entry is under a hundred bytes.
+	// maxBanned bounds the clients banned at once over every group: a day of the scraper is about
+	// 1 500 addresses, and an entry is a few hundred bytes at most.
 	maxBanned = 200_000
+	// maxAddrBanned bounds those of one address in a group: a script that makes up a User-Agent per request
+	// would otherwise fill the store alone, and no other bot would be banned. Past it a match is refused still.
+	maxAddrBanned = 64
 )
 
 var signatureName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -195,7 +203,7 @@ func (h *Handler) validateSignatures() error {
 	return nil
 }
 
-// signed is the signatures' verdict on r from ip, and whether they have one: a banned address, and a
+// signed is the signatures' verdict on r from ip, and whether they have one: a banned client, and a
 // request an enforced signature matches, are refused; a match in log is written and passed on to the
 // rest of the gate. The signature written is the one that decides: the first enforced one that matches,
 // the first in log when none does. A ban is asked only with signature_ban and a signature in enforce.
@@ -208,7 +216,7 @@ func (h *Handler) signed(r *http.Request, p, ip string) (decision, bool) {
 		return decision{}, false
 	}
 	now, noBan := h.now(), h.noBan(a)
-	if h.SignatureBan != 0 && !noBan && h.enforces() && h.banStore().banned(h.Name, a, now) {
+	if h.SignatureBan != 0 && !noBan && h.enforces() && h.banStore().banned(h.Name, a, r.UserAgent(), now) {
 		return deny("signature_ban", forbidden), true
 	}
 	s := h.matching(r, p, a)
@@ -220,7 +228,7 @@ func (h *Handler) signed(r *http.Request, p, ip string) (decision, bool) {
 		return decision{}, false
 	}
 	if !noBan {
-		h.banAddr(r, a, s, now)
+		h.banClient(r, a, s, now)
 	}
 	return deny("signature", forbidden), true
 }
@@ -262,20 +270,21 @@ func (h *Handler) enforces() bool {
 // signature — #151; they stay exempt of fetch_meta and alpn alone), Yandex's robots, and a partner's read
 // with a valid Bearer from wherever it comes. The partner's server sends what its HTTP library sends — the
 // very shapes a signature is written against — and a match would refuse a read the owner sold and ban the
-// partner's address with it; its ban, the read too.
+// partner's server with it; its ban, the read too.
 func (h *Handler) spared(r *http.Request, a netip.Addr) bool {
 	return inRanges(h.checksExempt, a) || isGoogleCrawler(a) || h.yandexRobot(r, a) || h.keyed(r)
 }
 
-// banAddr bans a for the group's signature_ban, when it has one, and writes the ban's start.
-func (h *Handler) banAddr(r *http.Request, a netip.Addr, s *Signature, now time.Time) {
+// banClient bans r's client — a with r's User-Agent — for the group's signature_ban, when it has one, and
+// writes the ban's start.
+func (h *Handler) banClient(r *http.Request, a netip.Addr, s *Signature, now time.Time) {
 	if h.SignatureBan == 0 {
 		return
 	}
 	until := now.Add(time.Duration(h.SignatureBan))
-	if !h.banStore().ban(h.Name, a, until, now) {
-		h.logger.Error("too many addresses banned by signature; this one is refused without a ban",
-			zap.String("group", h.Name), zap.Int("max", maxBanned))
+	if !h.banStore().ban(h.Name, a, r.UserAgent(), until, now) {
+		h.logger.Error("too many clients banned by signature; this one is refused without a ban",
+			zap.String("group", h.Name), zap.String("ip", a.String()), zap.Int("max", maxBanned), zap.Int("max_per_address", maxAddrBanned))
 		return
 	}
 	h.logger.Info("address banned by signature", zap.String("group", h.Name), zap.String("signature", s.Name),
@@ -299,7 +308,7 @@ func sample(ua string) string {
 }
 
 // sharedBans are the bans of every handler the process provisions: a reload's handler of a group finds
-// the addresses the one it replaced banned.
+// the clients the one it replaced banned.
 var sharedBans = newBanStore()
 
 type banKey struct {
@@ -307,43 +316,77 @@ type banKey struct {
 	addr  netip.Addr
 }
 
-// banStore is the addresses banned by signature, by group, with the ban's end.
+// agent is a User-Agent as the store keeps it: its SHA-256, as a client writes one of any length.
+type agent [sha256.Size]byte
+
+// banStore is the clients banned by signature — an address of a group, and its User-Agents — with each
+// ban's end.
 type banStore struct {
 	mu    sync.Mutex
-	until map[banKey]time.Time
+	until map[banKey]map[agent]time.Time
+	size  int // the bans of every address
 	max   int
 }
 
-func newBanStore() *banStore { return &banStore{until: map[banKey]time.Time{}, max: maxBanned} }
+func newBanStore() *banStore {
+	return &banStore{until: map[banKey]map[agent]time.Time{}, max: maxBanned}
+}
 
-// banned says whether a is banned in group at now.
-func (s *banStore) banned(group string, a netip.Addr, now time.Time) bool {
+// banned says whether the client of a with User-Agent ua is banned in group at now.
+func (s *banStore) banned(group string, a netip.Addr, ua string, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	t, ok := s.until[banKey{group, a}]
+	uas := s.until[banKey{group, a}]
+	if len(uas) == 0 {
+		return false
+	}
+	t, ok := uas[sha256.Sum256([]byte(ua))]
 	return ok && now.Before(t)
 }
 
-// ban bans a in group until then, and says whether it could: when the store is full of bans not yet
-// over, the address is not kept.
-func (s *banStore) ban(group string, a netip.Addr, until, now time.Time) bool {
+// ban bans the client of a with User-Agent ua in group until then, and says whether it could: when the
+// store, or the address's share of it, is full of bans not yet over, the client is not kept.
+func (s *banStore) ban(group string, a netip.Addr, ua string, until, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.until) >= s.max {
+	k, g := banKey{group, a}, agent(sha256.Sum256([]byte(ua)))
+	if _, ok := s.until[k][g]; ok {
+		s.until[k][g] = until
+		return true
+	}
+	if len(s.until[k]) >= maxAddrBanned {
+		s.sweepAddr(k, now)
+	}
+	if s.size >= s.max {
 		s.sweep(now)
 	}
-	if len(s.until) >= s.max {
+	if len(s.until[k]) >= maxAddrBanned || s.size >= s.max {
 		return false
 	}
-	s.until[banKey{group, a}] = until
+	if s.until[k] == nil {
+		s.until[k] = map[agent]time.Time{}
+	}
+	s.until[k][g] = until
+	s.size++
 	return true
 }
 
 // sweep removes the bans that are over.
 func (s *banStore) sweep(now time.Time) {
-	for k, t := range s.until {
+	for k := range s.until {
+		s.sweepAddr(k, now)
+	}
+}
+
+// sweepAddr removes the bans of k that are over.
+func (s *banStore) sweepAddr(k banKey, now time.Time) {
+	for g, t := range s.until[k] {
 		if !now.Before(t) {
-			delete(s.until, k)
+			delete(s.until[k], g)
+			s.size--
 		}
+	}
+	if len(s.until[k]) == 0 {
+		delete(s.until, k)
 	}
 }

@@ -34,7 +34,7 @@ func TestGoogleSpecialCrawlers(t *testing.T) {
 		r := client{ua: c.ua, ip: c.ip}.request(h, "GET", "/ru/heydealer/cars/et4dnXD2")
 		r.Header.Set("Accept-Encoding", "gzip, deflate, br")
 		w := serve(t, h, r)
-		banned := h.bans.banned(h.Name, netip.MustParseAddr(c.ip), now)
+		banned := h.bans.banned(h.Name, netip.MustParseAddr(c.ip), c.ua, now)
 		if w.Code != c.want || banned != (c.want == 403) {
 			t.Errorf("%s: %d, banned %v, want %d", c.name, w.Code, banned, c.want)
 		}

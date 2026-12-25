@@ -22,7 +22,7 @@ Base: afbf32b | Branch: feat/gate-signatures | Задача: kopandante/todo#419
 пин флота): `signatures: [{name, mode, headers: [{name, pattern}]}]`, `signature_ban`. Сигнатура
 спрашивается у любого запроса хостов группы до токена; enforce — 403 и бан адреса на `signature_ban`
 во всей группе (страницы тоже). Баны — в памяти пакета, переживают reload. Google/Яндекс и
-`checks.exempt_ranges` — мимо.
+`checks.exempt_ranges` — мимо. С образа gate20 бан — на паре «адрес + User-Agent», не на адресе (kopandante/todo#505).
 
 ## Validation Commands
 - `go build ./... && go vet ./... && go test ./...` в корне
