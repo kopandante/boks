@@ -37,6 +37,11 @@ type Config struct {
 	Probe []string `yaml:"probe"`
 	// Mounts are the paths of the host a job may see, read-only.
 	Mounts []string `yaml:"mounts"`
+	// Slots is how much weight of jobs is up at once on the machine; what does not fit waits. 0 is no limit.
+	Slots int `yaml:"slots"`
+	// Express are the events whose jobs do not wait for a place. Only events whose workflow GitHub takes from the
+	// default branch: under any other a pull request would let its own heavy job past the queue.
+	Express []string `yaml:"express"`
 	// Networks are the docker networks a job may join: the ones the guard of Probe watches.
 	Networks []string        `yaml:"networks"`
 	Images   []Image         `yaml:"images"`
@@ -61,6 +66,10 @@ type Role struct {
 	Env   map[string]string `yaml:"env"`
 	// Max is how many containers of one set are up at once; 1 when absent.
 	Max int `yaml:"max"`
+	// Weight is how many of the machine's slots a job takes with its sidecars; 0 when absent, it does not wait.
+	Weight int `yaml:"weight"`
+	// First puts the jobs of this role before the others in the queue.
+	First bool `yaml:"first"`
 	// Volumes are created for the job and removed with it: the suffix of the name -> options of docker volume create.
 	Volumes map[string][]string `yaml:"volumes"`
 	// Sidecars start before the job, in order, and are removed with it. A job whose sidecar dies is stopped.
@@ -119,12 +128,23 @@ func (c *Config) validate() error {
 	if len(c.Probe) == 0 {
 		bad("probe: required, a job must not start without the network guard")
 	}
+	if c.Slots < 0 {
+		bad("slots: negative")
+	}
+	for _, e := range c.Express {
+		if e != "issue_comment" && e != "pull_request_target" {
+			bad("express: %q runs code that is not on the default branch, or is not known to", e)
+		}
+	}
 	for name, r := range c.Roles {
 		if !image(r.Image) {
 			bad("roles.%s: image %q", name, r.Image)
 		}
 		if r.Max < 0 {
 			bad("roles.%s: max is negative", name)
+		}
+		if r.Weight < 0 {
+			bad("roles.%s: weight is negative", name)
 		}
 		if err := c.checkRun(r.Run); err != nil {
 			bad("roles.%s: %w", name, err)

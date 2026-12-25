@@ -37,9 +37,10 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	}
 	build()
 
+	g := &gate{slots: c.Slots}
 	workers := map[string]*worker{}
 	for _, s := range c.Sets {
-		workers[s.String()] = &worker{set: s, role: c.Roles[s.Role], machine: c.Machine, probe: c.Probe, docker: d,
+		workers[s.String()] = &worker{set: s, role: c.Roles[s.Role], machine: c.Machine, probe: c.Probe, docker: d, gate: g, express: c.Express,
 			log: log.With("set", s.String()), poll: 3 * time.Second, runners: map[string]*runner{}}
 	}
 	ask, cancel := context.WithTimeout(ctx, time.Minute)
@@ -53,7 +54,7 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 		w := workers[set]
 		if w == nil {
 			repo, label, _ := strings.Cut(set, "/")
-			w = &worker{set: Set{Repo: repo, Label: label}, docker: d, log: log.With("set", set), poll: 3 * time.Second, runners: map[string]*runner{}}
+			w = &worker{set: Set{Repo: repo, Label: label}, docker: d, gate: g, log: log.With("set", set), poll: 3 * time.Second, runners: map[string]*runner{}}
 			if w.hub, err = newScaleSet(c, w.set, strings.TrimSpace(string(appID)), string(key), slog.New(slog.DiscardHandler)); err != nil {
 				return err
 			}

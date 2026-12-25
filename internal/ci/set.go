@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,6 +38,8 @@ type worker struct {
 	machine string
 	probe   []string
 	docker  docker
+	gate    *gate
+	express []string
 	log     *slog.Logger
 	poll    time.Duration
 
@@ -44,7 +47,9 @@ type worker struct {
 	hub     hub
 	runners map[string]*runner
 	desired int
-	wg      sync.WaitGroup
+	// hurry are the express jobs that came and have not started yet, by request, and when they came.
+	hurry map[int64]time.Time
+	wg    sync.WaitGroup
 }
 
 type runner struct {
@@ -52,12 +57,17 @@ type runner struct {
 	since time.Time
 	up    bool
 	busy  bool
+	// ticket is its place in the queue of the machine.
+	ticket *ticket
 	// done is when GitHub reported the end of its job or forgot it. It takes no other job, and its container is on
 	// its way out, but holds its place under the limit until it is gone: some roles share a volume between jobs.
 	done time.Time
 }
 
 func (w *worker) max() int { return max(w.role.Max, 1) }
+
+// hurryFor is how long an express job may take to start before its message is held to be lost.
+const hurryFor = 10 * time.Minute
 
 // decide compares what GitHub asks for with what is up: how many runners to start and which to try to take away.
 func decide(desired, limit int, runners map[string]*runner, now time.Time) (start int, spare []string) {
@@ -91,9 +101,20 @@ func (w *worker) scale(ctx context.Context, session listener.Client, m *scaleset
 			for _, j := range m.JobAvailableMessages {
 				ids = append(ids, j.RunnerRequestID)
 			}
-			if _, err := session.AcquireJobs(ctx, ids); err != nil {
+			got, err := session.AcquireJobs(ctx, ids)
+			if err != nil {
 				return fmt.Errorf("acquire jobs: %w", err)
 			}
+			w.mu.Lock()
+			if w.hurry == nil {
+				w.hurry = map[int64]time.Time{}
+			}
+			for _, j := range m.JobAvailableMessages {
+				if slices.Contains(w.express, j.EventName) && slices.Contains(got, j.RunnerRequestID) {
+					w.hurry[j.RunnerRequestID] = time.Now()
+				}
+			}
+			w.mu.Unlock()
 		}
 		w.note(m)
 	}
@@ -107,13 +128,21 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 	for _, j := range m.JobStartedMessages {
 		if r := w.runners[j.RunnerName]; r != nil {
 			r.busy = true
+			// GitHub gives a runner any job of its set, so only now is it known what the runner counts for.
+			if slices.Contains(w.express, j.EventName) {
+				w.gate.weigh(r.ticket, 0)
+			} else {
+				w.gate.weigh(r.ticket, w.role.Weight)
+			}
 		}
+		delete(w.hurry, j.RunnerRequestID)
 		w.log.Info("job started", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID)
 	}
 	for _, j := range m.JobCompletedMessages {
 		if r := w.runners[j.RunnerName]; r != nil {
 			r.done = time.Now()
 		}
+		delete(w.hurry, j.RunnerRequestID) // cancelled before it started
 		w.log.Info("job completed", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID, "result", j.Result)
 	}
 	if m.Statistics != nil {
@@ -123,20 +152,36 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 
 func (w *worker) reconcile(ctx context.Context) {
 	w.mu.Lock()
+	w.drop()
 	start, spare := decide(w.desired, w.max(), w.runners, time.Now())
 	if start > 0 || len(spare) > 0 {
 		w.log.Info("scale", "asked", w.desired, "up", len(w.runners), "start", start, "spare", len(spare))
 	}
-	names := make([]string, start)
-	for i := range names {
-		names[i] = runnerName(w.machine, w.set.Repo)
-		w.runners[names[i]] = &runner{since: time.Now()}
+	tickets := map[string]*ticket{}
+	for range start {
+		name := runnerName(w.machine, w.set.Repo)
+		tickets[name] = w.gate.enter(w.role.Weight, w.role.First)
+		w.runners[name] = &runner{since: time.Now(), ticket: tickets[name]}
 	}
+	w.pass()
 	h := w.hub
 	w.mu.Unlock()
 
-	for _, name := range names {
+	for name, t := range tickets {
 		w.wg.Go(func() {
+			asked := time.Now()
+			select {
+			case <-t.ready:
+			case <-t.gone:
+				w.log.Info("no longer asked for", "runner", name, "waited", time.Since(asked).Round(time.Second).String())
+				return
+			case <-ctx.Done():
+				if !w.gate.quit(t) {
+					w.gate.leave(t)
+				}
+				return
+			}
+			w.log.Info("launch", "runner", name, "waited", time.Since(asked).Round(time.Second).String())
 			if err := w.launch(ctx, h, name); err != nil {
 				w.log.Error("runner not started", "runner", name, "err", err)
 				w.finish(ctx, name)
@@ -162,6 +207,58 @@ func (w *worker) reconcile(ctx context.Context) {
 				w.log.Warn("spare runner's container", "runner", name, "err", err)
 			}
 			cancel()
+		}
+	}
+}
+
+// waiting are the runners still in the queue, the newest first.
+func (w *worker) waiting() (names []string) {
+	for name, r := range w.runners {
+		if w.gate.waits(r.ticket) {
+			names = append(names, name)
+		}
+	}
+	sort.Slice(names, func(i, j int) bool { return w.runners[names[i]].since.After(w.runners[names[j]].since) })
+	return names
+}
+
+// drop takes out of the queue the runners nobody asks for any more.
+func (w *worker) drop() {
+	alive := 0
+	for _, r := range w.runners {
+		if r.done.IsZero() {
+			alive++
+		}
+	}
+	for _, name := range w.waiting() {
+		// The end of another set's job may have let it in since: then it is on its way up, and decide sees to it.
+		if alive > w.desired && w.gate.quit(w.runners[name].ticket) {
+			alive--
+			delete(w.runners, name)
+		}
+	}
+}
+
+// pass lets a runner past the queue for every express job that no free runner is there for.
+func (w *worker) pass() {
+	waiting, free := w.waiting(), 0
+	for _, r := range w.runners {
+		if r.done.IsZero() && !r.busy {
+			free++
+		}
+	}
+	free -= len(waiting)
+	for id, came := range w.hurry {
+		if free == 0 && len(w.runners) >= w.max() {
+			w.hurry[id] = time.Now() // the set is full: the job had no chance to start
+		} else if time.Since(came) > hurryFor {
+			delete(w.hurry, id)
+		}
+	}
+	for _, name := range waiting {
+		if len(w.hurry) > free {
+			free++
+			w.gate.weigh(w.runners[name].ticket, 0)
 		}
 	}
 }
@@ -264,9 +361,13 @@ func (w *worker) finish(ctx context.Context, name string) {
 		}
 	}
 	w.mu.Lock()
-	told := w.runners[name] != nil && !w.runners[name].done.IsZero()
+	r := w.runners[name]
+	told := r != nil && !r.done.IsZero()
 	delete(w.runners, name)
 	w.mu.Unlock()
+	if r != nil {
+		w.gate.leave(r.ticket)
+	}
 	w.log.Info("runner gone", "runner", name)
 	// The end of its job is in w.desired already, so what is still asked for had no place until now. A runner GitHub
 	// has not reported on yet would be counted there still; its message comes and starts the next.
@@ -300,7 +401,7 @@ func (w *worker) forget(ctx context.Context, name string) {
 // adopt takes over a job an earlier dispatcher started. One whose container never started is cleared up.
 func (w *worker) adopt(ctx context.Context, name string) {
 	w.mu.Lock()
-	w.runners[name] = &runner{since: time.Now(), up: true}
+	w.runners[name] = &runner{since: time.Now(), up: true, ticket: w.gate.hold(w.role.Weight)}
 	w.mu.Unlock()
 	w.log.Info("adopted", "runner", name)
 	w.wg.Go(func() { w.watch(ctx, name) })
