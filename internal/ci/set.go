@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"os/exec"
 	"slices"
 	"sort"
@@ -102,7 +101,8 @@ func (w *worker) scale(ctx context.Context, session listener.Client, m *scaleset
 			for _, j := range m.JobAvailableMessages {
 				ids = append(ids, j.RunnerRequestID)
 			}
-			if _, err := session.AcquireJobs(ctx, ids); err != nil {
+			got, err := session.AcquireJobs(ctx, ids)
+			if err != nil {
 				return fmt.Errorf("acquire jobs: %w", err)
 			}
 			w.mu.Lock()
@@ -110,7 +110,7 @@ func (w *worker) scale(ctx context.Context, session listener.Client, m *scaleset
 				w.hurry = map[int64]time.Time{}
 			}
 			for _, j := range m.JobAvailableMessages {
-				if slices.Contains(w.express, j.EventName) {
+				if slices.Contains(w.express, j.EventName) && slices.Contains(got, j.RunnerRequestID) {
 					w.hurry[j.RunnerRequestID] = time.Now()
 				}
 			}
@@ -152,6 +152,7 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 
 func (w *worker) reconcile(ctx context.Context) {
 	w.mu.Lock()
+	w.drop()
 	start, spare := decide(w.desired, w.max(), w.runners, time.Now())
 	if start > 0 || len(spare) > 0 {
 		w.log.Info("scale", "asked", w.desired, "up", len(w.runners), "start", start, "spare", len(spare))
@@ -162,7 +163,7 @@ func (w *worker) reconcile(ctx context.Context) {
 		tickets[name] = w.gate.enter(w.role.Weight, w.role.First)
 		w.runners[name] = &runner{since: time.Now(), ticket: tickets[name]}
 	}
-	w.settle()
+	w.pass()
 	h := w.hub
 	w.mu.Unlock()
 
@@ -210,38 +211,54 @@ func (w *worker) reconcile(ctx context.Context) {
 	}
 }
 
-// settle fits the runners that still wait to what is asked for: some are not needed any more, and an express job that
-// no free runner is there for takes one out of the queue.
-func (w *worker) settle() {
-	alive, free := 0, 0
-	var waiting []string
+// waiting are the runners still in the queue, the newest first.
+func (w *worker) waiting() (names []string) {
 	for name, r := range w.runners {
-		if !r.done.IsZero() {
-			continue
-		}
-		alive++
 		if w.gate.waits(r.ticket) {
-			waiting = append(waiting, name)
-		} else if !r.busy {
+			names = append(names, name)
+		}
+	}
+	sort.Slice(names, func(i, j int) bool { return w.runners[names[i]].since.After(w.runners[names[j]].since) })
+	return names
+}
+
+// drop takes out of the queue the runners nobody asks for any more.
+func (w *worker) drop() {
+	alive := 0
+	for _, r := range w.runners {
+		if r.done.IsZero() {
+			alive++
+		}
+	}
+	for _, name := range w.waiting() {
+		// The end of another set's job may have let it in since: then it is on its way up, and decide sees to it.
+		if alive > w.desired && w.gate.quit(w.runners[name].ticket) {
+			alive--
+			delete(w.runners, name)
+		}
+	}
+}
+
+// pass lets a runner past the queue for every express job that no free runner is there for.
+func (w *worker) pass() {
+	waiting, free := w.waiting(), 0
+	for _, r := range w.runners {
+		if r.done.IsZero() && !r.busy {
 			free++
 		}
 	}
-	// A missed message must not let every later job past the queue.
-	maps.DeleteFunc(w.hurry, func(_ int64, came time.Time) bool { return time.Since(came) > hurryFor })
-	// The longest waiting last: the newest are the ones to go.
-	sort.Slice(waiting, func(i, j int) bool { return w.runners[waiting[i]].since.After(w.runners[waiting[j]].since) })
+	free -= len(waiting)
+	for id, came := range w.hurry {
+		if free == 0 && len(w.runners) >= w.max() {
+			w.hurry[id] = time.Now() // the set is full: the job had no chance to start
+		} else if time.Since(came) > hurryFor {
+			delete(w.hurry, id)
+		}
+	}
 	for _, name := range waiting {
-		t := w.runners[name].ticket
-		switch {
-		case alive > w.desired:
-			// The end of another set's job may have let it in since: then it is on its way up, and decide sees to it.
-			if w.gate.quit(t) {
-				alive--
-				delete(w.runners, name)
-			}
-		case len(w.hurry) > free:
+		if len(w.hurry) > free {
 			free++
-			w.gate.weigh(t, 0)
+			w.gate.weigh(w.runners[name].ticket, 0)
 		}
 	}
 }

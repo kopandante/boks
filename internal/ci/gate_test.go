@@ -66,9 +66,17 @@ func TestGateGivesUpAndHoldsOver(t *testing.T) {
 }
 
 // taker is a session that gets every job it asks for.
-type taker struct{ listener.Client }
+type taker struct {
+	listener.Client
+	only int64 // 0 is all
+}
 
-func (taker) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) { return ids, nil }
+func (s taker) AcquireJobs(_ context.Context, ids []int64) ([]int64, error) {
+	if s.only != 0 {
+		return []int64{s.only}, nil
+	}
+	return ids, nil
+}
 
 // up is how many of the sets' job containers run.
 func (h *host) up() (n int) {
@@ -241,4 +249,58 @@ func TestQueueConfig(t *testing.T) {
 	if slices.Contains(strings.Split(err, " "), `"issue_comment"`) {
 		t.Error("issue_comment refused")
 	}
+}
+
+func TestOneTooManyTakesOneAway(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHost()
+		w, _ := newWorker(h, Role{Image: "job", Weight: 1, Max: 2})
+		w.gate = &gate{slots: 1}
+		w.scale(t.Context(), nil, stats(2)) // one up and idle, one in the queue
+		time.Sleep(2 * spareAfter)
+		w.scale(t.Context(), nil, stats(1))
+		synctest.Wait()
+		if len(w.names()) != 1 || h.up() != 1 {
+			t.Errorf("left %v, up %d", w.names(), h.up())
+		}
+		w.note(stats(0))
+		h.endAll()
+		w.wg.Wait()
+	})
+}
+
+func TestExpressIsRememberedWhileTheSetIsFull(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHost()
+		w, _ := newWorker(h, Role{Image: "job", Weight: 1})
+		w.gate, w.express = &gate{slots: 1}, []string{"issue_comment"}
+		w.scale(t.Context(), nil, stats(1))
+		synctest.Wait()
+		long := w.names()[0]
+		w.mark(long, func(r *runner) { r.busy = true })
+		offer := stats(2)
+		for _, id := range []int64{7, 8} { // GitHub gives 7 alone
+			offer.JobAvailableMessages = append(offer.JobAvailableMessages, &scaleset.JobAvailable{JobMessageBase: scaleset.JobMessageBase{RunnerRequestID: id, EventName: "issue_comment"}})
+		}
+		w.scale(t.Context(), taker{only: 7}, offer)
+		for range 6 {
+			time.Sleep(5 * time.Minute)
+			w.scale(t.Context(), nil, nil)
+		}
+		if len(w.hurry) != 1 {
+			t.Fatalf("hurry %v", w.hurry)
+		}
+		other := w.gate.hold(1) // the machine is full when the long job ends
+		h.set(long, "exited")
+		time.Sleep(5 * time.Second)
+		w.scale(t.Context(), nil, stats(1))
+		synctest.Wait()
+		if h.up() != 1 {
+			t.Errorf("up %d", h.up())
+		}
+		w.note(stats(0))
+		h.endAll()
+		w.wg.Wait()
+		w.gate.leave(other)
+	})
 }
