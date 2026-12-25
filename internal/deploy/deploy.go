@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kopandante/boks/internal/cert"
@@ -104,11 +105,11 @@ func Run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	}
 	return put(ctx, r, log, cfg, launch{
 		action: "deploy", again: "boks deploy " + tag, tag: tag, ref: cfg.Image + ":" + tag, pull: true, seen: seen,
-		start: func(ctx context.Context, name string, named bool) error {
-			return start(ctx, r, log, cfg, name, tag, named, o.Env, o.Files)
+		start: func(ctx context.Context, name, image string, named bool) error {
+			return start(ctx, r, log, cfg, name, tag, image, named, o.Env, o.Files)
 		},
-		record: func(ctx context.Context, name string, op operation) error {
-			return record(ctx, r, log, cfg, name, tag, op, o.Env, fileRecords(o.Files), o.Now())
+		record: func(ctx context.Context, name, image string, op operation) error {
+			return record(ctx, r, log, cfg, name, tag, digestOf(image), op, o.Env, fileRecords(o.Files), o.Now())
 		},
 	}, o)
 }
@@ -123,16 +124,16 @@ type launch struct {
 	// a plain `boks rollback` run again after `current` moved would go one release further back.
 	again string
 	tag   string // the version label, and part of the container's name
-	ref   string // the image docker runs
+	ref   string // the image asked for; what runs is what it meant once it was on the server (pinned)
 	pull  bool
 	seen  string // what served when the operation began (idle)
 	// stopFirst is a vote for stop-first from outside the release being put in place: today's
 	// config, for a rollback to a release that recorded overlap.
 	stopFirst bool
-	// start runs the container, named with the app's aliases from its start or without them. record writes down that it is now the release serving and closes
+	// start runs the container from image, named with the app's aliases from its start or without them. record writes down that it is now the release serving and closes
 	// the journal entry; the previous containers are retired only once it succeeds.
-	start  func(ctx context.Context, name string, named bool) error
-	record func(ctx context.Context, name string, op operation) error
+	start  func(ctx context.Context, name, image string, named bool) error
+	record func(ctx context.Context, name, image string, op operation) error
 	// id is the release that serves once recorded, whose rollback chain keep counts back from: the
 	// release being restored for a rollback; empty for a deploy, whose release is the new copy's name.
 	id string
@@ -162,7 +163,21 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	// It comes before the app's lock too. Whoever holds the lock may change the app's copies, and the cleanup
 	// of a run cut before this one waits for it to bring the old copy back (bringBackRule): held over a pull,
 	// which changes none, it would keep the app down for as long as the image takes (boks#243).
-	if err := pull(ctx, r, log, l.ref, l.pull || missing(ctx, r, l.ref), o.Login); err != nil {
+	//
+	// Without the lock the image is this run's in two other ways: no deploy prunes the images of a repository
+	// while one is claimed, and past this line the run knows its image by an identity no one can move.
+	claim, err := release.ClaimImage(ctx, r, cfg.Image, name)
+	if err != nil {
+		return fmt.Errorf("%w\nnothing of the app was changed", err)
+	}
+	unclaim := sync.OnceFunc(func() {
+		if err := release.UnclaimImage(context.WithoutCancel(ctx), r, claim); err != nil {
+			fmt.Fprintf(log, "warning: the images of %s are not pruned for a day: %v\n", cfg.Image, err)
+		}
+	})
+	defer unclaim()
+	image, err := pinned(ctx, r, log, l, o.Login)
+	if err != nil {
 		return err
 	}
 	locked := lock(ctx, r, log, cfg.App)
@@ -172,10 +187,9 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	// A deploy brings its image to the server, and the image is this app's to remove once no release
 	// names it — also when the deploy goes no further than the pull, or its copy never comes up.
 	// With its digest: a moving tag pulled again leaves the image untagged, and only the digest still
-	// names it then. A digest that cannot be read leaves the tag to go by.
+	// names it then.
 	if l.pull {
-		img := release.Image{Image: cfg.Image, Tag: l.tag}
-		img.Digest, _ = digestOf(ctx, r, cfg.Image, l.tag)
+		img := release.Image{Image: cfg.Image, Tag: l.tag, Digest: digestOf(image)}
 		if err := release.AddImage(ctx, r, cfg.App, img); err != nil {
 			fmt.Fprintf(log, "warning: could not write down the image pulled: %v\n", err)
 		}
@@ -194,7 +208,7 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	// Whether the container will have a health check is known before anything is touched: from the
 	// config, or else from the image. A deploy that is bound to be refused must not first take the
 	// running copy down.
-	if !routed && cfg.Healthcheck == nil && declaresNoHealthcheck(ctx, r, l.ref) {
+	if !routed && cfg.Healthcheck == nil && declaresNoHealthcheck(ctx, r, image) {
 		return noHealthcheck(cfg)
 	}
 	if routed {
@@ -296,9 +310,9 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 		return err
 	}
 	if stopFirst {
-		err = replaceStopFirst(ctx, r, log, cfg, l, o, op, adm, name, live, was)
+		err = replaceStopFirst(ctx, r, log, cfg, l, o, op, adm, name, image, live, was)
 	} else {
-		err = replaceOverlap(ctx, r, log, cfg, l, o, op, adm, name, was, old)
+		err = replaceOverlap(ctx, r, log, cfg, l, o, op, adm, name, image, was, old)
 	}
 	if err != nil {
 		return err
@@ -315,9 +329,11 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 			return keptOld(err, l.again, old)
 		}
 	}
-	if err := l.record(commit, name, op); err != nil {
+	if err := l.record(commit, name, image, op); err != nil {
 		return unrecorded(err, l.again, name, old)
 	}
+	// The snapshot names the image from here on, and keeps it.
+	unclaim()
 	// Cron follows the release that now serves, the one just recorded. A failure is the deploy's in the end,
 	// once the copies that no longer serve are gone: the release is there without its jobs, or with those of
 	// the one before.
@@ -438,12 +454,12 @@ func preflight(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 // the copy is gone again): from then on the memory check of the next deploy counts its limit, and
 // the proxy's networks are settled. The switch takes it again, since the config is every app's.
 func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options,
-	op operation, adm *admission, name string, was []proxy.Route, previous []container) error {
+	op operation, adm *admission, name, image string, was []proxy.Route, previous []container) error {
 	// Beside a running copy the new one starts without the app's name. With none, as on the first deploy or
 	// over one that crashed, it has the name at once: there is no other for the name to lead to, and its
 	// health check may ask it by that name.
 	alone := !slices.ContainsFunc(previous, container.up)
-	err := l.start(ctx, name, alone)
+	err := l.start(ctx, name, image, alone)
 	if err == nil {
 		// The proxy joins before it is asked to probe the new copy, under the admission lock, like
 		// every change to the proxy's networks.
@@ -491,7 +507,7 @@ func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 // The server's admission is held until the app is settled one way or the other, because until then
 // its memory is in flux: the old copies' share is free, the new copy's is not yet taken.
 func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options,
-	op operation, adm *admission, name string, live []string, was []proxy.Route) error {
+	op operation, adm *admission, name, image string, live []string, was []proxy.Route) error {
 	defer adm.release(ctx)
 	// Cleanup runs to the end even when the run is cancelled: a half-done revival is how two copies,
 	// or none, end up running.
@@ -513,7 +529,7 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	touched := false
 	// With the app's name at once: no other copy has it, and taking the copy off its network later would
 	// cut the clients of its published ports and keep the name away for longer (boks#89).
-	err = l.start(ctx, name, true)
+	err = l.start(ctx, name, image, true)
 	if err == nil && routed {
 		// Before the probe: the proxy reaches the new copy only over the app's network.
 		err = joinProxy(ctx, r, log, cfg)
@@ -1050,12 +1066,8 @@ func finish(ctx context.Context, r remote.Runner, log io.Writer, app, op, result
 // The order is deliberate: the snapshot exists before anything claims to be current, and the
 // journal closes last, so an interruption always leaves more evidence rather than less. Any of the
 // three failing is an error, because the caller retires the previous containers only after it.
-func record(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag string, op operation, env []byte,
+func record(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag, digest string, op operation, env []byte,
 	files []release.File, now time.Time) error {
-	digest, err := digestOf(ctx, r, cfg.Image, tag)
-	if err != nil {
-		return err
-	}
 	snapshot := release.Snapshot{
 		ID: name, App: cfg.App, Image: cfg.Image, Tag: tag, Digest: digest,
 		Ports: cfg.Ports, Volumes: cfg.Volumes, TLS: &cfg.TLS, Networks: cfg.Networks(), Uses: cfg.Uses,
@@ -1112,37 +1124,6 @@ func serving(ctx context.Context, r remote.Runner, app, id, container, op string
 	return nil
 }
 
-// digestOf pins what was actually pulled: a tag can be overwritten, a digest cannot, so a rollback
-// aiming at this snapshot gets the same image rather than whatever the tag means by then.
-// An image that came from no registry has no digest, which is an answer; a failed inspect is not,
-// and fails the recording rather than leave a snapshot that silently lost its image identity.
-func digestOf(ctx context.Context, r remote.Runner, image, tag string) (string, error) {
-	out, err := r.Run(ctx, "docker", "inspect", "--type", "image", "--format", "{{json .RepoDigests}}", image+":"+tag)
-	if err != nil {
-		return "", fmt.Errorf("read the digest of %s:%s: %w", image, tag, err)
-	}
-	var refs []string
-	if err := json.Unmarshal([]byte(out), &refs); err != nil {
-		return "", fmt.Errorf("read the digest of %s:%s: %w", image, tag, err)
-	}
-	// An image pulled under several names has a digest per repository; this app's is the one a
-	// rollback can pull again.
-	digest := ""
-	for _, ref := range refs {
-		repo, d, ok := strings.Cut(ref, "@")
-		if !ok {
-			continue
-		}
-		if repo == image {
-			return d, nil
-		}
-		if digest == "" {
-			digest = d
-		}
-	}
-	return digest, nil
-}
-
 // envFile is the environment file a release is started with, or "" when it has no environment and
 // so no file is written: the snapshot must not name a file that never existed.
 func envFile(app, name string, env []byte) string {
@@ -1153,28 +1134,37 @@ func envFile(app, name string, env []byte) string {
 }
 
 // lock takes the app's lock, a directory. A file in its place is the cleanup of a cut run starting the old
-// copy again (bringBackRule), which is waited for: it holds the lock for moments, half a minute at most.
+// copy again (bringBackRule), which is waited for: it holds the lock for moments, half a minute at most. One
+// gone by the time it is asked about is free, and is tried for again.
 func lock(ctx context.Context, r remote.Runner, log io.Writer, app string) error {
-	for try := 0; ; try++ {
-		if _, err := r.Run(ctx, "mkdir", lockPath(app)); err == nil {
+	waited, free := 0, 0
+	for {
+		_, err := r.Run(ctx, "mkdir", lockPath(app))
+		if err == nil {
 			return nil
 		}
-		if ctx.Err() == nil && try < cleanupTries {
-			if out, err := r.Run(ctx, "sh", "-c", "[ ! -f "+lockPath(app)+" ] || echo cleanup"); err == nil && strings.TrimSpace(out) == "cleanup" {
-				if try == 0 {
-					fmt.Fprintf(log, "waiting for the cleanup of an earlier run of %s to end\n", app)
-				}
-				select {
-				case <-ctx.Done():
-				case <-time.After(time.Second):
-				}
-				continue
-			}
-		}
+		p := lockPath(app)
+		out, asked := r.Run(ctx, "sh", "-c", "if [ -f "+p+" ]; then echo cleanup; elif [ -e "+p+" ]; then echo held; else echo free; fi")
 		if ctx.Err() != nil {
 			return fmt.Errorf("the deploy lock of %s was not taken: %w", app, context.Cause(ctx))
 		}
-		return inProgress(app)
+		switch holder := strings.TrimSpace(out); {
+		case asked == nil && holder == "cleanup" && waited < cleanupTries:
+			if waited++; waited == 1 {
+				fmt.Fprintf(log, "waiting for the cleanup of an earlier run of %s to end\n", app)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+			}
+		case asked == nil && holder == "free":
+			// Given back between the two calls; or never held, and it is the server that refuses the lock.
+			if free++; free == 5 {
+				return fmt.Errorf("could not take the deploy lock %s: %w", p, err)
+			}
+		default:
+			return inProgress(app)
+		}
 	}
 }
 
@@ -1258,6 +1248,27 @@ func missing(ctx context.Context, r remote.Runner, ref string) bool {
 	return err == nil && state == "absent"
 }
 
+// pinned puts l's image on the server, if it is not there, and answers with a name for it that means the same
+// image for good: whatever the operation does with its image, it does by this name, and l.ref is not read
+// again. Another run may move the tag at any moment, for a pull is made without the app's lock (boks#243).
+func pinned(ctx context.Context, r remote.Runner, log io.Writer, l launch, login *Login) (string, error) {
+	if l.pull || missing(ctx, r, l.ref) {
+		return pull(ctx, r, log, l.ref, login)
+	}
+	if digestOf(l.ref) != "" {
+		return l.ref, nil
+	}
+	// A release recorded without a digest, whose image is here: only its id says which one the tag means now.
+	id, err := r.Run(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", l.ref)
+	if err == nil && !strings.HasPrefix(id, "sha256:") {
+		err = fmt.Errorf("unexpected answer %q", id)
+	}
+	if err != nil {
+		return "", fmt.Errorf("could not tell which image %s is on this server: %w\nnothing of the app was changed", l.ref, err)
+	}
+	return id, nil
+}
+
 // imageState is docker's answer about an image on the server: present, absent, or anything else when
 // it did not say.
 func imageState(ctx context.Context, r remote.Runner, ref string) (string, error) {
@@ -1274,17 +1285,19 @@ func imageState(ctx context.Context, r remote.Runner, ref string) (string, error
 // A pull that failed on the network (registryDown) is tried again, pullTries in all, pullPause
 // apart: Depot's layer store drops out from Russia for a minute or two at a time (todo#437). A refusal
 // of the token, an image that is not there, and any other error refuse at once.
-func pull(ctx context.Context, r remote.Runner, log io.Writer, ref string, enabled bool, login *Login) error {
-	if !enabled {
-		return nil
-	}
+//
+// It answers with ref by the digest docker says it pulled, said by the pull itself: the tag asked for
+// afterwards may be another run's by then. And it pulls that digest too, which takes no download: docker's
+// containerd store knows an image by the names it was pulled under alone, and one whose only name was a tag
+// that moved is not found by its digest (docker 29).
+func pull(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) (string, error) {
 	for try := 1; ; try++ {
-		err := pullOnce(ctx, r, log, ref, login)
+		image, err := pullOnce(ctx, r, log, ref, login)
 		if err == nil || !registryDown(err) {
-			return err
+			return image, err
 		}
 		if try == pullTries {
-			return fmt.Errorf("%w\nthe pull failed on the network %d times, %s apart: the registry, this server's link to it, or boks's ssh to this server", err, pullTries, pullPause)
+			return "", fmt.Errorf("%w\nthe pull failed on the network %d times, %s apart: the registry, this server's link to it, or boks's ssh to this server", err, pullTries, pullPause)
 		}
 		// The error may come over several lines (the login's ends in what was not changed): one line
 		// in the log says it, and the retry after it.
@@ -1292,7 +1305,7 @@ func pull(ctx context.Context, r remote.Runner, log io.Writer, ref string, enabl
 			strings.ReplaceAll(err.Error(), "\n", "; "), pullPause, try+1, pullTries)
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w; stopped waiting to try again: %w", err, context.Cause(ctx))
+			return "", fmt.Errorf("%w; stopped waiting to try again: %w", err, context.Cause(ctx))
 		case <-time.After(pullPause):
 		}
 	}
@@ -1305,20 +1318,47 @@ var (
 	pullPause = 2 * time.Minute
 )
 
-func pullOnce(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) error {
+func pullOnce(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) (string, error) {
 	// Nothing of the app has changed yet, and a pull told to stop, or whose connection ends, logs itself
 	// out (loginPull).
 	ctx = remote.Cuttable(ctx)
 	if login != nil && login.Logs(ref) {
 		if login.missing != nil {
-			return fmt.Errorf("%s is not on this server and has to be pulled: %w\nnothing was changed on this server", ref, login.missing)
+			return "", fmt.Errorf("%s is not on this server and has to be pulled: %w\nnothing was changed on this server", ref, login.missing)
 		}
 		fmt.Fprintf(log, "pull %s (logged in to %s for the pull)\n", ref, login.Host)
 		return pullWithLogin(ctx, r, login, ref)
 	}
 	fmt.Fprintf(log, "pull %s\n", ref)
-	_, err := r.Run(ctx, "docker", "pull", ref)
-	return err
+	out, err := r.Run(ctx, "docker", "pull", ref)
+	if err != nil || digestOf(ref) != "" {
+		return ref, err
+	}
+	image, err := pulled(ref, out)
+	if err == nil {
+		_, err = r.Run(ctx, "docker", "pull", image)
+	}
+	return image, err
+}
+
+var pulledDigest = regexp.MustCompile(`(?m)^Digest: (sha256:\S+)`)
+
+// pulled is ref by the digest in what docker said of its pull.
+func pulled(ref, said string) (string, error) {
+	if digestOf(ref) != "" {
+		return ref, nil
+	}
+	d := pulledDigest.FindStringSubmatch(said)
+	if d == nil {
+		return "", fmt.Errorf("docker did not say the digest of the %s it pulled, so what it means now cannot be told from what it will mean later: %q\nnothing of the app was changed", ref, said)
+	}
+	return ref + "@" + d[1], nil
+}
+
+// digestOf is the digest image is named by, "" for one named by a tag or an id.
+func digestOf(image string) string {
+	_, digest, _ := strings.Cut(image, "@")
+	return digest
 }
 
 // registryDown reports a pull that failed on the network, in docker's words, and was not refused: the
@@ -1451,7 +1491,7 @@ func portLabel(ports []config.Port) string {
 	return string(b)
 }
 
-func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag string, named bool, env []byte, files []config.FileContent) error {
+func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag, image string, named bool, env []byte, files []config.FileContent) error {
 	envPath := envFile(cfg.App, name, env)
 	if envPath != "" {
 		if err := remote.Upload(ctx, r, env, envPath); err != nil {
@@ -1465,7 +1505,7 @@ func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Conf
 	if err != nil {
 		return err
 	}
-	return run(ctx, r, log, cfg, name, tag, cfg.Image+":"+tag, named, envPath, binds)
+	return run(ctx, r, log, cfg, name, tag, image, named, envPath, binds)
 }
 
 // fileRecords is what a release records of the files it mounts.
@@ -1977,17 +2017,27 @@ func removeUnnamed(ctx context.Context, r remote.Runner, log io.Writer, repo str
 		if w.tag != "<none>" && goes(w) && !done[w.tag] {
 			done[w.tag], done[w.id] = true, true
 			fmt.Fprintf(log, "prune %s:%s\n", repo, w.tag)
-			best(ctx, r, log, "docker", "rmi", repo+":"+w.tag)
+			removeImage(ctx, r, log, repo, repo+":"+w.tag)
 		}
 	}
 	for _, w := range rows {
 		if w.tag == "<none>" && goes(w) && !stays[w.id] && !done[w.id] {
 			done[w.id] = true
 			fmt.Fprintf(log, "prune %s (untagged %s)\n", w.id, repo)
-			best(ctx, r, log, "docker", "rmi", w.id)
+			removeImage(ctx, r, log, repo, w.id)
 		}
 	}
 	return len(done) > 0
+}
+
+// removeImage removes one image of repo unless a run claims the repository (release.ClaimImage).
+func removeImage(ctx context.Context, r remote.Runner, log io.Writer, repo, image string) {
+	out, err := release.RemoveImage(ctx, r, repo, image)
+	if err != nil {
+		fmt.Fprintf(log, "warning: %v\n", err)
+	} else if out != "" {
+		fmt.Fprintln(log, out)
+	}
 }
 
 // best runs a cleanup command whose failure must not fail the deploy.

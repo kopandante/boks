@@ -86,19 +86,19 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	err = put(ctx, r, log, target, launch{
 		action: "rollback", again: "boks rollback " + id, tag: snapshot.Tag, ref: ref, seen: seen,
 		stopFirst: cfg.ReplaceMode() == config.ReplaceStopFirst,
-		start: func(ctx context.Context, name string, named bool) error {
+		start: func(ctx context.Context, name, image string, named bool) error {
 			// The files are the release's own copies, kept under its id, not this run's container name.
 			binds, err := mounts(ctx, r, cfg.App, id, snapshot.Files)
 			if err != nil {
 				return err
 			}
-			return run(ctx, r, log, target, name, snapshot.Tag, ref, named, snapshot.EnvPath, binds)
+			return run(ctx, r, log, target, name, snapshot.Tag, image, named, snapshot.EnvPath, binds)
 		},
 		// The release being restored keeps its own identity: `current` points back at its snapshot,
 		// which still names the release it was deployed over, rather than at a copy under a new id.
 		// So a second rollback goes one step further back instead of returning to the release this
 		// one just left.
-		record: func(ctx context.Context, name string, op operation) error {
+		record: func(ctx context.Context, name, _ string, op operation) error {
 			return serving(ctx, r, cfg.App, id, name, op.id, o.Now())
 		},
 		id: id,

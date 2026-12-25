@@ -485,6 +485,50 @@ func SetImages(ctx context.Context, r remote.Runner, app string, imgs []Image) e
 	return remote.UploadAtomic(ctx, r, body, ImagesPath(app))
 }
 
+// claimsDir holds the repositories that runs are getting an image from, a file a run. A run pulls without
+// its app's lock, and the image is named by a snapshot only once it is recorded; between the two nothing else
+// says it is needed. imagesLock serializes a claim with a removal, so a claim made is one the removal sees.
+const (
+	claimsDir  = ".boks/_pulling"
+	imagesLock = ".boks/_pulling.lock"
+)
+
+// claimLasts is how long, in minutes, a claim holds if its run died without giving it back: longer than any run.
+const claimLasts = "1440"
+
+// ClaimImage keeps every image of repo on the server from being removed by a deploy of any app until
+// UnclaimImage is given what it returns; run is who claims it, for whoever looks. The whole repository, for a
+// tag's image is not known before its pull.
+func ClaimImage(ctx context.Context, r remote.Runner, repo, run string) (string, error) {
+	// Where there is no flock nothing is removed (RemoveImage), so there is nothing to serialize with.
+	out, err := r.Run(ctx, "sh", "-c", "umask 077 && mkdir -p "+claimsDir+" && exec 9>>"+imagesLock+" && { flock 9 2>/dev/null; "+
+		"f=$(mktemp "+remote.Quote(claimsDir+"/"+run+".XXXXXX")+") && echo "+remote.Quote(repo)+" > \"$f\" && echo \"$f\"; }")
+	if err != nil {
+		return "", fmt.Errorf("claim the images of %s: %w", repo, err)
+	}
+	return strings.TrimSpace(out), nil
+}
+
+// UnclaimImage gives back a claim of ClaimImage.
+func UnclaimImage(ctx context.Context, r remote.Runner, claim string) error {
+	_, err := r.Run(ctx, "rm", "-f", claim)
+	return err
+}
+
+// RemoveName is $0 of removeScript, which a test runner knows it by.
+const RemoveName = "boks-remove-image"
+
+const removeScript = `exec 9>>` + imagesLock + ` && flock -w 60 9 || { echo "$2 stays: the images of the server could not be locked" >&2; exit 1; }
+find ` + claimsDir + ` -type f -mmin +` + claimLasts + ` -exec rm -f {} + 2>/dev/null
+if cat ` + claimsDir + `/* 2>/dev/null | grep -qxF -e "$1"; then echo "$2 stays for now: another run is getting an image of $1"; exit 0; fi
+docker rmi "$2" >/dev/null`
+
+// RemoveImage removes image, of repo, unless a run has claimed the repository, and says so if one has.
+func RemoveImage(ctx context.Context, r remote.Runner, repo, image string) (string, error) {
+	out, err := r.Run(ctx, "sh", "-c", removeScript, RemoveName, repo, image)
+	return strings.TrimSpace(out), err
+}
+
 // Recorded is what the releases recorded on a server run, every app's together: the image:tag
 // references and the digests. An image one of them names is a rollback target of some app, and
 // many apps can share one image repository, differing only by tag.

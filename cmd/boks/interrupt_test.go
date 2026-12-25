@@ -67,7 +67,7 @@ logout*) echo '{"auths":{}}' > conf/config.json;;
 "run -d"*) while [ $# -gt 0 ]; do [ "$1" = --name ] && echo running > "box/$2"; shift; done;;
 stop*) [ -e "box/$last" ] || gone; echo exited > "box/$last";;
 start*) [ -e "box/$last" ] || gone; echo running > "box/$last";;
-pull*) [ ! -e pull-fails ] || { echo 'Error response from daemon: manifest unknown' >&2; exit 1; };;
+pull*) [ ! -e pull-fails ] || { echo 'Error response from daemon: manifest unknown' >&2; exit 1; }; echo 'Digest: sha256:pulled';;
 rm*) rm -f "box/$last";;
 esac
 [ "$(cat box/* 2>/dev/null | grep -c running)" -lt 2 ] || touch two-copies

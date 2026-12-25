@@ -74,7 +74,7 @@ func TestDeployPullsLoggedInBeforeTheProxy(t *testing.T) {
 	}
 	lock, trap, login, pull := strings.Index(script, "flock"), strings.Index(script, "trap logout EXIT"),
 		strings.Index(script, "docker login 'registry.depot.dev' -u 'x-token' --password-stdin"),
-		strings.Index(script, "docker pull 'registry.depot.dev/p:v2' </dev/null")
+		strings.Index(script, "get 'registry.depot.dev/p:v2'")
 	if lock < 0 || trap < lock || login < trap || pull < login {
 		t.Errorf("want lock, then the logout armed, then login, then pull:\n%s", script)
 	}
@@ -84,7 +84,7 @@ func TestDeployPullsLoggedInBeforeTheProxy(t *testing.T) {
 	if info, boot := f.callAt(registryInfo), f.callAt("docker ps -a --filter name=^boks-proxy$"); info > at || at > boot {
 		t.Errorf("want the HTTPS check, then the login, then the proxy boot: %d %d %d", info, at, boot)
 	}
-	if run := f.calls[f.callAt("docker run -d --name demo-")]; !strings.HasSuffix(run, " --pull never registry.depot.dev/p:v2") {
+	if run := f.calls[f.callAt("docker run -d --name demo-")]; !strings.HasSuffix(run, " --pull never registry.depot.dev/p:v2@sha256:pulled") {
 		t.Errorf("the container must not fetch the image itself: %s", run)
 	}
 }
@@ -189,7 +189,7 @@ func TestRollbackFetchesThroughTheSameLogin(t *testing.T) {
 	if err := Rollback(context.Background(), f, io.Discard, cfg, "", depotOptions(t, cfg)); err != nil {
 		t.Fatal(err)
 	}
-	if at := f.callAt(loginCall); at < 0 || !strings.Contains(f.calls[at], "docker pull 'registry.depot.dev/p@sha256:old'") ||
+	if at := f.callAt(loginCall); at < 0 || !strings.Contains(f.calls[at], "get 'registry.depot.dev/p@sha256:old' ") ||
 		f.stdin[f.calls[at]] != depotToken {
 		t.Errorf("want the pull of the digest through the login: %v", f.calls)
 	}
@@ -229,22 +229,23 @@ func TestNewLogin(t *testing.T) {
 // and the script's status is the pull's. Under sh and dash: Ubuntu's sh is dash, whose traps differ
 // from bash's in the details the script leans on.
 func TestTheLoginScriptLogsOutWhateverHappens(t *testing.T) {
-	all := []string{wantLogin, wantPull, wantLogout}
+	all := []string{wantLogin, wantPull, wantPull + "@sha256:0a1b", wantLogout}
+	failed := []string{wantLogin, wantPull, wantLogout}
 	cases := []scriptCase{
 		{name: "pulled", status: 0, ran: all},
 		// A run that never took the lock touches nothing: its logout would end another pull's login.
 		{name: "lock not taken", flock: "fail", status: 1, says: "another pull has held the registry login"},
 		{name: "login refused", login: "fail", status: 1, ran: []string{wantLogin, wantLogout}, says: loginRefused},
-		{name: "pull failed", pull: "fail", status: 3, ran: all},
+		{name: "pull failed", pull: "fail", status: 3, ran: failed},
 		// A logout that fails leaves the token behind, so it fails the script; a failed pull keeps its status.
 		{name: "logout failed", logout: "fail", status: 1, ran: all, says: "docker logout registry.depot.dev failed"},
-		{name: "pull and logout failed", pull: "fail", logout: "fail", status: 3, ran: all, says: "docker logout registry.depot.dev failed"},
+		{name: "pull and logout failed", pull: "fail", logout: "fail", status: 3, ran: failed, says: "docker logout registry.depot.dev failed"},
 		// docker logout says 0 even when it could not write the config back: the token still there is
 		// what counts.
 		{name: "logout kept the token", logout: "kept", status: 1, ran: all, says: "docker logout registry.depot.dev failed"},
 		// boks going away closes the connection; nothing else would make a silent pull notice.
-		{name: "connection cut", pull: "hang", act: "cut", status: -1, ran: all},
-		{name: "SIGTERM", pull: "hang", act: "term", status: 143, ran: all},
+		{name: "connection cut", pull: "hang", act: "cut", status: -1, ran: failed},
+		{name: "SIGTERM", pull: "hang", act: "term", status: 143, ran: failed},
 		// boks gone while the script waited for the lock: it does not log in once the lock comes.
 		{name: "cut while waiting for the lock", flock: "wait", act: "cut", status: -1},
 		// A user whose docker keeps its config elsewhere has the lock there, beside the credentials.
@@ -287,7 +288,7 @@ case "$1" in
 login) cat > "$DIR/login-stdin"; echo "WARNING! stored unencrypted" >&2; [ "$LOGIN" != fail ] || exit 1
   printf '{"auths":{"registry.depot.dev":{"auth":"eC10b2tlbg=="}}}' > "$CONF/config.json" ;;
 pull) echo $$ > "$DIR/pull-pid"
-  case "$PULL" in fail) exit 3 ;; hang) exec sleep 30 ;; esac ;;
+  case "$PULL" in fail) exit 3 ;; hang) exec sleep 30 ;; esac; echo "Digest: sha256:0a1b" ;;
 logout) case "$LOGOUT" in fail) exit 1 ;; kept) exit 0 ;; esac
   printf '{"auths":{}}' > "$CONF/config.json" ;;
 esac
