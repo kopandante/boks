@@ -279,18 +279,32 @@ func makeNetwork(ctx context.Context, r remote.Runner, log io.Writer, cfg *confi
 	return err
 }
 
-// takeName gives the new copy, once it is healthy, the names whoever uses the app reaches it by.
-func takeName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string) error {
+// nameTries is how many times a copy whose address changes under it is given the app's name.
+const nameTries = 3
+
+// takeName gives the new copy, healthy beside the old one, the names whoever uses the app reaches it by.
+// Docker may bring it back to its network under another address, and a copy that listens on the address
+// it started with answers there no more: it gets neither the name nor, after it, the routes until it has
+// passed its health checks where it is now (boks#237).
+func takeName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, poll time.Duration) error {
 	n := cfg.Networks()[0]
-	fmt.Fprintf(log, "name %s → %s\n", strings.Join(n.Aliases, ", "), name)
-	off, err := rejoin(ctx, r, log, n, name)
-	if err == nil && off {
-		err = fmt.Errorf("it is not running on %s", n.Name)
+	fail := func(err error) error { return fmt.Errorf("giving %s the name of the app: %w", name, err) }
+	for range nameTries {
+		fmt.Fprintf(log, "name %s → %s\n", strings.Join(n.Aliases, ", "), name)
+		state, err := rejoin(ctx, r, log, n, name)
+		switch {
+		case err != nil:
+			return fail(err)
+		case state == stateOff:
+			return fail(fmt.Errorf("it is not running on %s", n.Name))
+		case state != stateMoved:
+			return nil
+		}
+		if err := awaitReady(ctx, r, log, cfg, name, poll); err != nil {
+			return fail(fmt.Errorf("its address on %s changed, and it does not answer there: %w", n.Name, err))
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("giving %s the name of the app: %w", name, err)
-	}
-	return nil
+	return fail(fmt.Errorf("its address on %s changed %d times in a row", n.Name, nameTries))
 }
 
 // namePause is how long a copy goes on answering after it lost the app's name.
@@ -303,11 +317,11 @@ func dropName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	n := cfg.Networks()[0]
 	dropped := false
 	for _, c := range copies {
-		off, err := rejoin(ctx, r, log, config.Network{Name: n.Name}, c)
+		state, err := rejoin(ctx, r, log, config.Network{Name: n.Name}, c)
 		if err != nil {
-			fmt.Fprintf(log, "warning: %s may keep the name %s until it stops: %v\n", c, cfg.App, err)
+			fmt.Fprintf(log, "warning: the name %s was not taken off %s as it should, and it stops now: %v\n", cfg.App, c, err)
 		}
-		dropped = dropped || !off
+		dropped = dropped || state != stateOff
 	}
 	if dropped {
 		select {
@@ -317,38 +331,43 @@ func dropName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	}
 }
 
-// rejoin puts container c back on network n with n's aliases and no others; off is a container that is
-// stopped or not on n. Docker changes the aliases of a running container in no other way.
-func rejoin(ctx context.Context, r remote.Runner, log io.Writer, n config.Network, c string) (off bool, err error) {
-	out, err := r.Run(ctx, "sh", "-c", rejoinScript(n, c))
-	if err == nil && out == "moved" {
+// What rejoin's script says of a container: stopped or not on the network, or back under another address.
+const stateOff, stateMoved = "off", "moved"
+
+// rejoin puts container c back on network n with n's aliases and no others. Docker changes the aliases of
+// a running container in no other way. One that comes back under another address is left without aliases.
+func rejoin(ctx context.Context, r remote.Runner, log io.Writer, n config.Network, c string) (state string, err error) {
+	state, err = r.Run(ctx, "sh", "-c", rejoinScript(n, c))
+	if err == nil && state == stateMoved {
 		fmt.Fprintf(log, "warning: %s came back to %s under another address: connections it had open there are lost\n", c, n.Name)
 	}
-	return out == "off", err
+	return state, err
 }
 
 // rejoinScript is rejoin's command: one on the server, so that a boks gone in the middle does not leave
 // the container off its network. Connections open through the network outlive the third of a second it
-// takes, if the address stays the same (docker 29.10, 2026-12-25); without a connect they hang. Docker
-// gives the lowest free address, which is the same one unless a lower one was freed since. Only then is
-// the address asked for: docker keeps an asked one in the container's config, and after a reboot the
-// container does not start if another took it first. A docker that refuses to be asked gives what it has.
+// takes, if the address stays the same; otherwise they hang. Docker gives the lowest free address, which
+// is the same one unless a lower one was freed since. It cannot be asked for the address: docker 26.1
+// refuses that on a network made without a subnet, as boks's are.
 func rejoinScript(n config.Network, c string) string {
-	connect := []string{"docker", "network", "connect"}
-	for _, alias := range n.Aliases {
-		connect = append(connect, "--alias", alias)
+	bare, leave := remote.Shell("docker", "network", "connect", n.Name, c), remote.Shell("docker", "network", "disconnect", n.Name, c)
+	connect, unname := bare, ""
+	if len(n.Aliases) > 0 {
+		args := []string{"docker", "network", "connect"}
+		for _, alias := range n.Aliases {
+			args = append(args, "--alias", alias)
+		}
+		connect, unname = remote.Shell(append(args, n.Name, c)...), leave+" && "+bare+" || exit 1\n"
 	}
-	plain, leave := remote.Shell(append(connect, n.Name, c)...), remote.Shell("docker", "network", "disconnect", n.Name, c)
 	return remote.Unstoppable +
 		"at() { " + remote.Shell("docker", "inspect", "--format",
 		`{{if .State.Running}}{{with index .NetworkSettings.Networks "`+n.Name+`"}}{{.IPAddress}}{{end}}{{end}}`, c) + "; }\n" +
 		"ip=$(at) || exit 1\n" +
-		"[ -n \"$ip\" ] || { echo off; exit 0; }\n" +
-		leave + " || exit 1\n" +
-		plain + " && [ \"$(at)\" = \"$ip\" ] && exit 0\n" +
-		leave + "\n" +
-		remote.Shell(connect...) + " --ip \"$ip\" " + remote.Shell(n.Name, c) + " && exit 0\n" +
-		plain + " && echo moved"
+		"[ -n \"$ip\" ] || { echo " + stateOff + "; exit 0; }\n" +
+		leave + " && " + connect + " && now=$(at) || exit 1\n" +
+		"[ \"$now\" = \"$ip\" ] && exit 0\n" +
+		unname +
+		"echo " + stateMoved
 }
 
 // joinProxy puts the proxy on the app's network once the new copy runs: the proxy probes it and then

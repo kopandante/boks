@@ -76,14 +76,14 @@ func (s *simServer) runningCopies() []string {
 	return up
 }
 
-// names are what is wrong with where the app's name leads: to a copy that has not passed its health
-// check, or, when copies overlap, to none.
+// names are what is wrong, when copies overlap, with where the app's name leads: to a copy that has not
+// passed its health check, or to none.
 func (s *simServer) names() (bad []string) {
 	reached := false
 	for n, b := range s.boxes {
 		if b.running && b.named {
 			reached = true
-			if !b.healthy {
+			if !s.single && !b.healthy {
 				bad = append(bad, "the name leads to "+n+", which has not passed its health check")
 			}
 		}
@@ -161,6 +161,9 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 	last := args[len(args)-1]
 	has := func(p string) bool { return strings.HasPrefix(cmd, p) }
 	if c, names, ok := rejoined(args); ok {
+		if s.single {
+			s.broken = append(s.broken, c+" is taken off its network, with no other copy to serve")
+		}
 		b := s.boxes[c]
 		if b == nil {
 			return "", errors.New("No such container")

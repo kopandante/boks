@@ -209,7 +209,7 @@ func TestTheFirstDeployMovesTheAppOffTheSharedNetwork(t *testing.T) {
 	if err := Run(context.Background(), f, io.Discard, parse(t, stopFirst+"deploy_timeout: 1ms\n"), "v2", quick()); err == nil {
 		t.Fatal("want the failed health check")
 	}
-	run, joined := f.callAt("docker run -d --name "+newCopy+" --network boks-demo "), f.callAt("docker network connect boks-demo boks-proxy")
+	run, joined := f.callAt("docker run -d --name "+newCopy+" --network boks-demo --network-alias demo "), f.callAt("docker network connect boks-demo boks-proxy")
 	probed, revived := f.callAt(probe+"http://"+newCopy+":3000/up"), f.callAt("docker start demo-v1-1")
 	if run < 0 || joined < run || probed < joined || revived < probed {
 		t.Errorf("want run < proxy joins < probe < revive: %d %d %d %d\n%v", run, joined, probed, revived, f.calls)
@@ -272,7 +272,7 @@ func TestRollbackPutsTheReleaseBackOnItsNetworks(t *testing.T) {
 	if err := Rollback(context.Background(), f, &log, parse(t, onePort), "", fixed); err != nil {
 		t.Fatal(err)
 	}
-	if !f.has("docker run -d --name demo-v1-1700000000 --network boks-demo ") {
+	if !f.has("docker run -d --name demo-v1-1700000000 --network boks-demo ") || !f.has(rejoinCall("demo-v1-1700000000", "demo", "api")) {
 		t.Errorf("want the recorded networks: %v", f.calls)
 	}
 	if strings.Contains(log.String(), "shared one network") {

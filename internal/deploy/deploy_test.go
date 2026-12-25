@@ -245,7 +245,8 @@ func rejoined(args []string) (c string, names []string, ok bool) {
 		return "", nil, false
 	}
 	for _, line := range strings.Split(args[2], "\n") {
-		if rest, found := strings.CutPrefix(line, "'docker' 'network' 'connect' "); found && !strings.Contains(line, "--ip") {
+		if _, rest, found := strings.Cut(line, " && 'docker' 'network' 'connect' "); found {
+			rest, _, _ = strings.Cut(rest, " && ")
 			q := quotedArg.FindAllStringSubmatch(rest, -1)
 			for i := 0; i+1 < len(q) && q[i][1] == "--alias"; i += 2 {
 				names = append(names, q[i+1][1])
@@ -587,11 +588,10 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"docker stop bot-v1-1",
 		// The stop is confirmed by the container's state, not by the command having returned.
 		isRunningQuery + "bot-v1-1",
-		"docker run -d --name bot-v2-1700000000 --network boks-bot --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
+		"docker run -d --name bot-v2-1700000000 --network boks-bot --network-alias bot --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
 			"--label boks.app=bot --label boks.version=v2 --label boks.ports=[] --label boks.replace=stop-first --pids-limit 512 " +
 			"--env-file .boks/bot/bot-v2-1700000000.env ghcr.io/x/bot:v2",
 		"docker inspect --format {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} bot-v2-1700000000",
-		rejoinCall("bot-v2-1700000000", "bot"),
 		// In stop-first the admission lasts until the new copy is up.
 		admitGive("bot"),
 		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/bot:v2",
@@ -2256,7 +2256,7 @@ func TestRoutelessDeploysAStockImageWithAHealthcheckBlock(t *testing.T) {
 	}
 	// The fake joins arguments with spaces, so the command's boundaries are checked on the arguments:
 	// docker must get the whole command as the one value of --health-cmd.
-	opts := runOptions(cfg, "bot-v2", "v2", "bot:v2", "", nil)
+	opts := runOptions(cfg, "bot-v2", "v2", "bot:v2", true, "", nil)
 	if i := slices.Index(opts, "--health-cmd"); i < 0 || i+1 >= len(opts) || opts[i+1] != "pg_isready -U postgres" {
 		t.Errorf("the health command must be one argument: %q", opts)
 	}
@@ -2352,7 +2352,7 @@ func TestDeployRunsTheConfiguredCommandAndStopSignal(t *testing.T) {
 	// The fake joins arguments with spaces, so the command's boundaries are checked on the arguments:
 	// each element is one argument, a phrase and an empty one included.
 	cfg = parse(t, noPorts+"command: [sh, -c, 'exec redis-server --requirepass \"$P\"', \"\"]\n")
-	opts := runOptions(cfg, "bot-v2", "v2", "bot:v2", "", nil)
+	opts := runOptions(cfg, "bot-v2", "v2", "bot:v2", true, "", nil)
 	if want := []string{"bot:v2", "sh", "-c", `exec redis-server --requirepass "$P"`, ""}; len(opts) < len(want) || !slices.Equal(opts[len(opts)-len(want):], want) {
 		t.Errorf("each element of the command must be one argument after the image: %q", opts)
 	}

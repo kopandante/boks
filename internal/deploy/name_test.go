@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,15 +39,73 @@ func TestTheNameComesAfterHealthAndLeavesBeforeTheStop(t *testing.T) {
 	}
 }
 
-// Without routes the copy's own health check is what the name waits for.
-func TestAWorkerTakesTheNameOnceHealthy(t *testing.T) {
-	f := routelessFake("healthy")
-	if err := Run(context.Background(), f, io.Discard, parse(t, noPorts), "v2", quick()); err != nil {
+// Replaced stop-first, the new copy has the name from its start and never leaves its network: no other
+// copy serves meanwhile, and the clients of its published ports would be cut off (boks#237).
+func TestStopFirstNamesTheCopyAtItsStartAndKeepsItOnItsNetwork(t *testing.T) {
+	voted := routedFake(t) // overlap in the config, stop-first by the label of the copy that runs
+	voted.out["docker ps -a --filter label=boks.app=demo"] = "demo-v1-1\t" + ports(t, webPort) + "\tstop-first"
+	voted.out["docker ps --filter label=boks.app=demo"] = "demo-v1-1"
+	for _, c := range []struct {
+		name, yaml, run string
+		f               *fake
+	}{
+		{"with routes", stopFirst, "docker run -d --name " + newCopy + " --network boks-demo --network-alias demo ", stopFirstFake(t)},
+		{"without routes", noPorts, "docker run -d --name bot-v2-1700000000 --network boks-bot --network-alias bot ", routelessFake("healthy")},
+		{"by the old copy's label", onePort, "docker run -d --name " + newCopy + " --network boks-demo --network-alias demo ", voted},
+	} {
+		if err := Run(context.Background(), c.f, io.Discard, parse(t, c.yaml), "v2", quick()); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !c.f.has(c.run) || c.f.has("rejoin ") || c.f.has("docker network disconnect") {
+			t.Errorf("%s: want the name at the start and no disconnect: %v", c.name, c.f.calls)
+		}
+	}
+}
+
+// A copy that comes back to its network under another address is asked there before it gets the name and
+// the routes.
+func TestACopyWhoseAddressChangedIsCheckedAgain(t *testing.T) {
+	f, take := routedFake(t), rejoinCall(newCopy, "demo")
+	f.out[take] = "moved"
+	f.onRun = func(cmd string) {
+		if strings.HasPrefix(cmd, probe) && f.has(take) {
+			delete(f.out, take)
+		}
+	}
+	if err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", quick()); err != nil {
 		t.Fatal(err)
 	}
-	healthy, named := f.lastAt("docker inspect --format "+healthFormat), f.callAt("rejoin bot-v2-1700000000 bot")
-	if healthy < 0 || named < healthy {
-		t.Errorf("want healthy < named: %d %d\n%v", healthy, named, f.calls)
+	var got []string
+	for _, c := range f.calls {
+		for _, step := range []string{probe, take, reloadVia} {
+			if strings.HasPrefix(c, step) {
+				got = append(got, step)
+			}
+		}
+	}
+	if want := []string{probe, take, probe, take, reloadVia}; !slices.Equal(got, want) {
+		t.Errorf("steps:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// One that listens only on the address it started with answers nowhere after the change, and one whose
+// address goes on changing is never where it was checked: neither gets the routes, and the old copy stays.
+func TestACopyLostWithItsAddressIsRemoved(t *testing.T) {
+	for name, answers := range map[string]bool{"listens on the old address": false, "goes on changing": true} {
+		f, take := routedFake(t), rejoinCall(newCopy, "demo")
+		f.out[take] = "moved"
+		f.onRun = func(cmd string) {
+			if cmd == take && !answers {
+				f.out[probe] = "\nboks-probe 000 7"
+			}
+		}
+		err := Run(context.Background(), f, io.Discard, parse(t, onePort+"deploy_timeout: 100ms\n"), "v2", quick())
+		if err == nil || !strings.Contains(err.Error(), "its address on boks-demo changed") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if f.has(reloadVia) || !f.has("docker rm -f -v "+newCopy) || f.has(rejoinCall("demo-v1-1")) || f.has("docker stop demo-v1-1") {
+			t.Errorf("%s: want no route moved, the new copy gone and the old one untouched: %v", name, f.calls)
+		}
 	}
 }
 
@@ -108,34 +167,31 @@ func TestACopyThatCannotTakeTheNameIsRemoved(t *testing.T) {
 	}
 }
 
-// rejoin's script against a docker that keeps one container's address in a file: it hands out next, or
-// what it is asked for.
-func TestRejoinKeepsTheAddress(t *testing.T) {
+// rejoin's script against a docker that keeps one container's address in a file and gives it next.
+func TestRejoinLeavesNoNameOnAnAddressThatChanged(t *testing.T) {
 	const docker = `#!/bin/sh
 echo "$*" >> calls
 case "$1 $2" in
 "inspect --format") cat ip ;;
 "network disconnect") : > ip ;;
-"network connect")
-  case "$*" in
-  *--ip*) [ -e noask ] && { echo "not supported" >&2; exit 1; }; echo 10.0.0.5 > ip ;;
-  *) [ -e broken ] && { echo "no space" >&2; exit 1; }; cat next > ip ;;
-  esac ;;
+"network connect") [ -s next ] || { echo "no space" >&2; exit 1; }; cat next > ip ;;
 esac
 `
-	const off, plain, asked = "network disconnect boks-demo c", "network connect --alias demo boks-demo c", "network connect --alias demo --ip 10.0.0.5 boks-demo c"
+	const off, named, bare = "network disconnect boks-demo c", "network connect --alias demo boks-demo c", "network connect boks-demo c"
+	demo := []string{"demo"}
 	for _, c := range []struct {
 		name, ip, next string
-		flags          []string
+		aliases        []string
 		out            string
 		fails          bool
 		calls          []string
 	}{
-		{name: "the same address", ip: "10.0.0.5", next: "10.0.0.5", calls: []string{off, plain}},
-		{name: "a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", calls: []string{off, plain, off, asked}},
-		{name: "docker cannot be asked", ip: "10.0.0.5", next: "10.0.0.3", flags: []string{"noask"}, out: "moved", calls: []string{off, plain, off, asked, plain}},
-		{name: "not running", out: "off"},
-		{name: "docker refuses", ip: "10.0.0.5", flags: []string{"noask", "broken"}, fails: true, calls: []string{off, plain, off, asked, plain}},
+		{name: "the same address", ip: "10.0.0.5", next: "10.0.0.5", aliases: demo, calls: []string{off, named}},
+		{name: "a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", aliases: demo, out: "moved", calls: []string{off, named, off, bare}},
+		{name: "the name dropped", ip: "10.0.0.5", next: "10.0.0.5", calls: []string{off, bare}},
+		{name: "the name dropped, a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", out: "moved", calls: []string{off, bare}},
+		{name: "not running", aliases: demo, out: "off"},
+		{name: "docker refuses", ip: "10.0.0.5", aliases: demo, fails: true, calls: []string{off, named}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -144,12 +200,7 @@ esac
 					t.Fatal(err)
 				}
 			}
-			for _, f := range c.flags {
-				if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
-					t.Fatal(err)
-				}
-			}
-			cmd := exec.Command("sh", "-c", rejoinScript(config.Network{Name: "boks-demo", Aliases: []string{"demo"}}, "c"))
+			cmd := exec.Command("sh", "-c", rejoinScript(config.Network{Name: "boks-demo", Aliases: c.aliases}, "c"))
 			cmd.Dir, cmd.Env = dir, append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"))
 			out, err := cmd.Output()
 			if strings.TrimSpace(string(out)) != c.out || (err != nil) != c.fails {
@@ -162,7 +213,7 @@ esac
 					calls = append(calls, l)
 				}
 			}
-			if strings.Join(calls, "\n") != strings.Join(c.calls, "\n") {
+			if !slices.Equal(calls, c.calls) {
 				t.Errorf("calls:\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(c.calls, "\n"))
 			}
 		})
