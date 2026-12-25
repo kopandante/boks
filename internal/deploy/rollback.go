@@ -37,13 +37,9 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 	fmt.Fprintf(log, "rolling back to %s (%s)\n", id, ref)
 
 	target := restored(cfg, snapshot)
-	if target.Registry != cfg.Registry {
-		fmt.Fprintf(log, "warning: today's config has no login to %s, which release %s was pulled from; if its image has to be pulled, "+
-			"boks logs in with the token in %s, as the release recorded\n", target.Registry.Host, id, target.Registry.TokenEnv)
-	}
 	o.Login = o.Login.to(target.Registry)
-	if err := checkPull(ctx, r, ref, o.Login); err != nil {
-		return fmt.Errorf("%w\nnothing was changed on this server", err)
+	if o.Login.unused(ref) {
+		fmt.Fprintf(log, "warning: --token-env is not used: neither release %s nor today's config names a private registry for %s\n", id, ref)
 	}
 	if snapshot.Version < 3 {
 		fmt.Fprintf(log, "warning: release %s was recorded when every app shared one network; it comes back on %s under the alias %s, "+
@@ -139,10 +135,10 @@ func restored(cfg *config.Config, snapshot *release.Snapshot) *config.Config {
 	target.Schedules = snapshot.Schedules
 	// And the ports it published on the host: a release recorded without them published none.
 	target.Listen = snapshot.Listen
-	// And the registry its image came from, unless today's config logs in to the same one: the login is
-	// then today's, whose token may have moved to another variable since.
-	if snapshot.Registry != nil && !cfg.Registry.Logs(snapshot.Reference()) {
-		target.Registry = snapshot.Registry
+	// And the registry its image came from, unless today's config logs in to the same one. The snapshot
+	// names no variable for the token: that is for a person to say (Login.to).
+	if s := snapshot.Registry; s != nil && !cfg.Registry.Logs(snapshot.Reference()) {
+		target.Registry = &config.Registry{Host: s.Host, User: s.User}
 	}
 	// The replace mode is the one field where the release and today's config both have a say, and
 	// either asking for stop-first wins: the release may have written its volume with one writer, and
@@ -215,6 +211,12 @@ func reproducible(ctx context.Context, r remote.Runner, cfg *config.Config, id s
 	// damaged, or edited by hand — is not published past the firewall.
 	if err := restored(cfg, snapshot).CheckListen(); err != nil {
 		return "", nil, fmt.Errorf("release %s cannot be reproduced: %w", id, err)
+	}
+	// And the registry it was pulled from, before a token is sent there.
+	if reg := restored(cfg, snapshot).Registry; snapshot.Registry != nil && reg != cfg.Registry {
+		if err := reg.CheckLogin(snapshot.Reference()); err != nil {
+			return "", nil, fmt.Errorf("release %s cannot be reproduced: its snapshot's %w", id, err)
+		}
 	}
 	// So is the stop timeout: a damaged one (-1s, a bare 30) would reach `docker run` unchecked.
 	if err := restored(cfg, snapshot).ValidateStopTimeout(); err != nil {

@@ -22,8 +22,9 @@ type Login struct {
 	Token string
 	// missing is why there is no token: a rollback's login, refused only if the image has to be pulled.
 	missing error
-	// lookup reads the environment for a rollback, whose release may name another registry (to).
-	lookup func(string) (string, bool)
+	// named says a person named the token's variable on the command line (--token-env), for whichever
+	// registry the release came from.
+	named bool
 }
 
 // NewLogin reads the token of the config's registry from the environment through lookup, or is nil
@@ -43,39 +44,64 @@ func NewLogin(cfg *config.Config, lookup func(string) (string, bool)) (*Login, e
 // RollbackLogin is NewLogin for a rollback, which runs an image the server is meant to have kept: a
 // missing token refuses it only where the image has to be pulled, so that the way back in an emergency
 // does not hang on where the secrets come from (boks#59).
-func RollbackLogin(cfg *config.Config, lookup func(string) (string, bool)) *Login {
-	l := &Login{lookup: lookup}
-	if cfg.Registry == nil {
-		return l
+//
+// tokenEnv is the variable --token-env names, "" without the flag. It is used in place of the config's,
+// and for the registry a release was recorded with; not set, it is a refusal at once.
+func RollbackLogin(cfg *config.Config, lookup func(string) (string, bool), tokenEnv string) (*Login, error) {
+	l := &Login{Registry: cfg.Registry}
+	if tokenEnv != "" {
+		v, _ := lookup(tokenEnv)
+		if l.Token = strings.TrimSpace(v); l.Token == "" {
+			return nil, fmt.Errorf("--token-env: %s is not set, or is empty, in the environment boks runs in\nnothing was changed on the servers", tokenEnv)
+		}
+		reg := config.Registry{TokenEnv: tokenEnv}
+		if cfg.Registry != nil {
+			reg.Host, reg.User = cfg.Registry.Host, cfg.Registry.User
+		}
+		l.Registry, l.named = &reg, true
+		return l, nil
 	}
-	return l.to(cfg.Registry)
+	if cfg.Registry != nil {
+		l.Token, l.missing = cfg.Registry.Token(lookup)
+	}
+	return l, nil
 }
 
-// to is the login to reg, the registry of the release a rollback returns to: l itself when it is that
-// one already, or has no environment to read another token from.
+// to is the login to reg, the registry of the release a rollback returns to. Today's config's token goes
+// to its own registry alone. To another, which only the snapshot on the server names, goes what a person
+// named with --token-env, or nothing: the image is then refused if it has to be pulled.
 func (l *Login) to(reg *config.Registry) *Login {
-	if l == nil || l.lookup == nil || l.Registry == reg {
+	if reg == nil || l != nil && l.Registry != nil && l.Host == reg.Host {
 		return l
 	}
-	token, err := reg.Token(l.lookup)
-	return &Login{Registry: reg, Token: token, missing: err, lookup: l.lookup}
+	to := &Login{Registry: &config.Registry{Host: reg.Host, User: reg.User}}
+	if l != nil && l.named {
+		to.Token, to.TokenEnv, to.named = l.Token, l.TokenEnv, true
+		return to
+	}
+	to.missing = fmt.Errorf("the release was pulled from %s as %s, and today's boks.yml has no registry there; "+
+		"name the variable that holds its token: `boks rollback [id] --token-env <NAME>`", reg.Host, reg.User)
+	return to
 }
+
+// unused says --token-env was given and a pull of ref logs in nowhere.
+func (l *Login) unused(ref string) bool { return l != nil && l.named && !l.Logs(ref) }
 
 // Missing says the token is not there, so a rollback has to know its image is on every server first.
 func (l *Login) Missing() bool { return l != nil && l.missing != nil }
 
 // CheckRollbackPull refuses, changing nothing, a rollback to id without a token unless its image is
 // known to be here. An image docker did not answer for counts as one to pull: found absent later, it
-// would stop the rollback with the servers before this one already on the other version.
+// would stop the rollback with the servers before this one already on the other version. It is asked of
+// every server before the first changes, and not again at each one's turn: an unclear answer there would
+// stop the rollback halfway, over an image known to be on the server.
 func CheckRollbackPull(ctx context.Context, r remote.Runner, cfg *config.Config, id string, login *Login) error {
 	snapshot, err := release.Load(ctx, r, cfg.App, id)
 	if err != nil {
 		return err
 	}
-	return checkPull(ctx, r, snapshot.Reference(), login.to(restored(cfg, snapshot).Registry))
-}
-
-func checkPull(ctx context.Context, r remote.Runner, ref string, login *Login) error {
+	ref := snapshot.Reference()
+	login = login.to(restored(cfg, snapshot).Registry)
 	if !login.Missing() || !login.Logs(ref) {
 		return nil
 	}

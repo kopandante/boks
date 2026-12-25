@@ -856,7 +856,9 @@ func record(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 	}
 	snapshot.Schedules = cfg.Schedules
 	snapshot.Listen = cfg.Listen
-	snapshot.Registry = cfg.Registry
+	if r := cfg.Registry; r != nil {
+		snapshot.Registry = &release.Registry{Host: r.Host, User: r.User}
+	}
 	// The commands exist before the snapshot names them, as everything a snapshot refers to does.
 	if err := writeJobs(ctx, r, cfg.App, name, cfg.Schedules); err != nil {
 		return err
