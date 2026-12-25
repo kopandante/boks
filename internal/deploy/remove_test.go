@@ -69,14 +69,14 @@ func newRmServer(t *testing.T) *rmServer {
 		nets: map[string]string{"boks": "", "boks-demo": "demo", "boks-demo-web": "demo-web", "boks-db": "db"},
 		vols: []string{"0a1b2c", "db.data", "demo-old", "demo-web.data", "demo.data", "demo.unused"},
 	}
-	bin := t.TempDir()
+	bin := newBin(t)
 	stub(t, bin, "crontab", `[ "$1" = -l ] && exec cat "$HOME/cron"
 exec cp "$1" "$HOME/cron"
 `)
 	if _, err := exec.LookPath("flock"); err != nil {
 		realFlock(t, bin)
 	}
-	s.path = bin + string(os.PathListSeparator) + os.Getenv("PATH")
+	s.path = bin
 	frags := []proxy.Fragment{
 		{App: "demo", Routes: []proxy.Route{{Host: "demo.example", Dial: "demo-v2-2:3000"}}},
 		{App: "demo-web", Routes: []proxy.Route{{Host: "web.example", Dial: "demo-web-v1-1:3000"}}},
