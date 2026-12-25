@@ -189,7 +189,7 @@ var withPG = Role{Image: "job", Run: []string{"--network", "container:{job}-pg"}
 
 func newWorker(h *host, r Role) (*worker, *fakeHub) {
 	f := &fakeHub{reg: map[string]bool{}}
-	return &worker{set: Set{Repo: "app", Label: "ci"}, role: r, machine: "m", docker: h.run, hub: f,
+	return &worker{set: Set{Repo: "app", Label: "ci"}, role: r, machine: "m", docker: h.run, hub: f, gate: &gate{},
 		log: slog.New(slog.DiscardHandler), poll: time.Second, runners: map[string]*runner{}}, f
 }
 
