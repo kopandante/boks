@@ -35,7 +35,7 @@ const usage = `usage: boks [-f boks.yml] <command>
                    previous version once it has drained; then ask each TLS host from a container
                    on the app's network, and fail if the proxy does not answer
   rollback [id]    return to a recorded release (the previous one by default), reproducing the
-                   image by digest, the ports, volumes and environment it actually ran with.
+                   image by digest, the ports, TLS, volumes and environment it actually ran with.
                    With --token-env <NAME> a pruned private image is pulled with the token
                    in that variable: needed when boks.yml has no registry for the release's host
                    The ids are what "boks releases" prints. Then asks each TLS host as deploy does
@@ -100,7 +100,8 @@ Certificates are issued where boks runs, not on the servers: DNS tokens are ofte
 IP. Export the provider's credentials (e.g. CLOUDFLARE_DNS_API_TOKEN) before cert issue/renew.
 
 An image on a private registry (a registry block in boks.yml) is pulled with the token from the
-environment boks runs in, under the name registry.token_env; deploy and rollback refuse without it.
+environment boks runs in, under the name registry.token_env; deploy refuses without it, rollback only when the image
+is not on the server.
 The server is logged in for the pull only and logged out after it.
 `
 

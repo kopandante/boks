@@ -363,12 +363,9 @@ func CheckHairpin(ctx context.Context, r remote.Runner, log io.Writer, cfg *conf
 }
 
 // CheckRolledBackHairpin is CheckHairpin after a rollback: the hosts asked for are the ones the restored
-// release serves — its own ports, under today's tls, as the rollback routed them — read from the release
-// the server now records as current.
+// release serves — its own ports and TLS, as the rollback routed them — read from the release the server
+// now records as current.
 func CheckRolledBackHairpin(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config) error {
-	if !cfg.TLS {
-		return nil
-	}
 	id, err := release.Current(ctx, r, cfg.App)
 	if err != nil {
 		return fmt.Errorf("reading the restored release for the hairpin check: %w", err)

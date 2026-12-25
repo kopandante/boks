@@ -67,7 +67,9 @@ type Snapshot struct {
 	Digest  string        `json:"digest,omitempty"`
 	Ports   []config.Port `json:"ports"`
 	Volumes []string      `json:"volumes"`
-	TLS     bool          `json:"tls"`
+	// TLS says whether the hosts were served with TLS. Every boks has written it; nil is a snapshot that
+	// lost it, which a rollback does not take for plain HTTP (boks#223).
+	TLS *bool `json:"tls"`
 	// CertDomains are the domains of the certificate the routes were deployed with; a host they
 	// cover was routed at that certificate rather than at the proxy's automatic HTTPS.
 	CertDomains []string `json:"cert_domains,omitempty"`

@@ -3,8 +3,15 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +21,7 @@ import (
 	"time"
 
 	"github.com/kopandante/boks/internal/config"
+	"github.com/kopandante/boks/internal/proxy"
 	"github.com/kopandante/boks/internal/release"
 )
 
@@ -357,7 +365,7 @@ func TestCheckRollbackAsksForTheMigration(t *testing.T) {
 		t.Errorf("no routes either side: kamal-proxy is not in the way, got %v", err)
 	}
 	f.out["cat .boks/bot/releases/bot-v1-1.json"] = strings.Replace(f.out["cat .boks/bot/releases/bot-v1-1.json"],
-		`"ports":[]`, `"ports":[{"name":"web","port":80,"host":"bot.example.com"}]`, 1)
+		`"ports":[]`, `"tls":true,"ports":[{"name":"web","port":80,"host":"bot.example.com"}]`, 1)
 	if _, err := CheckRollback(context.Background(), f, parse(t, noPorts), ""); err == nil || !strings.Contains(err.Error(), "boks proxy migrate") {
 		t.Errorf("want the migration asked for, got %v", err)
 	}
@@ -739,5 +747,129 @@ func TestRollbackRefusesADamagedStopTimeout(t *testing.T) {
 		if g.callAt("docker stop") >= 0 || g.callAt("docker run") >= 0 {
 			t.Errorf("stop_timeout %s: nothing may change before the refusal: %v", v, g.calls)
 		}
+	}
+}
+
+// routedReleases is a server where demo-v2-2 serves and demo-v1-1, the release before it, was recorded
+// with the given fields after its port.
+func routedReleases(t *testing.T, host, fields string) *fake {
+	f := routedFake(t)
+	f.out["sh -c ls -1"] = "demo-v1-1.json\ndemo-v2-2.json\n"
+	f.out["sh -c cat '.boks/demo/current'"] = "demo-v2-2\n"
+	f.out["cat .boks/demo/releases/demo-v2-2.json"] = `{"id":"demo-v2-2","previous":"demo-v1-1"}`
+	f.out["cat .boks/demo/releases/demo-v1-1.json"] = `{"version":12,"id":"demo-v1-1","app":"demo","image":"ghcr.io/x/y","tag":"v1",
+		"digest":"sha256:old","ports":[{"name":"web","port":3000,"host":"` + host + `"}],"networks":[{"name":"boks-demo","aliases":["demo"]}]` + fields + `}`
+	return f
+}
+
+// certPEM is a self-signed certificate that ends at notAfter.
+func certPEM(t *testing.T, notAfter time.Time) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: notAfter.Add(-time.Hour), NotAfter: notAfter}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+// The routes are the release's, TLS and certificate with them: a config that has since lost `ports` or
+// `tls` does not bring the site back over plain HTTP and call it done (boks#223).
+func TestRollbackServesTheRoutesOfTheRelease(t *testing.T) {
+	const (
+		app      = "app: demo\nimage: ghcr.io/x/y\nservers: [lab]\n"
+		ports    = "ports: [{name: web, port: 3000, host: demo.example.com}]\n"
+		wildcard = `,"tls":true,"cert_domains":["*.example.com"]`
+		file     = "/certs/boks/_.example.com.crt"
+		read     = "docker exec boks-proxy cat " + file
+	)
+	today := func(domain string) string {
+		return app + ports + "tls: true\ncert: {domains: [\"" + domain + "\"], dns: cloudflare, email: a@example.com}\n"
+	}
+	valid, expired := certPEM(t, time.Now().Add(24*time.Hour)), certPEM(t, time.Now().Add(-time.Hour))
+	for _, c := range []struct {
+		name, config, host, fields string
+		cert                       string // what the server holds at file; "" is no file
+		tls                        bool
+		certFile                   string // the certificate the host is routed at; "" is automatic HTTPS
+		says                       string
+		refused                    string
+	}{
+		{name: "ports and tls removed", config: app, fields: `,"tls":true`, tls: true},
+		{name: "tls removed", config: app + ports, fields: `,"tls":true`, tls: true},
+		{name: "ports and cert removed", config: app, fields: wildcard, cert: valid, tls: true, certFile: file, says: "does not renew"},
+		{name: "wildcard host, cert removed", config: app, host: "*.example.com", fields: wildcard, cert: valid, tls: true, certFile: file},
+		{name: "cert for other hosts today", config: today("*.other.com"), fields: wildcard, cert: valid, tls: true, certFile: file},
+		{name: "another cert for the host today", config: today("demo.example.com"), fields: wildcard, cert: valid, tls: true, certFile: "/certs/boks/demo.example.com.crt"},
+		{name: "cert removed, file gone", config: app, fields: wildcard, refused: "_.example.com.crt"},
+		{name: "cert removed, file expired", config: app, fields: wildcard, cert: expired, refused: "expired"},
+		{name: "ran without tls", config: app, fields: `,"tls":false`},
+		{name: "ran without tls, tls today", config: app + ports + "tls: true\n", fields: `,"tls":false`, says: "plain HTTP"},
+		{name: "tls not recorded, tls today", config: app + ports + "tls: true\n", tls: true},
+		{name: "tls not recorded, none today", config: app + ports, refused: "does not say whether"},
+		{name: "tls not recorded, no ports today", config: app, refused: "does not say whether"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.host == "" {
+				c.host = "demo.example.com"
+			}
+			f := routedReleases(t, c.host, c.fields)
+			f.out[proxyState] = "running\tcaddy"
+			if c.cert == "" {
+				f.fail[read] = errors.New("cat: can't open '" + file + "': No such file or directory")
+			} else {
+				f.out[read] = c.cert
+			}
+			f.out["docker exec boks-proxy cat /certs/boks/demo.example.com.crt"] = valid
+			cfg := parse(t, c.config)
+			_, checked := CheckRollback(context.Background(), f, cfg, "")
+			var log strings.Builder
+			err := Rollback(context.Background(), f, &log, cfg, "", quick())
+			if c.refused != "" {
+				for _, err := range []error{checked, err} {
+					if err == nil || !strings.Contains(err.Error(), c.refused) {
+						t.Errorf("want a refusal with %q, got %v", c.refused, err)
+					}
+				}
+				if f.has("docker run") || f.has("docker stop") || f.has("docker pull") || f.has("docker network create") || len(f.uploads) > 0 || len(f.appends) > 0 {
+					t.Errorf("a refusal must leave the server as it was: %v", f.calls)
+				}
+				return
+			}
+			if checked != nil || err != nil {
+				t.Fatalf("want the rollback done: %v, %v", checked, err)
+			}
+			// The first line is the fragment's format.
+			_, body, _ := strings.Cut(f.fragmentWrite("demo"), "\n")
+			var got proxy.Fragment
+			if err := json.Unmarshal([]byte(body), &got); err != nil || len(got.Routes) != 1 {
+				t.Fatalf("want one route written: %v %q", err, f.fragmentWrite("demo"))
+			}
+			rt, certFile := got.Routes[0], ""
+			if rt.Cert != nil {
+				certFile = rt.Cert.Certificate
+			}
+			if rt.Host != c.host || rt.TLS != c.tls || certFile != c.certFile {
+				t.Errorf("want %s tls=%v cert=%q, got %+v cert=%q", c.host, c.tls, c.certFile, rt, certFile)
+			}
+			if !strings.Contains(log.String(), c.says) {
+				t.Errorf("want %q said: %s", c.says, log.String())
+			}
+		})
+	}
+}
+
+// A proxy that is down cannot be asked for the certificate: that does not refuse the rollback, which
+// boots it and asks then.
+func TestCheckRollbackWithTheProxyDown(t *testing.T) {
+	f := routedReleases(t, "demo.example.com", `,"tls":true,"cert_domains":["*.example.com"]`)
+	f.out[proxyState] = "exited\tcaddy"
+	f.fail["docker exec boks-proxy cat /certs/boks/"] = errors.New("container is not running")
+	if _, err := CheckRollback(context.Background(), f, parse(t, "app: demo\nimage: ghcr.io/x/y\nservers: [lab]\n"), ""); err != nil {
+		t.Errorf("want the proxy left to the rollback, got %v", err)
 	}
 }
