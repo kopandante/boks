@@ -138,7 +138,8 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 	has := func(p string) bool { return strings.HasPrefix(cmd, p) }
 	switch {
 	case isSwapBack(cmd):
-		return swappedBack(args[2], func(a ...string) (string, error) { return s.do(ctx, strings.Join(a, " "), a) })
+		return swappedBack(args[2], func(a ...string) (string, error) { return s.do(ctx, strings.Join(a, " "), a) },
+			func(token string) bool { return s.admit != token && s.locks[lockPath(s.app)] })
 	case has("mkdir /tmp/"):
 		if s.locks[last] {
 			return "", errors.New("exists")
@@ -524,5 +525,24 @@ func TestAnInterruptedApplyKeepsPortAndPolicyTogether(t *testing.T) {
 	}
 	if before == 0 || after == 0 {
 		t.Errorf("%d before the change, %d after", before, after)
+	}
+}
+
+// A new copy docker would not remove is reported with docker's own words, in the error (boks#235).
+func TestACopyThatWouldNotGoSaysWhy(t *testing.T) {
+	f := routelessFake("unhealthy")
+	f.fail["docker rm -f -v bot-v2-1700000000"] = errors.New("container is marked for removal and cannot be started")
+	ran := false
+	f.onRun = func(cmd string) {
+		if ran = ran || strings.HasPrefix(cmd, "docker run -d"); ran {
+			f.out["docker ps -a --filter name=^bot-v2-1700000000$"] = "bot-v2-1700000000\tbot"
+		}
+	}
+	err := Run(context.Background(), f, io.Discard, parse(t, noPorts), "v2", quick())
+	if err == nil || !strings.Contains(err.Error(), "could not be confirmed removed") || !strings.Contains(err.Error(), "marked for removal") {
+		t.Errorf("want docker's reason: %v", err)
+	}
+	if f.has("docker start bot-v1-1") {
+		t.Errorf("the old copy started beside it: %v", f.calls)
 	}
 }

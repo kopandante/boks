@@ -186,7 +186,7 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	}
 	cmd := strings.Join(args, " ")
 	if isSwapBack(cmd) {
-		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) })
+		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) }, nil)
 	}
 	f.calls = append(f.calls, cmd)
 	if f.onRun != nil {
@@ -233,26 +233,31 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 
 func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable) }
 
-var quotedArg = regexp.MustCompile(`'([^']*)'`)
+var (
+	quotedArg  = regexp.MustCompile(`'([^']*)'`)
+	dockerCall = regexp.MustCompile(`'docker'( '[^']*')+`)
+)
 
-// swappedBack runs swapBack's script as a shell would, each docker command of it through run.
-func swappedBack(script string, run func(...string) (string, error)) (string, error) {
+// swappedBack runs swapBack's script as a shell would, each docker command of it through run. taken says
+// whether another run has the app, given this run's admission token; nil is no.
+func swappedBack(script string, run func(...string) (string, error), taken func(token string) bool) (string, error) {
 	var said []string
 	for _, line := range strings.Split(strings.TrimPrefix(script, remote.Unstoppable), "\n") {
-		var args []string
-		for _, m := range quotedArg.FindAllStringSubmatch(line, -1) {
-			args = append(args, m[1])
+		if strings.Contains(line, takenOver) && taken != nil && taken(quotedArg.FindStringSubmatch(line)[1]) {
+			return strings.Join(append(said, takenOver), "\n"), nil
 		}
-		if len(args) == 0 {
-			continue
-		}
-		out, err := run(args...)
-		if strings.HasPrefix(line, "left=") {
-			if err != nil || strings.TrimSpace(out) != "" {
-				return strings.Join(said, "\n"), errors.New("exit status 1")
+		for _, call := range dockerCall.FindAllString(line, -1) {
+			var args []string
+			for _, m := range quotedArg.FindAllStringSubmatch(call, -1) {
+				args = append(args, m[1])
 			}
-		} else if err != nil {
-			said = append(said, err.Error())
+			out, err := run(args...)
+			if err != nil {
+				said = append(said, err.Error())
+			}
+			if strings.HasPrefix(line, "left=") && (err != nil || strings.TrimSpace(out) != "") {
+				return "", errors.New("sh: exit status 1: " + strings.Join(said, "\n"))
+			}
 		}
 	}
 	return strings.Join(said, "\n"), nil

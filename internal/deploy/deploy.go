@@ -494,11 +494,11 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	// running. The old copy comes back only once the new one is verifiably gone; otherwise both would
 	// run at once. The entry closes only after the cleanup, so a run cut during it stays visibly
 	// unfinished.
-	gone, down := swapBack(cleanup, r, log, cfg.App, name, stopped)
+	gone, down := swapBack(cleanup, r, log, cfg.App, name, stopped, adm.token)
 	if !gone {
 		finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
-		return fmt.Errorf("%w\n%s could not be confirmed removed, so %v were left stopped rather than risk two copies running at once: remove it, then `docker start` them",
-			err, name, stopped)
+		return fmt.Errorf("%w\n%s could not be confirmed removed (%w), so %v were left stopped rather than risk two copies running at once: remove it, then `docker start` them",
+			err, name, down, stopped)
 	}
 	err = errors.Join(err, down)
 	finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
@@ -553,22 +553,23 @@ func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name stri
 }
 
 // swapBack removes the new copy of a stop-first run that failed and starts the stopped ones again, and
-// reports whether the new one is verifiably gone and which of the others are not back. The two cannot
+// reports whether the new one is verifiably gone, and why it is not or which of the others are not back. The two cannot
 // overlap, so between them the app has no copy running: they are one command on the server, which goes
 // on without boks, and a second signal in the middle does not leave the app down (boks#222). The old
-// copies start only once docker says the new one is gone. The stop's wait and a name another app holds are
-// as in discard.
-func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string) (gone bool, down error) {
+// copies start only once docker says the new one is gone, and not once another run has the app
+// (swapBackScript). The stop's wait and a name another app holds are as in discard. token is this run's
+// admission lock.
+func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string, token string) (gone bool, why error) {
 	owner, there, err := nameOwner(ctx, r, name)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 	if there && owner != app {
 		fmt.Fprintf(log, "%s belongs to %q, not to this deploy, and is left alone\n", name, owner)
 		return true, revive(ctx, r, log, stopped)
 	}
 	fmt.Fprintf(log, "remove %s, restart %v\n", name, stopped)
-	script := swapBackScript(name, stopped)
+	script := swapBackScript(app, name, stopped, token)
 	// A failed call may be a lost connection, with the script going on: run again, it waits for the same
 	// stop and ends in the same place.
 	for range 2 {
@@ -576,27 +577,43 @@ func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name str
 		if out, err = r.Run(ctx, "sh", "-c", script); out != "" {
 			fmt.Fprintf(log, "warning: %s\n", strings.ReplaceAll(out, "\n", "; "))
 		}
+		if err == nil && strings.Contains(out, takenOver) {
+			return true, fmt.Errorf("another run of %s took the app over once its lock was cleared, so %v were left stopped", app, stopped)
+		}
 		if err == nil {
 			return true, notRunning(ctx, r, stopped)
 		}
 	}
 	fmt.Fprintf(log, "warning: %v\n", err)
-	if _, there, err := nameOwner(ctx, r, name); err != nil || there {
-		return false, nil
+	if _, there, asked := nameOwner(ctx, r, name); asked != nil || there {
+		return false, err
 	}
 	return true, revive(ctx, r, log, stopped)
 }
 
-// swapBackScript is swapBack's command. What docker says of a failure is its output; it fails when the
-// new copy is still there.
-func swapBackScript(name string, stopped []string) string {
-	const quiet = " 2>&1 >/dev/null\n"
-	script := remote.Unstoppable + remote.Shell("docker", "stop", name) + quiet + remote.Shell("docker", "rm", "-f", "-v", name) + quiet +
-		"left=$(" + remote.Shell("docker", "ps", "-a", "--filter", "name=^"+regexp.QuoteMeta(name)+"$", "--format", "{{.Names}}") + ") && [ -z \"$left\" ] || exit 1\n"
+// takenOver is what swapBackScript says when it left the old copies stopped for another run.
+const takenOver = "boks: another run has the app"
+
+// swapBackScript is swapBack's command. What docker says of a failure is its output, or its error when
+// the new copy is still there.
+//
+// It can outlive its boks by a whole stop_timeout, and the app may be unlocked and deployed again
+// meanwhile: the old copy would then start beside the new run's (boks#235). So it starts the old copies
+// holding the app: by this run's admission lock, or, once that is cleared, by the app's lock, taken for
+// the start. A lock cleared with no run after it is no reason to leave the app down.
+func swapBackScript(app, name string, stopped []string, token string) string {
+	lock := remote.Quote(lockPath(app))
+	script := remote.Unstoppable +
+		"said=$({ " + remote.Shell("docker", "stop", name) + "; " + remote.Shell("docker", "rm", "-f", "-v", name) + "; } 2>&1 >/dev/null)\n" +
+		"left=$(" + remote.Shell("docker", "ps", "-a", "--filter", "name=^"+regexp.QuoteMeta(name)+"$", "--format", "{{.Names}}") + " 2>&1) && [ -z \"$left\" ] || " +
+		"{ printf '%s\\n' \"$said\" \"$left\" >&2; exit 1; }\n" +
+		"[ -z \"$said\" ] || echo \"$said\"\n" +
+		"took=\n" +
+		"[ \"$(readlink " + admitLock + ")\" = " + remote.Quote(token) + " ] || { mkdir " + lock + " 2>/dev/null && took=1; } || { echo " + remote.Quote(takenOver) + "; exit 0; }\n"
 	for _, c := range stopped {
-		script += remote.Shell("docker", "start", c) + quiet
+		script += remote.Shell("docker", "start", c) + " 2>&1 >/dev/null\n"
 	}
-	return script + "true"
+	return script + "[ -z \"$took\" ] || rmdir " + lock
 }
 
 // nameOwner says whether a container is named exactly name and which app labelled it. The name

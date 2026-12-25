@@ -31,6 +31,7 @@ const fakeDocker = `#!/bin/sh
 for a in "$@"; do last=$a; done
 echo "$1 $last" >> calls
 step=$1
+[ "$1" != login ] || echo $$ > login-pid
 case "$*" in "inspect --format {{if .State.Health}}"*) step=health;; esac
 # slow makes the step a signal is aimed at last: it says it began, and acts only after its seconds.
 if [ -e "slow-$step" ]; then s=$(cat "slow-$step"); rm "slow-$step"; touch began; sleep "$s" >/dev/null 2>&1; trap 'touch acted' EXIT; fi
@@ -50,9 +51,10 @@ logout*) echo '{"auths":{}}' > conf/config.json;;
 "ps --filter label="*) for f in box/*; do grep -q running "$f" && echo "${f#box/}"; done; true;;
 "run -d"*) while [ $# -gt 0 ]; do [ "$1" = --name ] && echo running > "box/$2"; shift; done;;
 stop*) echo exited > "box/$last";;
-start*) echo running > "box/$last";;
+start*) [ -e "box/$last" ] && echo running > "box/$last";;
 rm*) rm -f "box/$last";;
 esac
+[ "$(cat box/* 2>/dev/null | grep -c running)" -lt 2 ] || touch two-copies
 `
 
 // fakeLego takes a second over its certificate, and says so when it is told to stop.
@@ -114,14 +116,24 @@ func deployUntil(t *testing.T, step string, c setting) *signalled {
 	if step != "" {
 		s.slow(step, max(c.takes, 1))
 	}
+	s.start(c)
+	if step != "" {
+		s.await("began")
+	}
+	return s
+}
+
+// start runs boks against the server as c says; s.cmd is that run.
+func (s *signalled) start(c setting) {
+	s.t.Helper()
 	argv := append(c.wrap, os.Args[0], "-test.run=^TestInterruptedBoks$")
 	s.cmd = exec.Command(argv[0], argv[1:]...)
-	path := dir + "/ssh:" + os.Getenv("PATH")
+	path := s.dir + "/ssh:" + os.Getenv("PATH")
 	if c.local {
-		path = dir + "/bin:" + path
+		path = s.dir + "/bin:" + path
 	}
-	s.cmd.Env = append(os.Environ(), "BOKS_TEST_SERVER="+dir, "BOKS_TEST_EXE="+os.Args[0], "BOKS_TEST_LOCAL="+strconv.FormatBool(c.local),
-		"BOKS_TEST_ARGS="+strings.Join(c.args, " "), "DOCKER_CONFIG="+dir+"/conf", "SHOP_TOKEN=t0ken",
+	s.cmd.Env = append(os.Environ(), "BOKS_TEST_SERVER="+s.dir, "BOKS_TEST_EXE="+os.Args[0], "BOKS_TEST_LOCAL="+strconv.FormatBool(c.local),
+		"BOKS_TEST_ARGS="+strings.Join(c.args, " "), "DOCKER_CONFIG="+s.dir+"/conf", "SHOP_TOKEN=t0ken",
 		// Under -race a process sleeps a second as it exits, and every ssh here is one.
 		"GORACE=atexit_sleep_ms=0", "PATH="+path)
 	s.cmd.Stdout, s.cmd.Stderr = &s.out, &s.out
@@ -131,13 +143,10 @@ func deployUntil(t *testing.T, step string, c setting) *signalled {
 	s.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	s.cmd.WaitDelay = 5 * time.Second
 	if err := s.cmd.Start(); err != nil {
-		t.Fatal(err)
+		s.t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL) })
-	if step != "" {
-		s.await("began")
-	}
-	return s
+	pid := s.cmd.Process.Pid
+	s.t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
 }
 
 // slow has docker's next call of step take seconds.
@@ -290,13 +299,12 @@ func TestATimeoutIsOneSignal(t *testing.T) {
 	for i := range max(times, 2) {
 		t.Run(fmt.Sprint("timeout ", i), func(t *testing.T) {
 			t.Parallel()
-			s := deployUntil(t, "", setting{health: "starting", wrap: []string{timeout, "--signal=TERM", "2"}})
+			s := deployUntil(t, "health", setting{health: "starting", wrap: []string{timeout, "--signal=TERM", "600"}})
+			// Its timer is SIGALRM: sent now, it runs out while the new copy is waited for, however slow the machine.
+			_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGALRM)
 			_ = s.cmd.Wait()
 			if s.cmd.ProcessState.ExitCode() != 124 || !strings.Contains(s.out.String(), "finishing the step under way") {
 				t.Errorf("want the timeout to end the run, got %d\n%s", s.cmd.ProcessState.ExitCode(), s.out.String())
-			}
-			if !strings.Contains(s.out.String(), "run demo-v2-") {
-				t.Errorf("the timeout came before the new copy ran\n%s", s.out.String())
 			}
 			s.cleanedUp()
 		})
@@ -325,6 +333,73 @@ func TestASecondSignalMidCleanupKeepsTheAppUp(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The server's cleanup outlives its boks by the stop of the new copy. Unlocked and deployed again in that
+// time, the app is the new run's, and the old copy stays down (boks#235); unlocked and left alone, it comes back.
+func TestACleanupThatOutlivesItsRunMeetsTheNextOne(t *testing.T) {
+	for _, next := range []bool{true, false} {
+		t.Run(fmt.Sprint("deployed again ", next), func(t *testing.T) {
+			t.Parallel()
+			s := deployUntil(t, "health", setting{health: "starting"})
+			s.await("acted")
+			s.slow("stop", 4)
+			s.signal(syscall.SIGINT)
+			s.await("began")
+			s.signal(syscall.SIGTERM)
+			_ = s.cmd.Wait()
+			s.start(setting{args: []string{"unlock", "--own"}})
+			if err := s.cmd.Wait(); err != nil {
+				t.Fatalf("%v\n%s", err, s.out.String())
+			}
+			want := "demo-old-1 running"
+			if next {
+				s.start(setting{args: []string{"deploy", "v3"}})
+				for end := time.Now().Add(10 * time.Second); !strings.Contains(s.boxes(), "demo-v3-"); time.Sleep(10 * time.Millisecond) {
+					if time.Now().After(end) || s.has("acted") {
+						t.Fatalf("the new run started no copy while the cleanup waited: %s\n%s", s.boxes(), s.out.String())
+					}
+				}
+			}
+			s.await("acted")
+			time.Sleep(time.Second) // what is left of the cleanup is a few docker calls
+			if next {
+				if err := os.WriteFile(filepath.Join(s.dir, "health"), []byte("healthy\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.cmd.Wait(); err != nil {
+					t.Errorf("the new run: %v\n%s", err, s.out.String())
+				}
+				want = "demo-v3-"
+			}
+			if got := s.boxes(); s.has("two-copies") || !strings.HasPrefix(got, want) || !strings.HasSuffix(got, " running") || strings.Contains(got, ",") {
+				t.Errorf("two copies at once %v, now %s\n%s", s.has("two-copies"), got, s.out.String())
+			}
+			if s.has("tmp/boks-demo.lock") || s.has("tmp/boks.admit.lock") {
+				t.Errorf("a lock was left\n%s", s.out.String())
+			}
+		})
+	}
+}
+
+// A login that takes longer than boks gives a command to end on the server is ended with it: nothing is
+// left that could write the token later (boks#235).
+func TestASignalMidLoginLeavesNoToken(t *testing.T) {
+	s := deployUntil(t, "login", setting{local: true, takes: 13, yaml: demoYAML + "registry: {host: ghcr.io, token_env: SHOP_TOKEN}\n"})
+	s.await("login-pid")
+	_ = syscall.Kill(s.cmd.Process.Pid, syscall.SIGTERM)
+	_ = s.cmd.Wait()
+	b, _ := os.ReadFile(filepath.Join(s.dir, "login-pid"))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if syscall.Kill(pid, 0) == nil {
+		t.Errorf("docker login still runs and will write the token\n%s", s.out.String())
+	}
+	if b, _ := os.ReadFile(filepath.Join(s.dir, "conf/config.json")); strings.Contains(string(b), "ghcr.io") {
+		t.Errorf("the token is left: %s", b)
 	}
 }
 
