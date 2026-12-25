@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -80,9 +81,10 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 		fmt.Fprintf(log, "warning: release %s was recorded without listen, so it publishes no port on the host, "+
 			"and clients on other servers cannot reach it\n", id)
 	}
+	auto := automaticHTTPS(cfg, target)
 	// Everything else — stopping an app without routes before its old copy comes back, the route
 	// switch and putting the routes back on failure, the certificate checks — is what a deploy does, by the same code.
-	return put(ctx, r, log, target, launch{
+	err = put(ctx, r, log, target, launch{
 		action: "rollback", again: "boks rollback " + id, tag: snapshot.Tag, ref: ref,
 		stopFirst: cfg.ReplaceMode() == config.ReplaceStopFirst,
 		start: func(ctx context.Context, name string, named bool) error {
@@ -102,6 +104,23 @@ func Rollback(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.C
 		},
 		id: id,
 	}, o)
+	if err == nil && len(auto) > 0 {
+		fmt.Fprintf(log, "HTTPS of %s: today's config has no TLS and release %s had, so Caddy issues the certificate itself, by HTTP-01; "+
+			"until it has, HTTPS does not answer, and it needs port 80 of this server reachable from the internet\n", strings.Join(auto, ", "), id)
+	}
+	return err
+}
+
+// automaticHTTPS are the hosts a rollback returns to the proxy's automatic HTTPS although today's config
+// asks for no TLS.
+func automaticHTTPS(cfg, target *config.Config) []string {
+	var hosts []string
+	for _, p := range target.Ports {
+		if target.TLS && !cfg.TLS && !target.Cert.Covers(p.Host) && !slices.Contains(hosts, p.Host) {
+			hosts = append(hosts, p.Host)
+		}
+	}
+	return hosts
 }
 
 // restored is what a rollback to snapshot runs with.
@@ -180,21 +199,42 @@ func wildcardCert(snapshot *release.Snapshot) *config.Cert {
 }
 
 // checkOwnCert refuses a release whose own certificate, which nothing may have renewed since, cannot
-// serve the hosts target routes at it.
+// serve the hosts target routes at it. The advice fits the cause: a new certificate mends the certificate
+// alone (cert.Unfit).
 func checkOwnCert(ctx context.Context, r remote.Runner, target *config.Config) error {
+	err := ownCertFits(ctx, r, target)
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, new(cert.Unfit)):
+		return fmt.Errorf("%w\nput its `ports`, `tls: true` and `cert:` back into boks.yml and run `boks cert issue`", err)
+	case strings.Contains(err.Error(), "No such container"):
+		return fmt.Errorf("%w\nthe proxy is gone from this server: `boks proxy boot` starts it again, then roll back", err)
+	}
+	return err
+}
+
+func ownCertFits(ctx context.Context, r remote.Runner, target *config.Config) error {
 	crt, _ := cert.ServerPaths(target.Cert)
 	held, err := cert.Stored(ctx, r, target.Cert)
 	if err != nil {
 		return fmt.Errorf("its certificate %s cannot be used: %w", crt, err)
 	}
-	if time.Now().After(held.NotAfter) {
-		return fmt.Errorf("its certificate %s expired on %s", crt, held.NotAfter.Format(time.DateOnly))
+	now := time.Now()
+	if now.After(held.NotAfter) {
+		return cert.Unfit{Err: fmt.Errorf("its certificate %s expired on %s", crt, held.NotAfter.Format(time.DateOnly))}
+	}
+	if now.Before(held.NotBefore) {
+		return cert.Unfit{Err: fmt.Errorf("its certificate %s is valid only from %s", crt, held.NotBefore.Format(time.RFC3339))}
 	}
 	names := &config.Cert{Domains: held.DNSNames}
 	for _, p := range target.Ports {
 		if target.Cert.Covers(p.Host) && !names.Covers(p.Host) {
-			return fmt.Errorf("its certificate %s is for %s and not for %s", crt, strings.Join(held.DNSNames, ", "), p.Host)
+			return cert.Unfit{Err: fmt.Errorf("its certificate %s is for %s and not for %s", crt, strings.Join(held.DNSNames, ", "), p.Host)}
 		}
+	}
+	if err := cert.CheckPair(ctx, r, target.Cert); err != nil {
+		return fmt.Errorf("its certificate %s cannot be used: %w", crt, err)
 	}
 	return nil
 }
@@ -259,8 +299,7 @@ func reproducible(ctx context.Context, r remote.Runner, cfg *config.Config, id s
 	}
 	if target := restored(cfg, snapshot); target.TLS && !cfg.TLS && target.Cert != nil {
 		if err := checkOwnCert(ctx, r, target); err != nil {
-			return "", nil, fmt.Errorf("release %s cannot be served with TLS: %w\n"+
-				"put its `ports`, `tls: true` and `cert:` back into boks.yml and run `boks cert issue`", id, err)
+			return "", nil, fmt.Errorf("release %s cannot be served with TLS: %w", id, err)
 		}
 	}
 	// The release's publications meet today's servers here: an address belongs to one of them. And

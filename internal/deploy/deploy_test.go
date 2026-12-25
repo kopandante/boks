@@ -266,25 +266,37 @@ func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote
 
 var quotedArg = regexp.MustCompile(`'([^']*)'`)
 
-// swappedBack runs swapBack's script as a shell would, each docker command of it through run.
+// swappedBack is bringBackRule on a server where nothing fails for longer than a moment and the lock is
+// free: its docker commands go through run. The rule itself is run by a shell in bringback_test.go.
 func swappedBack(script string, run func(...string) (string, error)) (string, error) {
-	var said []string
-	for _, line := range strings.Split(strings.TrimPrefix(script, remote.Unstoppable), "\n") {
-		var args []string
-		for _, m := range quotedArg.FindAllStringSubmatch(line, -1) {
-			args = append(args, m[1])
-		}
-		if len(args) == 0 {
-			continue
-		}
+	set := func(name string) string {
+		_, v, _ := strings.Cut(script, "\n"+name+"='")
+		v, _, _ = strings.Cut(v, "'\n")
+		return v
+	}
+	var said, back []string
+	ask := func(args ...string) string {
 		out, err := run(args...)
-		if strings.HasPrefix(line, "left=") {
-			if err != nil || strings.TrimSpace(out) != "" {
-				return strings.Join(said, "\n"), errors.New("exit status 1")
-			}
-		} else if err != nil {
+		if err != nil {
 			said = append(said, err.Error())
 		}
+		return out
+	}
+	_, line, _ := strings.Cut(script, "\nset --")
+	line, _, _ = strings.Cut(line, "\n")
+	for _, c := range quotedArg.FindAllStringSubmatch(line, -1) {
+		back = append(back, c[1])
+	}
+	if name := set("new"); name != "" {
+		ask("docker", "stop", name)
+		ask("docker", "rm", "-f", "-v", name)
+		out, err := run("docker", "ps", "-a", "--filter", set("exact"), "--format", "{{.Names}}")
+		if err != nil || slices.ContainsFunc(strings.Split(out, "\n"), func(l string) bool { l, _, _ = strings.Cut(l, "\t"); return l == name }) {
+			return "", errors.New("sh: exit status 1: " + strings.Join(said, "\n"))
+		}
+	}
+	for _, c := range back {
+		ask("docker", "start", c)
 	}
 	return strings.Join(said, "\n"), nil
 }
