@@ -236,14 +236,11 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		if len(rest) == 1 {
 			id = rest[0]
 		}
-		// A rollback pulls only an image the server no longer has, but whether it will is known only
-		// on the server, after the lock: the token is required up front either way.
-		login, err := deploy.NewLogin(cfg, lookupEnv)
-		if err != nil {
-			return err
-		}
-		if len(cfg.Servers) > 1 {
-			if err := sameRollback(ctx, cfg, id); err != nil {
+		// A rollback pulls only an image the server no longer has: without a token it goes on only when
+		// every server says it has the image, asked before anything changes.
+		login := deploy.RollbackLogin(cfg, lookupEnv)
+		if len(cfg.Servers) > 1 || login.Missing() {
+			if err := sameRollback(ctx, cfg, id, login); err != nil {
 				return err
 			}
 		}
@@ -379,10 +376,13 @@ func assembleHere(ctx context.Context, out io.Writer, check bool) error {
 // refuses unless that is one release everywhere. A rollback refused halfway through the list would
 // leave the app on two versions; so would one that took each server to its own previous release,
 // as after a deploy that reached only some of them.
-func sameRollback(ctx context.Context, cfg *config.Config, id string) error {
+func sameRollback(ctx context.Context, cfg *config.Config, id string, login *deploy.Login) error {
 	targets := make([]string, len(cfg.Servers))
 	for i, s := range cfg.Servers {
 		target, err := deploy.CheckRollback(ctx, connect(s), cfg, id)
+		if err == nil {
+			err = deploy.CheckRollbackPull(ctx, connect(s), cfg, target, login)
+		}
 		if err != nil {
 			return fmt.Errorf("%s: %w\nno server was rolled back", s, err)
 		}

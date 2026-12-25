@@ -136,6 +136,12 @@ const (
 	caddyUp    = "running\tcaddy"
 )
 
+// leftoversRead lists the env files and mounted files kept for app, as the sweep after a deploy asks.
+func leftoversRead(app string) string {
+	return `sh -c for f in '.boks/` + app + `'/*.env; do [ -f "$f" ] && [ ! -L "$f" ] && echo "$f"; done; ` +
+		`for f in '.boks/` + app + `'/files/*; do [ -d "$f" ] && [ ! -L "$f" ] && echo "$f"; done; true`
+}
+
 // fragment is one app's routes as the server keeps them, dialling target on each port.
 func fragment(t *testing.T, app, target string, ports ...config.Port) string {
 	t.Helper()
@@ -391,6 +397,8 @@ func TestRunHappyPath(t *testing.T) {
 		"docker rm -v demo-v1-1",
 		// keep applies once the old copy is gone; within it nothing is dropped, so no image goes.
 		"sh -c ls -1 '.boks/demo/releases' 2>/dev/null || true",
+		// Then what failed deploys left is looked for; here there is none.
+		leftoversRead("demo"),
 		// The image just pulled is on the app's list, so the releases recorded and the images listed
 		// are read; here neither names anything, and nothing goes.
 		"sh -c if [ -e '.boks/demo/images.jsonl' ]; then cat '.boks/demo/images.jsonl'; fi",
@@ -521,6 +529,8 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"docker stop bot-v1-1",
 		"docker rm -v bot-v1-1",
 		"sh -c ls -1 '.boks/bot/releases' 2>/dev/null || true",
+		// Then what failed deploys left is looked for; here there is none.
+		leftoversRead("bot"),
 		"sh -c if [ -e '.boks/bot/images.jsonl' ]; then cat '.boks/bot/images.jsonl'; fi",
 		recordedRead + `; do [ -e "$f" ] || continue; cat "$f" || exit 1; echo; done`,
 		"docker images --digests ghcr.io/x/bot --format {{.Tag}} {{.Digest}} {{.ID}}",

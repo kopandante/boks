@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -346,6 +347,66 @@ func Prune(ctx context.Context, r remote.Runner, app, current string, keep int) 
 		}
 	}
 	return nil
+}
+
+// Sweep removes the env files and mounted files of releases that were never recorded: a deploy writes
+// them before `docker run`, and one that then failed left no snapshot for Prune to find them by
+// (boks#45). It says whose files went. The caller holds the app's lock and names the release that serves
+// and its container, which a rollback names apart from the release.
+//
+// Only what a deploy names goes: <app>-<tag>-<unix seconds>, older than the release that serves — a
+// newer one may be a run still under way. And only what nothing refers to: no snapshot of the app, and
+// no container on the server, stopped ones included, by its name or by what it mounts. A snapshot or a
+// container list that cannot be read, or one without what serves, is an error, and nothing goes.
+func Sweep(ctx context.Context, r remote.Runner, app, serving, container string) ([]string, error) {
+	dir := remote.Quote(Dir(app))
+	out, err := r.Run(ctx, "sh", "-c", "for f in "+dir+"/*.env; do [ -f \"$f\" ] && [ ! -L \"$f\" ] && echo \"$f\"; done; "+
+		"for f in "+dir+"/files/*; do [ -d \"$f\" ] && [ ! -L \"$f\" ] && echo \"$f\"; done; true")
+	if err != nil {
+		return nil, err
+	}
+	named := regexp.MustCompile("^" + regexp.QuoteMeta(app) + "-.*-[0-9]{10}$")
+	var ids []string
+	for _, p := range strings.Split(out, "\n") {
+		id := strings.TrimSuffix(path.Base(p), ".env")
+		if (p == EnvPath(app, id) || p == FilesDir(app, id)) && named.MatchString(id) &&
+			deployedAt(id) < deployedAt(serving) && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	snapshots, err := r.Run(ctx, "sh", "-c", "for f in "+dir+"/releases/*.json; do [ -e \"$f\" ] || continue; echo \"$f\"; cat \"$f\" || exit 1; echo; done")
+	if err != nil {
+		return nil, fmt.Errorf("read the releases of %s: %w", app, err)
+	}
+	if !strings.Contains(snapshots, snapshotPath(app, serving)) {
+		return nil, fmt.Errorf("%s serves and is not among the releases read of %s", serving, app)
+	}
+	containers, err := r.Run(ctx, "docker", "ps", "-a", "--no-trunc", "--format", "{{.Names}}\t{{.Mounts}}")
+	if err != nil {
+		return nil, fmt.Errorf("list the containers: %w", err)
+	}
+	// Run trims the output, and with it the tab of a last container that mounts nothing.
+	if !strings.Contains("\n"+containers+"\t", "\n"+container+"\t") {
+		return nil, fmt.Errorf("%s serves and is not among the containers docker listed", container)
+	}
+	// The id anywhere in either keeps the files: a mention too many costs disk, one missed costs a release.
+	ids = slices.DeleteFunc(ids, func(id string) bool {
+		return strings.Contains(snapshots, id) || strings.Contains(containers, id)
+	})
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rm := []string{"rm", "-rf"}
+	for _, id := range ids {
+		rm = append(rm, EnvPath(app, id), FilesDir(app, id))
+	}
+	if _, err := r.Run(ctx, rm...); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // Image is what a release ran, as far as removing it goes: the repository, the tag and the digest
