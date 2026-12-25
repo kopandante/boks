@@ -270,8 +270,8 @@ func networkOwner(ctx context.Context, r remote.Runner, network string) (string,
 	return labels["boks.app"], true, nil
 }
 
-// makeNetwork creates the app's network, labelled as the app's, so that a later check — and the
-// `boks rm` to come — can tell it from one that only shares its name.
+// makeNetwork creates the app's network, labelled as the app's, so that a later check — and
+// `boks rm` — can tell it from one that only shares its name.
 func makeNetwork(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config) error {
 	n := cfg.Networks()[0].Name
 	fmt.Fprintf(log, "creating network %s\n", n)

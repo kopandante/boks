@@ -3,6 +3,8 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -123,20 +125,41 @@ func TestRunnerSkipsDuringADeploy(t *testing.T) {
 type local struct{ home, path string }
 
 func (l local) cmd(ctx context.Context, args []string) *exec.Cmd {
-	c := exec.CommandContext(ctx, args[0], args[1:]...)
+	// Looked up in the given PATH, not in this process's, where exec would find the machine's own: a
+	// crontab stood in for must never be the real one, whose table is somebody's. sh alone may be.
+	program := filepath.Join(l.home, "not-on-its-PATH", args[0])
+	if filepath.IsAbs(args[0]) || args[0] == "sh" {
+		program = args[0]
+	} else {
+		for _, dir := range filepath.SplitList(l.path) {
+			if st, err := os.Stat(filepath.Join(dir, args[0])); err == nil && !st.IsDir() {
+				program = filepath.Join(dir, args[0])
+				break
+			}
+		}
+	}
+	c := exec.CommandContext(ctx, program, args[1:]...)
 	c.Dir, c.Env = l.home, []string{"HOME=" + l.home, "PATH=" + l.path}
 	return c
 }
 
 func (l local) Run(ctx context.Context, args ...string) (string, error) {
-	out, err := l.cmd(ctx, args).Output()
-	return strings.TrimSpace(string(out)), err
+	return output(l.cmd(ctx, args))
 }
 
 func (l local) Pipe(ctx context.Context, content []byte, args ...string) (string, error) {
 	c := l.cmd(ctx, args)
 	c.Stdin = bytes.NewReader(content)
+	return output(c)
+}
+
+// output is what c prints, or an error with its stderr, as remote's runners give them.
+func output(c *exec.Cmd) (string, error) {
 	out, err := c.Output()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+	}
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -166,6 +189,15 @@ func TestCheckCronNeedsCrontabAndFlock(t *testing.T) {
 		bin := t.TempDir()
 		for _, tool := range tools {
 			stub(t, bin, tool, "exit 0\n")
+		}
+		for _, tool := range []string{"mkdir", "mktemp", "cat", "awk", "rm"} { // what the check itself runs
+			real, err := exec.LookPath(tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(real, filepath.Join(bin, tool)); err != nil {
+				t.Fatal(err)
+			}
 		}
 		// sh itself is found by this process; the script sees the stubs alone.
 		err := checkCron(context.Background(), local{t.TempDir(), bin}, cfg)
@@ -243,6 +275,312 @@ cp "$1" "$HOME/installed"
 	}
 }
 
+// A crontab that cannot be read is not an empty one: neither adding an app's jobs nor removing them
+// touches it, and the deploy is refused before it starts (boks#230). A read that breaks off after some
+// lines, and one that says nothing, are failures as well.
+func TestAnUnreadableCrontabIsLeftAlone(t *testing.T) {
+	for name, fail := range map[string]string{
+		"refused":  `echo "You (u) are not allowed to use this program (crontab)" >&2; exit 1`,
+		"silent":   `exit 1`,
+		"cut read": `head -n 1 "$HOME/installed"; echo "crontab: input/output error" >&2; exit 1`,
+		"killed":   `kill -9 $$`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, bin := t.TempDir(), t.TempDir()
+			stub(t, bin, "crontab", `if [ "$1" = -l ]; then `+fail+`; fi
+cp "$1" "$HOME/installed"
+`)
+			realFlock(t, bin)
+			r := local{home, bin + ":/usr/bin:/bin"}
+			app := "# boks:app begin\n* * * * * sh $HOME/.boks/app/boks-job app j\n# boks:app end\n"
+			before := "0 1 * * * backup\n# boks:other begin\n* * * * * other\n# boks:other end\n" + app
+			os.WriteFile(filepath.Join(home, "installed"), []byte(before), 0o600)
+			with := &config.Config{App: "app", Schedules: []config.Schedule{{Name: "j", Cron: "0 3 * * *", Command: "true"}}}
+			if err := checkCron(context.Background(), r, with); err == nil || !strings.Contains(err.Error(), "the crontab was not changed") {
+				t.Errorf("the check before a deploy: %v", err)
+			}
+			for what, cfg := range map[string]*config.Config{"adding": with, "removing": {App: "app"}} {
+				os.MkdirAll(filepath.Join(home, ".boks", "app"), 0o700)
+				os.WriteFile(filepath.Join(home, ".boks", "app", "crontab"), []byte(app), 0o600)
+				if err := applySchedules(context.Background(), r, io.Discard, cfg); err == nil || !strings.Contains(err.Error(), "the crontab was not changed") {
+					t.Errorf("%s: %v", what, err)
+				}
+				if b, _ := os.ReadFile(filepath.Join(home, "installed")); string(b) != before {
+					t.Errorf("%s: the crontab was changed:\n%s", what, b)
+				}
+				// Still there for the next deploy to try again.
+				if b, _ := os.ReadFile(filepath.Join(home, ".boks", "app", "crontab")); len(b) == 0 {
+					t.Errorf("%s: the app's block is taken for removed", what)
+				}
+			}
+		})
+	}
+}
+
+// limited runs commands with files capped at 1 or 2 KiB (sh counts in 512 or 1024 bytes), a write past
+// which fails: what a full disk does to them, without one.
+type limited struct{ local }
+
+func (l limited) Run(ctx context.Context, args ...string) (string, error) {
+	return l.local.Run(ctx, append([]string{"sh", "-c", `trap '' XFSZ; ulimit -f 2; exec "$@"`, "sh"}, args...)...)
+}
+
+// A disk that fills up while the new table is written: Debian's crontab -l does not notice it and exits 0
+// (3.0pl1), nor may another tool. The table is installed only when all of it was written; where the
+// file breaks off, at another app's lines or at the app's own, does not matter.
+func TestACrontabNotWrittenWholeIsNotInstalled(t *testing.T) {
+	app := "# boks:app begin\n* * * * * sh $HOME/.boks/app/boks-job app j\n# boks:app end\n"
+	for name, others := range map[string]int{"within the others' lines": 200, "within the app's own": 20} {
+		t.Run(name, func(t *testing.T) {
+			before := strings.Repeat("0 1 * * * /usr/local/bin/backup-of-it\n", others) + app
+			many := &config.Config{App: "app"}
+			for i := range 60 {
+				many.Schedules = append(many.Schedules, config.Schedule{Name: fmt.Sprint("j", i), Cron: "0 3 * * *", Command: "true"})
+			}
+			for what, cfg := range map[string]*config.Config{"adding": many, "removing": {App: "app"}} {
+				if what == "removing" && others == 20 {
+					continue // what is left fits
+				}
+				home, bin := t.TempDir(), t.TempDir()
+				stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null; exit 0; fi
+echo installed >> "$HOME/calls"
+`)
+				realFlock(t, bin)
+				os.WriteFile(filepath.Join(home, "installed"), []byte(before), 0o600)
+				os.MkdirAll(filepath.Join(home, ".boks", "app"), 0o700)
+				os.WriteFile(filepath.Join(home, ".boks", "app", "crontab"), []byte(app), 0o600)
+				r := limited{local{home, bin + ":/usr/bin:/bin"}}
+				if err := applySchedules(context.Background(), r, io.Discard, cfg); err == nil || !strings.Contains(err.Error(), "the crontab was not changed") {
+					t.Errorf("%s: %v", what, err)
+				}
+				if _, err := os.Stat(filepath.Join(home, "calls")); err == nil {
+					t.Errorf("%s: a table was installed", what)
+				}
+				if left, _ := filepath.Glob(filepath.Join(home, ".boks/app/*.new")); left != nil {
+					t.Errorf("%s: a part of the table is left: %v", what, left)
+				}
+			}
+		})
+	}
+}
+
+// Whatever stops the schedules from being applied fails the deploy, though the release serves: its copy is
+// recorded and the old one is retired.
+func TestDeployFailsWhenItsSchedulesAreNotApplied(t *testing.T) {
+	for name, set := range map[string]func(f *fake){
+		"the edit": func(f *fake) { f.fail["sh -c "+cronEdit] = errors.New("sh: exit status 1: no space left") },
+		"the block": func(f *fake) {
+			f.pipeFail = func(path, _ string) error {
+				if path == ".boks/bot/crontab" {
+					return errors.New("no space left")
+				}
+				return nil
+			}
+		},
+	} {
+		f := routelessFake("healthy")
+		f.out["sh -c command -v crontab"] = "yes"
+		set(f)
+		err := Run(context.Background(), f, io.Discard, parse(t, withSchedule), "v2", quick())
+		if err == nil || !strings.Contains(err.Error(), "its schedules were not applied") || !strings.Contains(err.Error(), "no space left") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if !strings.HasPrefix(f.uploads[".boks/bot/current"], "bot-v2-") || !f.has("docker rm -v bot-v1-1") {
+			t.Errorf("%s: the release must be recorded and the old copy retired: %v", name, f.calls)
+		}
+	}
+}
+
+// cronHome is a server with a crontab of its own, set and read with the crontab command alone.
+type cronHome struct {
+	local
+	t *testing.T
+}
+
+// cronProgram is crontab(1) as Debian's: a table is replaced whole or not at all, and -l does not notice a
+// failed write.
+const cronProgram = `if [ "$1" = -l ]; then
+	[ -e "$HOME/installed" ] || { echo "no crontab for u" >&2; exit 1; }
+	/bin/cat "$HOME/installed" 2>/dev/null; exit 0
+fi
+/bin/cp "$1" "$HOME/installing" && /bin/mv "$HOME/installing" "$HOME/installed"
+`
+
+// cronBin has the crontab program. Its tests share one, made before any of them runs: a program written
+// while another test forks cannot be started for a moment ("text file busy").
+func cronBin(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	stub(t, bin, "crontab", cronProgram)
+	if _, err := exec.LookPath("flock"); err != nil {
+		realFlock(t, bin)
+	}
+	return bin
+}
+
+func newCronHome(t *testing.T, bin, table, block string) cronHome {
+	t.Helper()
+	h := cronHome{local{t.TempDir(), bin + ":/usr/bin:/bin"}, t}
+	if err := os.MkdirAll(filepath.Join(h.home, ".boks", "app"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h.write("seed", table)
+	if _, err := h.Run(context.Background(), "crontab", "seed"); err != nil {
+		t.Fatal(err)
+	}
+	h.write(".boks/app/crontab", block)
+	return h
+}
+
+func (h cronHome) bin() string { return strings.Split(h.path, ":")[0] }
+
+func (h cronHome) write(p, body string) {
+	h.t.Helper()
+	if err := os.WriteFile(filepath.Join(h.home, p), []byte(body), 0o600); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h cronHome) table() string {
+	h.t.Helper()
+	out, err := h.cmd(context.Background(), []string{h.bin() + "/crontab", "-l"}).Output()
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return string(out)
+}
+
+const (
+	cronOthers = "MAILTO=\"\"\n0 1 * * * /usr/local/bin/backup 100% \xff\t \n# boks:app-web begin\n* * * * * sh $HOME/.boks/app-web/boks-job app-web x\n# boks:app-web end\n"
+	cronOwn    = "# boks:app begin\n0 0 * * * sh $HOME/.boks/app/boks-job app gone\n# boks:app end\n"
+	cronNew    = "# boks:app begin\n0 3 * * * sh $HOME/.boks/app/boks-job app warm\n# boks:app end\n"
+	cronAfter  = "30 2 * * * after\n"
+)
+
+// cronEdits are the two edits of a table of cronOthers, cronOwn and cronAfter, and what each makes of it.
+var cronEdits = map[string]struct {
+	cfg  *config.Config
+	want string
+}{
+	"adding":   {&config.Config{App: "app", Schedules: []config.Schedule{{Name: "warm", Cron: "0 3 * * *", Command: "true"}}}, cronOthers + cronAfter + cronNew},
+	"removing": {&config.Config{App: "app"}, cronOthers + cronAfter},
+}
+
+// Every program the edit runs goes wrong in turn: does not start; is killed with its output made and
+// empty; writes a part and exits 1; writes a part, or nothing, and exits 0, as Debian's crontab -l does on a full disk
+// (but for the install itself, whose word is all there is). Either the table is right and the edit says so, or it is what it was,
+// byte for byte, and the edit fails. A crontab.new of an earlier boks, as long as the new table, lies
+// beside and never gets in.
+func TestAFaultInAnyStepNeverHarmsTheCrontab(t *testing.T) {
+	const wrapper = `read -r n < "$HOME/n"; n=$((n+1)); echo "$n" > "$HOME/n"
+read -r at fault < "$HOME/fault"
+if [ "$n" = "$at" ]; then
+	echo "NAME $*" > "$HOME/hit"
+	case $fault in
+	absent) exit 127;;
+	killed) kill -9 $$;;
+	nothing) exit 0;;
+	esac
+	case "NAME $1" in
+	"crontab -l"|sed*|cat*|awk*|cmp*|mktemp*) "REAL" "$@" > "$HOME/part"; /usr/bin/head -c $(($(/usr/bin/wc -c < "$HOME/part") / 2)) "$HOME/part";;
+	esac
+	[ "$fault" = quiet ]; exit
+fi
+exec "REAL" "$@"
+`
+	bin, wrapped := cronBin(t), t.TempDir()
+	for _, tool := range []string{"mkdir", "flock", "mktemp", "crontab", "sed", "cat", "awk", "cmp", "rm", "cp", "mv", "tee", "wc"} {
+		real := ""
+		for _, dir := range []string{"/bin", "/usr/bin", bin} { // the last that has it
+			if _, err := os.Stat(filepath.Join(dir, tool)); err == nil {
+				real = filepath.Join(dir, tool)
+			}
+		}
+		stub(t, wrapped, tool, strings.NewReplacer("NAME", tool, "REAL", real).Replace(wrapper))
+	}
+	for what, e := range cronEdits {
+		for _, fault := range []string{"absent", "killed", "part", "quiet", "nothing"} {
+			t.Run(what+" "+fault, func(t *testing.T) {
+				t.Parallel()
+				before := cronOthers + cronOwn + cronAfter
+				var hits []string
+				for at := 1; ; at++ {
+					h := newCronHome(t, bin, before, cronOwn)
+					h.write(".boks/app/crontab.new", strings.Repeat("#", len(e.want)-1)+"\n")
+					h.write("n", "0\n")
+					h.write("fault", fmt.Sprintln(at, fault))
+					// Only the edit runs with the fault: the uploads before it are remote's own.
+					mode := map[string]string{"adding": "add", "removing": "remove"}[what]
+					if mode == "add" {
+						h.write(".boks/app/crontab", cronNew)
+					}
+					_, err := local{h.home, wrapped}.Run(context.Background(), "/bin/sh", "-c", cronEdit, "boks-cron", "app", ".boks/app/crontab", mode)
+					hit, _ := os.ReadFile(filepath.Join(h.home, "hit"))
+					if len(hit) == 0 {
+						if err != nil || h.table() != e.want {
+							t.Fatalf("without a fault: %v\n%s", err, h.table())
+						}
+						t.Logf("%d programs: %s", at-1, strings.Join(hits, ", "))
+						return
+					}
+					tool, _, _ := strings.Cut(string(hit), " ")
+					hits = append(hits, tool)
+					if (fault == "quiet" || fault == "nothing") && tool == "crontab" && !strings.HasPrefix(string(hit), "crontab -l") {
+						continue
+					}
+					if got := h.table(); !(err == nil && got == e.want) && !(err != nil && got == before) {
+						t.Errorf("%s at program %d (%.60q): err %v, the table is\n%s", fault, at, hit, err, got)
+					}
+					// What the directory's own making or removal left behind cannot be helped.
+					if left, _ := filepath.Glob(filepath.Join(h.home, ".boks/crontab.??????")); left != nil && tool != "rm" && tool != "mktemp" {
+						t.Errorf("%s at program %d (%.60q): left %v", fault, at, hit, left)
+					}
+					if err := applySchedules(context.Background(), h, io.Discard, e.cfg); err != nil || h.table() != e.want {
+						t.Errorf("%s at program %d (%.60q): the next run: %v\n%s", fault, at, hit, err, h.table())
+					}
+				}
+			})
+		}
+	}
+}
+
+// The commands of these tests come from the PATH they give, never from this machine's.
+func TestLocalTakesNoProgramOfThisMachine(t *testing.T) {
+	if out, err := (local{t.TempDir(), t.TempDir()}).Run(context.Background(), "cat", "/dev/null"); err == nil {
+		t.Errorf("cat ran without being on the PATH: %q", out)
+	}
+}
+
+// A block without its end, or with another beginning before it: whose the lines after it are cannot be
+// told, so nothing is taken out and the deploy is refused before it starts. An end alone is a line like
+// any other.
+func TestABlockWithoutItsEndIsNotEdited(t *testing.T) {
+	bin := cronBin(t)
+	for name, c := range map[string]struct {
+		table  string
+		broken bool
+	}{
+		"no end":       {"# boks:app begin\n* * * * * x\n" + cronOthers, true},
+		"begins twice": {"# boks:app begin\n* * * * * x\n" + cronOthers + cronOwn, true},
+		"an end alone": {cronOthers + "# boks:app end\n" + cronAfter, false},
+		"two blocks":   {cronOwn + cronOthers + cronOwn, false},
+	} {
+		for what, e := range cronEdits {
+			h := newCronHome(t, bin, c.table, cronOwn)
+			err := applySchedules(context.Background(), h, io.Discard, e.cfg)
+			if c.broken && (err == nil || !strings.Contains(err.Error(), `"# boks:app begin" without its "# boks:app end"`) || h.table() != c.table) {
+				t.Errorf("%s, %s: %v\n%s", name, what, err, h.table())
+			}
+			if !c.broken && (err != nil || !strings.HasPrefix(h.table(), cronOthers)) {
+				t.Errorf("%s, %s: %v\n%s", name, what, err, h.table())
+			}
+		}
+		if err := checkCron(context.Background(), newCronHome(t, bin, c.table, cronOwn), cronEdits["adding"].cfg); (err != nil) != c.broken {
+			t.Errorf("%s: the check before a deploy: %v", name, err)
+		}
+	}
+}
+
 // A log past 1 MB is moved aside before the run writes to it, so a chatty job cannot fill the disk.
 func TestRunnerRotatesALargeLog(t *testing.T) {
 	big := strings.Repeat("x", 1048577)
@@ -283,7 +621,7 @@ func TestJobsPresentChecksEveryCommand(t *testing.T) {
 func TestApplySchedulesOfTwoAppsAtOnceKeepsBoth(t *testing.T) {
 	home, bin := t.TempDir(), t.TempDir()
 	// A read that returns before the edit is done makes the window in which two unserialized edits would overwrite each other.
-	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null; rc=$?; sleep 0.3; exit $rc; fi
+	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null || { echo "no crontab for u" >&2; exit 1; }; sleep 0.3; exit 0; fi
 cp "$1" "$HOME/installed"
 `)
 	realFlock(t, bin)
@@ -309,7 +647,7 @@ cp "$1" "$HOME/installed"
 // Removing one app's block while another app adds its own: the removal is serialized too.
 func TestApplySchedulesRemovalAlongsideAnotherAppsEdit(t *testing.T) {
 	home, bin := t.TempDir(), t.TempDir()
-	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null; rc=$?; sleep 0.3; exit $rc; fi
+	stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null || { echo "no crontab for u" >&2; exit 1; }; sleep 0.3; exit 0; fi
 cp "$1" "$HOME/installed"
 `)
 	realFlock(t, bin)
