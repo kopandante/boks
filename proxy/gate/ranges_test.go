@@ -165,6 +165,147 @@ func TestTokenPool(t *testing.T) {
 	}
 }
 
+// A pool waives the address alone: from its neighbour a token past its lifetime is refused as any visitor's —
+// googleGrace is Googlebot's, not a pool's — and so is one with another fingerprint, or a POST without one
+// (#183). A refused request renews nothing.
+func TestTokenPoolWaivesTheAddressAlone(t *testing.T) {
+	now := time.Now()
+	h := enforcing(t, &Handler{SiteGate: "off", TokenTTL: caddy.Duration(45 * time.Minute),
+		RangeSets: map[string][]string{"meta": {"57.141.16.0/21"}}, TokenPools: []string{"meta"}}, now)
+	cases := []struct {
+		name, method, fp string
+		age              time.Duration
+		status           int
+		reason           string
+	}{
+		{"in time, its fingerprint", http.MethodPost, fp, time.Minute, 200, "token"},
+		{"at the lifetime's end", http.MethodGet, fp, 45 * time.Minute, 200, "token"},
+		{"a millisecond past it", http.MethodGet, fp, 45*time.Minute + time.Millisecond, 401, "expired"},
+		{"an hour old", http.MethodGet, fp, time.Hour, 401, "expired"},
+		{"another fingerprint, POST", http.MethodPost, strings.Repeat("b", 64), 30 * time.Minute, 403, "fp_mismatch"},
+		{"another fingerprint, GET", http.MethodGet, strings.Repeat("b", 64), 30 * time.Minute, 403, "fp_mismatch"},
+		{"no fingerprint, POST", http.MethodPost, "", 30 * time.Minute, 403, "no_fp_header"},
+	}
+	for _, c := range cases {
+		r, extra := withLog(request(c.method, "/api/encar/catalog", "57.141.20.42"))
+		r.AddCookie(&http.Cookie{Name: cookieName, Value: issuedAgo(h, now, c.age, fp, "57.141.20.34")})
+		if c.fp != "" {
+			r.Header.Set(fpHeader, c.fp)
+		}
+		w := serve(t, h, r)
+		if w.Code != c.status || fields(extra)["gate_reason"] != c.reason {
+			t.Errorf("%s: %d %v, want %d %s", c.name, w.Code, fields(extra), c.status, c.reason)
+		}
+		if got := tokenCookies(w); c.status != 200 && len(got) > 0 {
+			t.Errorf("%s: refused, yet renewed: %v", c.name, got)
+		}
+	}
+}
+
+// A token past half its lifetime is renewed for whoever it passes from — its address, its pool, Googlebot's
+// addresses — and for no one else (#185). The renewed token is the old one with a new time: its fingerprint, and
+// its address, not the neighbour's, so it passes from exactly the addresses the old one did. The address of both
+// pools shows why: renewed for that one, a token of the first pool would pass from the second. On an exempt path,
+// which lets every request through, the renewal still asks the same rule: a stranger's visit there renews nothing.
+func TestTokenRenewedWhereItPasses(t *testing.T) {
+	const both = "192.0.2.7"
+	pools := map[string][]string{
+		"meta":   {"57.141.20.34", "57.141.20.42", "2a03:2880:10ff:1::1", both},
+		"other":  {both, "203.0.113.70"},
+		"google": {"66.249.77.193", "66.249.77.192", "2001:4860:4801:10::1"},
+	}
+	addrs := []string{"198.51.100.9", "57.141.24.1", "142.250.32.5", "142.250.32.6", "2001:db8::1"}
+	for _, p := range pools {
+		addrs = append(addrs, p...)
+	}
+	slices.Sort(addrs)
+	addrs = slices.Compact(addrs)
+	now := time.Now()
+	for _, pooled := range []bool{true, false} {
+		h := &Handler{SiteGate: "off", SkipFP: []string{"/api/"}, TokenTTL: caddy.Duration(12 * time.Hour), Exempt: []Exempt{{Prefix: "/api/open"}}}
+		if pooled {
+			h.RangeSets = map[string][]string{"meta": {"57.141.16.0/21", "2a03:2880::/32", both}, "other": {both, "203.0.113.70"}}
+			h.TokenPools = []string{"meta", "other"}
+		}
+		h = enforcing(t, h, now)
+		shares := func(a, b string) bool {
+			for name, p := range pools {
+				if (pooled || name == "google") && slices.Contains(p, a) && slices.Contains(p, b) {
+					return true
+				}
+			}
+			return a == b
+		}
+		ask := func(path, tok, from string) (int, []string) {
+			r := request(http.MethodGet, path, from)
+			r.AddCookie(&http.Cookie{Name: cookieName, Value: tok})
+			w := serve(t, h, r)
+			return w.Code, tokenCookies(w)
+		}
+		for _, signed := range addrs {
+			for _, from := range addrs {
+				for _, age := range []time.Duration{time.Hour, 7 * time.Hour, 13 * time.Hour} {
+					want := 403
+					switch {
+					case age > 12*time.Hour && !(slices.Contains(pools["google"], signed) && slices.Contains(pools["google"], from)):
+						want = 401
+					case shares(signed, from):
+						want = 200
+					}
+					// Googlebot's late token (googleGrace) passes, but is past renewing.
+					renew := want == 200 && age == 7*time.Hour
+					old := issuedAgo(h, now, age, fp, signed)
+					if code, got := ask("/api/open", old, from); code != 200 || (len(got) == 1) != renew {
+						t.Errorf("pools %v, exempt path, token of %s from %s, %s old: %d %v, want 200, renewed %v", pooled, signed, from, age, code, got, renew)
+					}
+					code, got := ask("/api/encar/catalog", old, from)
+					if code != want || (len(got) == 1) != renew || len(got) > 1 {
+						t.Errorf("pools %v, token of %s from %s, %s old: %d %v, want %d, renewed %v", pooled, signed, from, age, code, got, want, renew)
+						continue
+					}
+					if !renew {
+						continue
+					}
+					tok := valueOf(got[0])
+					if pl, reason := h.verify(tok, now); reason != "" || pl.fp != fp || pl.iat != float64(now.UnixMilli()) {
+						t.Errorf("pools %v, token of %s from %s renewed: %+v %q", pooled, signed, from, pl, reason)
+					}
+					for _, a := range addrs {
+						if code, _ := ask("/api/encar/catalog", tok, a); (code == 200) != shares(signed, a) {
+							t.Errorf("pools %v, token of %s renewed from %s: %d from %s, want as the old one", pooled, signed, from, code, a)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Meta's in-app browser on a page left open (#185): the token issued to one address, the API called from the
+// next every ten minutes, the cookie kept as the browser keeps it. Past token_ttl the API still answers.
+func TestTokenPoolOutlivesTheLifetime(t *testing.T) {
+	start := time.Now()
+	h := enforcing(t, &Handler{SiteGate: "off", SkipFP: []string{"/api/"}, TokenTTL: caddy.Duration(45 * time.Minute),
+		RangeSets: map[string][]string{"meta": {"57.141.16.0/21"}}, TokenPools: []string{"meta"}}, start)
+	page := tokenCookies(serve(t, h, request(http.MethodGet, "/cars", "57.141.20.34")))
+	if len(page) != 1 {
+		t.Fatalf("the page: %v, want a token", page)
+	}
+	tok := valueOf(page[0])
+	for at := 10 * time.Minute; at <= 3*time.Hour; at += 10 * time.Minute {
+		h.now = func() time.Time { return start.Add(at) }
+		r := request(http.MethodGet, "/api/encar/catalog", "57.141.20.42")
+		r.AddCookie(&http.Cookie{Name: cookieName, Value: tok})
+		w := serve(t, h, r)
+		if w.Code != 200 {
+			t.Fatalf("%s after the page: %d %s", at, w.Code, w.Body.String())
+		}
+		if got := tokenCookies(w); len(got) == 1 {
+			tok = valueOf(got[0])
+		}
+	}
+}
+
 // Without token_pools two addresses of Meta's are two visitors, as before the pool — though a set holds both.
 func TestNoTokenPoolKeepsAddressBinding(t *testing.T) {
 	h := enforcing(t, &Handler{RangeSets: map[string][]string{"meta": {"57.141.16.0/21"}}}, time.Now())
