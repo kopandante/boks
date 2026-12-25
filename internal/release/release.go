@@ -485,6 +485,96 @@ func SetImages(ctx context.Context, r remote.Runner, app string, imgs []Image) e
 	return remote.UploadAtomic(ctx, r, body, ImagesPath(app))
 }
 
+// claimsDir holds the repositories that runs are getting an image from, a file a run. A run pulls without
+// its app's lock, and the image is named by a snapshot only once it is recorded; between the two nothing else
+// says it is needed. imagesLock serializes a claim with a removal, so a claim made is one the removal sees.
+const (
+	claimsDir  = ".boks/_pulling"
+	imagesLock = ".boks/_pulling.lock"
+)
+
+// ClaimLasts is how long, in minutes, a claim holds unrenewed: its run was killed, or has lost the server. A
+// live one renews it every claimBeat, for no one on the server can ask after a process on another machine.
+const ClaimLasts = "10"
+
+var claimBeat = time.Minute
+
+// ClaimImage keeps every image of repo on the server from being removed by a deploy of any app until what it
+// returns is called; run is who claims it, for whoever looks. The whole repository, for a tag's image is not
+// known before its pull.
+func ClaimImage(ctx context.Context, r remote.Runner, repo, run string) (func() error, error) {
+	// Where there is no flock nothing is removed (RemoveImage), so there is nothing to serialize with.
+	claim, err := r.Run(ctx, "sh", "-c", "umask 077 && mkdir -p "+claimsDir+" && exec 9>>"+imagesLock+" && { flock 9 2>/dev/null; "+
+		"f=$(mktemp "+remote.Quote(claimsDir+"/"+run+".XXXXXX")+") && echo "+remote.Quote(repo)+" > \"$f\" && echo \"$f\"; }")
+	if err != nil {
+		return nil, fmt.Errorf("claim the images of %s: %w", repo, err)
+	}
+	claim = strings.TrimSpace(claim)
+	// Past an interrupt too: the run's cleanup still needs its image.
+	ctx = context.WithoutCancel(ctx)
+	beat, stop := context.WithCancel(ctx)
+	go func() {
+		t := time.NewTicker(claimBeat)
+		defer t.Stop()
+		for {
+			select {
+			case <-beat.Done():
+				return
+			case <-t.C:
+				// -c: a claim given back meanwhile is not made anew. One renewal lost is made up by the next.
+				once, done := context.WithTimeout(beat, claimBeat)
+				_, _ = r.Run(once, "touch", "-c", claim)
+				done()
+			}
+		}
+	}()
+	return func() error {
+		stop()
+		_, err := r.Run(ctx, "rm", "-f", claim)
+		return err
+	}, nil
+}
+
+// PinTag is the tag boks gives an image it pulled by a tag, "" without a digest. Docker's containerd store finds
+// an image, by its digest too, only while some name of its repository is on it, and the tag pulled may move to
+// another image at any moment (docker 29).
+func PinTag(digest string) string {
+	_, hex, ok := strings.Cut(digest, ":")
+	if !ok {
+		return ""
+	}
+	return "boks-" + hex
+}
+
+// PinName is $0 of pinScript, which a test runner knows it by.
+const PinName = "boks-pin-image"
+
+// By its id, which the containerd store makes of the digest, when the tag has moved already.
+const pinScript = `docker tag "$1@$2" "$3" 2>/dev/null || docker tag "$2" "$3"`
+
+// PinImage gives image, <repo>:<tag>@<digest>, its PinTag. It asks no registry, and fails if the image is not on
+// the server.
+func PinImage(ctx context.Context, r remote.Runner, image string) error {
+	ref, digest, _ := strings.Cut(image, "@")
+	repo := ref[:strings.LastIndex(ref, ":")]
+	_, err := r.Run(ctx, "sh", "-c", pinScript, PinName, ref, digest, repo+":"+PinTag(digest))
+	return err
+}
+
+// RemoveName is $0 of removeScript, which a test runner knows it by.
+const RemoveName = "boks-remove-image"
+
+const removeScript = `exec 9>>` + imagesLock + ` && flock -w 60 9 || { echo "$2 stays: the images of the server could not be locked" >&2; exit 1; }
+find ` + claimsDir + ` -type f -mmin +` + ClaimLasts + ` -exec rm -f {} + 2>/dev/null
+if cat ` + claimsDir + `/* 2>/dev/null | grep -qxF -e "$1"; then echo "$2 stays for now: another run is getting an image of $1"; exit 0; fi
+docker rmi "$2" >/dev/null`
+
+// RemoveImage removes image, of repo, unless a run has claimed the repository, and says so if one has.
+func RemoveImage(ctx context.Context, r remote.Runner, repo, image string) (string, error) {
+	out, err := r.Run(ctx, "sh", "-c", removeScript, RemoveName, repo, image)
+	return strings.TrimSpace(out), err
+}
+
 // Recorded is what the releases recorded on a server run, every app's together: the image:tag
 // references and the digests. An image one of them names is a rollback target of some app, and
 // many apps can share one image repository, differing only by tag.

@@ -18,7 +18,7 @@ func pullsUntil(n int, err error) (*fake, *int) {
 	f := newFake()
 	pulls := 0
 	f.onRun = func(cmd string) {
-		if strings.HasPrefix(cmd, "docker pull ") {
+		if strings.HasPrefix(cmd, "docker pull ") && !strings.HasSuffix(cmd, "@sha256:pulled") {
 			pulls++
 			if pulls <= n {
 				f.fail["docker pull "] = err
@@ -37,7 +37,7 @@ var handshake = errors.New(`docker pull: exit status 1: Error response from daem
 func TestPullTriesAgainWhenTheRegistryDoesNotAnswer(t *testing.T) {
 	f, pulls := pullsUntil(2, handshake)
 	var log strings.Builder
-	if err := pull(context.Background(), f, &log, "ghcr.io/x/y:v2", true, nil); err != nil {
+	if _, err := pull(context.Background(), f, &log, "ghcr.io/x/y:v2", nil); err != nil {
 		t.Fatal(err)
 	}
 	if *pulls != 3 || strings.Count(log.String(), "trying again") != 2 || !strings.Contains(log.String(), "(3 of 3)") {
@@ -47,7 +47,7 @@ func TestPullTriesAgainWhenTheRegistryDoesNotAnswer(t *testing.T) {
 	// An error over several lines, as the login's is, still makes one line of the log with its retry.
 	f, _ = pullsUntil(1, errors.New(handshake.Error()+"\nnothing was changed on this server"))
 	log.Reset()
-	if err := pull(context.Background(), f, &log, "ghcr.io/x/y:v2", true, nil); err != nil {
+	if _, err := pull(context.Background(), f, &log, "ghcr.io/x/y:v2", nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(log.String(), "TLS handshake timeout; nothing was changed on this server); trying again") {
@@ -67,7 +67,7 @@ func TestPullTriesAgainWhenTheRegistryDoesNotAnswer(t *testing.T) {
 // and any other error refuse at the first pull.
 func TestPullRefusesWhatTryingAgainWouldNotChange(t *testing.T) {
 	f, pulls := pullsUntil(9, handshake)
-	err := pull(context.Background(), f, io.Discard, "ghcr.io/x/y:v2", true, nil)
+	_, err := pull(context.Background(), f, io.Discard, "ghcr.io/x/y:v2", nil)
 	if err == nil || *pulls != pullTries || !strings.Contains(err.Error(), "failed on the network 3 times") || !strings.Contains(err.Error(), "boks's ssh to this server") || !strings.Contains(err.Error(), "TLS handshake timeout") {
 		t.Errorf("%d pulls: %v", *pulls, err)
 	}
@@ -81,7 +81,7 @@ func TestPullRefusesWhatTryingAgainWouldNotChange(t *testing.T) {
 		"Error response from daemon: manifest for ghcr.io/x/y:v2 not found: manifest unknown after unexpected EOF",
 	} {
 		f, pulls := pullsUntil(9, errors.New(msg))
-		if err := pull(context.Background(), f, io.Discard, "ghcr.io/x/y:v2", true, nil); err == nil || *pulls != 1 {
+		if _, err := pull(context.Background(), f, io.Discard, "ghcr.io/x/y:v2", nil); err == nil || *pulls != 1 {
 			t.Errorf("%q: %d pulls: %v", msg, *pulls, err)
 		}
 	}
@@ -96,7 +96,7 @@ func TestPullPauseEndsWithTheRun(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := pull(ctx, f, io.Discard, "ghcr.io/x/y:v2", true, nil)
+	_, err := pull(ctx, f, io.Discard, "ghcr.io/x/y:v2", nil)
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) || *pulls != 1 || time.Since(start) > 5*time.Second {
 		t.Errorf("%d pulls in %s: %v", *pulls, time.Since(start), err)
 	}

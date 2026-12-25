@@ -121,7 +121,7 @@ func (b brought) run(t *testing.T, script string) (up []string, logged string) {
 		write("caddy-fails", "99\n")
 	}
 	write("tmp/x", "")
-	if b.lock != "free" {
+	if b.lock != "free" && b.lock != "taken over" {
 		if err := os.Mkdir(filepath.Join(dir, "tmp/boks-demo.lock"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -225,6 +225,22 @@ func TestBringBackStartsAgain(t *testing.T) {
 		up, logged := b.run(t, "echo "+fails+" > start-fails\n"+bringBackScript("demo", "", []string{"demo-old-1"}, []string{"demo-old-1"}, "demo.1"))
 		if slices.Contains(up, "demo-old-1") != starts || strings.Contains(logged, "docker start demo-old-1") == starts {
 			t.Errorf("%s failures: running %v, log %q", fails, up, logged)
+		}
+	}
+}
+
+// The lock the cleanup took is cleared by hand while it starts the old copy, and another run takes it: it is
+// that run's, and stays (boks#243).
+func TestBringBackLeavesALockThatIsNotItsOwn(t *testing.T) {
+	for holder, take := range map[string]string{
+		"a deploy":        "mkdir /tmp/boks-demo.lock",
+		"another cleanup": "echo another > /tmp/boks-demo.lock",
+	} {
+		b := brought{"none", "no", "no", "ok", "proxy", "taken over"}
+		script := strings.Replace(bringBackScript("demo", "", []string{"demo-old-1"}, []string{"demo-old-1"}, "demo.1"),
+			"\nstart() {", "\nrm -rf /tmp/boks-demo.lock; "+take+"\nstart() {", 1)
+		if up, _ := b.run(t, script); !slices.Contains(up, "demo-old-1") {
+			t.Errorf("%s: the old copy was not started: %v", holder, up)
 		}
 	}
 }

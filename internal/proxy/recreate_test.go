@@ -147,8 +147,37 @@ func TestBootStopsWhatItSetsAside(t *testing.T) {
 		s.boxes[Container] = box{state, tagBan10, Kind}
 		s.fail["docker stop"] = errors.New("did not stop")
 		before := maps.Clone(s.boxes)
-		if err := Boot(context.Background(), s, &log, tagBan9, false); err == nil || !maps.Equal(s.boxes, before) {
-			t.Errorf("%s, and it does not stop: want a refusal and the names as they were, got %v %v", state, err, s.boxes)
+		if err := Boot(context.Background(), s, &log, tagBan9, false); err == nil || !maps.Equal(s.boxes, before) && !maps.Equal(s.boxes, alone(tagBan10)) {
+			t.Errorf("%s, and it does not stop: want a refusal and the proxy as it was or running, got %v %v", state, err, s.boxes)
+		}
+	}
+}
+
+// A boot that could not make the proxy again leaves it as it was: one that was not stopped runs, for docker,
+// told to stop it, will not start it any more, and its config may be good by now (boks#242).
+func TestAFailedRecreateStartsWhatItStopped(t *testing.T) {
+	lost := errors.New("connection lost")
+	for name, setup := range map[string]func(*swap){
+		"the create fails":                func(s *swap) { s.fail["docker create"] = lost },
+		"the state directory is lost":     func(s *swap) { s.fail["sh -c cd "] = lost },
+		"the rename fails":                func(s *swap) { s.fail["docker rename "+Container+" "+asideName] = lost },
+		"the reply to the stop is lost":   func(s *swap) { s.lost["docker stop"] = true },
+		"the reply to the rename is lost": func(s *swap) { s.lost["docker rename "+Container+" "+asideName] = true },
+	} {
+		for state, after := range map[string]string{"restarting": "running", "paused": "running", "exited": "exited", "created": "exited"} {
+			s := drifted(tagBan10)
+			s.boxes[Container] = box{state, tagBan10, Kind}
+			setup(s)
+			var log strings.Builder
+			if err := Boot(context.Background(), s, &log, tagBan9, false); err == nil {
+				t.Errorf("%s, %s: want the boot to fail", name, state)
+			}
+			if got := s.boxes[Container]; len(s.boxes) != 1 || got.image != tagBan10 || got.state != after && got.state != state {
+				t.Errorf("%s, %s: want the proxy %s under its name, got %v", name, state, after, s.boxes)
+			}
+			if after == "running" && s.boxes[Container].state != "running" {
+				t.Errorf("%s, %s: the proxy was left %s", name, state, s.boxes[Container].state)
+			}
 		}
 	}
 }

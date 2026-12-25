@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sync"
 	"syscall"
@@ -58,13 +59,39 @@ var running = struct {
 // It runs in a session of its own: Ctrl-C in a terminal signals the whole foreground group, and the
 // command would die under an interrupt that lets it finish. A session rather than a group: a
 // background group that reads the terminal is stopped, and the run would hang on it.
+//
+// Until it has that session it is in boks's group, with the signals boks takes back at their default action,
+// and one sent to the group again ends it before it is the command at all. Nothing was done then, so it is
+// started anew (boks#243). Neither how it ended nor its group tells that apart from a command that acted: a
+// signal that finds it inside setsid ends it as the leader of its own. So a shell in the new session says
+// that it is there, then becomes the command.
 func Exec(ctx context.Context, set func(*exec.Cmd), name string, args ...string) error {
-	if ctx.Err() != nil {
-		return fmt.Errorf("not started: %w", context.Cause(ctx))
+	for {
+		if ctx.Err() != nil {
+			return fmt.Errorf("not started: %w", context.Cause(ctx))
+		}
+		if stillborn, err := execOnce(ctx, set, name, args...); !stillborn {
+			return err
+		}
 	}
+}
+
+// execOnce is one start of Exec's command; stillborn says it was ended before its exec.
+func execOnce(ctx context.Context, set func(*exec.Cmd), name string, args ...string) (stillborn bool, err error) {
 	call, done := outlast(ctx)
 	defer done()
-	cmd := exec.CommandContext(call, name, args...)
+	path := exec.Command(name)
+	if path.Err != nil {
+		return false, path.Err
+	}
+	there, says, err := os.Pipe()
+	if err != nil {
+		return false, err
+	}
+	defer there.Close()
+	defer says.Close()
+	cmd := exec.CommandContext(call, "sh", append([]string{"-c", `echo >&3; exec "$0" "$@" 3>&-`, path.Path}, args...)...)
+	cmd.ExtraFiles = []*os.File{says}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	set(cmd)
@@ -79,22 +106,38 @@ func Exec(ctx context.Context, set func(*exec.Cmd), name string, args ...string)
 	running.Lock()
 	if running.over {
 		running.Unlock()
-		return ErrInterrupted
+		return false, ErrInterrupted
 	}
-	err := cmd.Start()
+	err = cmd.Start()
 	if err == nil {
 		running.cmds[cmd] = true
 	}
 	running.Unlock()
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		running.Lock()
 		delete(running.cmds, cmd)
 		running.Unlock()
 	}()
-	return cmd.Wait()
+	err = cmd.Wait()
+	if call.Err() != nil || !signalledWithBoks(err) {
+		return false, err
+	}
+	says.Close()
+	n, _ := there.Read(make([]byte, 1))
+	return n == 0, err
+}
+
+// signalledWithBoks says whether err is a command ended by one of the signals boks takes (interruptible).
+func signalledWithBoks(err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return false
+	}
+	st, ok := exit.Sys().(syscall.WaitStatus)
+	return ok && st.Signaled() && (st.Signal() == syscall.SIGHUP || st.Signal() == syscall.SIGINT || st.Signal() == syscall.SIGTERM)
 }
 
 // StopAll tells every command under way to stop and lets no other start, for a run about to exit

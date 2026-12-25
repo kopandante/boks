@@ -107,7 +107,7 @@ func MigrateProxy(ctx context.Context, r remote.Runner, log io.Writer, image str
 		}
 	}()
 	for _, app := range apps {
-		if err := lock(ctx, r, app); err != nil {
+		if err := lock(ctx, r, log, app); err != nil {
 			return fmt.Errorf("%w; nothing was changed", err)
 		}
 		locked = append(locked, app)
@@ -213,7 +213,7 @@ func restoreKamal(ctx context.Context, r remote.Runner, log io.Writer) error {
 // otherLocks are the apps whose deploy lock is held by someone other than this run, which holds those
 // of locked.
 func otherLocks(ctx context.Context, r remote.Runner, locked []string) ([]string, error) {
-	out, err := r.Run(ctx, "sh", "-c", "for d in /tmp/boks-*.lock; do [ -d \"$d\" ] && echo \"$d\"; done; true")
+	out, err := r.Run(ctx, "sh", "-c", "for d in /tmp/boks-*.lock; do [ -e \"$d\" ] && echo \"$d\"; done; true")
 	if err != nil {
 		return nil, fmt.Errorf("looking for deploys in progress: %w", err)
 	}

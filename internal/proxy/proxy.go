@@ -135,7 +135,7 @@ func Boot(ctx context.Context, r remote.Runner, log io.Writer, image string, nam
 			return err
 		} else if have != want {
 			fmt.Fprintf(log, "proxy: container is %s and lacks what the server's policy needs; creating it again\n", state)
-			if err := recreate(ctx, r, log, image, named); err != nil {
+			if err := recreate(ctx, r, log, state, image, named); err != nil {
 				return err
 			}
 		} else {
@@ -168,10 +168,10 @@ func Boot(ctx context.Context, r remote.Runner, log io.Writer, image string, nam
 	return nil
 }
 
-// recreate makes the stopped proxy again, not started, in the shape the server's policy needs. The old
-// container is set aside until the new one exists: a run cut in between leaves the image on the server,
-// and the next boot puts the old one back.
-func recreate(ctx context.Context, r remote.Runner, log io.Writer, image string, named bool) error {
+// recreate makes the proxy, which is in state and not running, again, not started, in the shape the server's
+// policy needs. The old container is set aside until the new one exists: a run cut in between leaves the
+// image on the server, and the next boot puts the old one back.
+func recreate(ctx context.Context, r remote.Runner, log io.Writer, state, image string, named bool) error {
 	if err := checkAside(ctx, r); err != nil {
 		return err
 	}
@@ -194,18 +194,36 @@ func recreate(ctx context.Context, r remote.Runner, log io.Writer, image string,
 	// Not running is not stopped: set aside while docker restarts it, or paused, it could not be removed, and
 	// after a restart of the daemon it would take 80 and 443 from the new one.
 	if _, err := r.Run(ctx, "docker", "stop", Container); err != nil {
-		return fmt.Errorf("stopping the proxy: %w", err)
+		return leaveAsFound(ctx, r, state, fmt.Errorf("stopping the proxy: %w", err))
 	}
 	if _, err := r.Run(ctx, "docker", "rename", Container, asideName); err != nil {
-		return fmt.Errorf("setting the proxy aside: %w", err)
+		return leaveAsFound(ctx, r, state, fmt.Errorf("setting the proxy aside: %w", err))
 	}
 	if err := create(ctx, r, use); err != nil {
-		// Refused when the create went through and only its reply was lost; the next boot takes it from there.
-		_, _ = r.Run(context.WithoutCancel(ctx), "docker", "rename", asideName, Container)
-		return fmt.Errorf("creating the proxy again: %w", err)
+		return leaveAsFound(ctx, r, state, fmt.Errorf("creating the proxy again: %w", err))
 	}
 	dropAside(ctx, r, log)
 	return nil
+}
+
+// leaveAsFound gives the proxy recreate set aside its name back after cause, and starts it unless state says
+// it was stopped before: docker was still trying to run one that kept crashing, and no longer does once told
+// to stop it, though the config it crashed on may be good by now (boks#242).
+func leaveAsFound(ctx context.Context, r remote.Runner, state string, cause error) error {
+	ctx = context.WithoutCancel(ctx)
+	// Refused when it never was set aside, or when the create went through and only its reply was lost. In the
+	// second the old one is still aside, and the next boot takes it from there.
+	_, _ = r.Run(ctx, "docker", "rename", asideName, Container)
+	if state == "exited" || state == "created" {
+		return cause
+	}
+	if aside, err := exists(ctx, r, asideName); err != nil || aside {
+		return cause
+	}
+	if _, err := r.Run(ctx, "docker", "start", Container); err != nil {
+		return fmt.Errorf("%w\n%s may be left stopped, for starting it again failed: %w", cause, Container, err)
+	}
+	return cause
 }
 
 // checkMigrateReq refuses a proxy whose network namespace does not have the sysctl: every deploy

@@ -377,7 +377,7 @@ func TestAdmissionWaitsForAnotherApp(t *testing.T) {
 	if !strings.Contains(log.String(), "waiting for the deploy of convex") {
 		t.Errorf("the wait must be visible: %q", log.String())
 	}
-	if f.has("docker run") || f.appended() || f.has("sh -c [ ") {
+	if f.has("docker run") || f.appended() || f.has("sh -c [ \"$(readlink") {
 		t.Errorf("nothing changes, and a lock that is not ours is not removed: %v", f.calls)
 	}
 
@@ -411,7 +411,7 @@ func TestUnlockClearsTheAdmissionLockOfThisApp(t *testing.T) {
 	f := newFake()
 	f.fail["rmdir"] = errors.New("No such file or directory")
 	f.out["sh -c case"] = "freed"
-	f.out["sh -c test -e /tmp/boks-demo.lock"] = "absent"
+	f.out["sh -c if [ -f /tmp/boks-demo.lock ]"] = "absent"
 	if err := Unlock(context.Background(), f, "demo"); err != nil {
 		t.Errorf("a freed admission lock is an unlock: %v", err)
 	}
@@ -763,11 +763,11 @@ func TestUnlockReportsAnAppLockItCouldNotRemove(t *testing.T) {
 	f := newFake()
 	f.fail["rmdir"] = errors.New("connection reset")
 	f.out["sh -c case"] = "freed"
-	f.out["sh -c test -e /tmp/boks-demo.lock"] = "present"
+	f.out["sh -c if [ -f /tmp/boks-demo.lock ]"] = "present"
 	if err := Unlock(context.Background(), f, "demo"); err == nil {
 		t.Error("an app lock still there is not unlocked")
 	}
-	f.out["sh -c test -e /tmp/boks-demo.lock"] = "absent"
+	f.out["sh -c if [ -f /tmp/boks-demo.lock ]"] = "absent"
 	if err := Unlock(context.Background(), f, "demo"); err != nil {
 		t.Errorf("an absent app lock with the admission lock freed is an unlock: %v", err)
 	}
@@ -957,6 +957,9 @@ func TestRollbackFetchesAMissingImageBeforeTheStop(t *testing.T) {
 	pulled, stopped := f.callAt("docker pull ghcr.io/x/y@sha256:old"), f.callAt("docker stop demo-v2-2")
 	if pulled < 0 || stopped < 0 || pulled > stopped {
 		t.Errorf("want the pull before the stop: %d %d %v", pulled, stopped, f.calls)
+	}
+	if locked := f.callAt("mkdir /tmp/boks-demo.lock"); locked < pulled {
+		t.Errorf("want the pull before the app's lock, which a cleanup may be waiting for: %d %d", pulled, locked)
 	}
 	g := demoReleases(t, `{`+v1Release+`,"digest":"sha256:old"}`)
 	if err := Rollback(context.Background(), g, io.Discard, parse(t, onePort), "", fixed); err != nil {

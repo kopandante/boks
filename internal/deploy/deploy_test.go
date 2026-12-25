@@ -111,7 +111,10 @@ func (f *fake) wrote(path, content string, appended bool) error {
 func newFake() *fake {
 	f := &fake{uploads: map[string]string{}, appends: map[string]string{}, out: map[string]string{}, fail: map[string]error{},
 		stopped: map[string]bool{}, files: map[string]string{}}
-	f.out[digests] = "[]"               // an image that came from no registry; tests that need a digest override it
+	f.out["docker pull"] = "Digest: sha256:pulled"
+	f.out[loginCall] = "\nDigest: sha256:pulled"
+	f.out["sh -c umask 077 && mkdir -p .boks/_pulling"] = ".boks/_pulling/claim"
+	f.out[tagID] = "sha256:id"          // the image of a release recorded without a digest
 	f.out[netOwner] = "absent"          // the app's network is not made yet
 	f.out[applied] = "absent"           // the proxy has no applied config yet
 	f.out[migrateReq] = "1"             // the proxy runs with the sysctl a lossless reload needs
@@ -125,7 +128,7 @@ const (
 	netOwner  = "sh -c out=$(docker network inspect"
 	boxes     = "sh -c ids=$(docker ps -aq --no-trunc)"
 	proxyNets = "docker container ls -a --filter name=^boks-proxy$ --format {{.Networks}}"
-	digests   = "docker inspect --type image"
+	tagID     = "docker image inspect --format {{.Id}} "
 	// frags is the read of every app's routes fragment; applied, of the config the proxy runs.
 	frags      = "sh -c for f in '.boks/_proxy/routes'/*.json"
 	applied    = "sh -c if [ -f '.boks/_proxy/caddy.json' ]"
@@ -193,6 +196,11 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		}
 	} else if isSwapBack(cmd) {
 		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) })
+	}
+	if len(args) > 3 && args[3] == release.RemoveName {
+		cmd = "docker rmi " + args[len(args)-1]
+	} else if len(args) > 3 && args[3] == release.PinName {
+		cmd = "docker tag " + args[4] + "@" + args[5] + " " + args[6]
 	}
 	f.calls = append(f.calls, cmd)
 	if f.onRun != nil {
@@ -410,16 +418,22 @@ func TestRunHappyPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"mkdir /tmp/boks-demo.lock",
+		// No other run holds the app, and what serves is remembered: the lock comes after the pull.
+		"sh -c [ ! -d /tmp/boks-demo.lock ] || echo held",
+		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		`docker volume ls --quiet --filter name=^demo\.data$`,
 		"docker volume ls --quiet --filter name=^demo-data$",
 		// Whether the app's network is free for its alias is known before anything changes.
 		netOwnerQuery("boks-demo"),
 		boxesQuery,
 		// The image comes before the proxy: a pull the registry refuses leaves the server as it was.
+		// Claimed first, and then given a name no other run moves.
+		claimCall("ghcr.io/x/y", "demo-v2-1700000000"),
 		"docker pull ghcr.io/x/y:v2",
-		// Its digest goes on the app's list of images with it.
-		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/y:v2",
+		"docker tag ghcr.io/x/y:v2@sha256:pulled ghcr.io/x/y:boks-pulled",
+		"mkdir /tmp/boks-demo.lock",
+		// Nor did another run change what serves meanwhile.
+		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		// The proxy and its networks are every app's, so booting it takes the server's admission lock.
 		admitTake("demo"),
 		"docker network inspect boks",
@@ -454,7 +468,7 @@ func TestRunHappyPath(t *testing.T) {
 		"docker run -d --name demo-v2-1700000000 --network boks-demo --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
 			"--label boks.app=demo --label boks.version=v2 " +
 			"--label boks.ports=[{\"name\":\"web\",\"port\":3000,\"host\":\"demo.example.com\",\"health_path\":\"/up\",\"health_port\":0}] " +
-			"--label boks.replace=overlap --pids-limit 512 --env-file .boks/demo/demo-v2-1700000000.env -v demo.data:/data ghcr.io/x/y:v2",
+			"--label boks.replace=overlap --pids-limit 512 --env-file .boks/demo/demo-v2-1700000000.env -v demo.data:/data ghcr.io/x/y:v2@sha256:pulled",
 		// The proxy joins the app's network to reach the new copy, still under the lock.
 		proxyNets,
 		"docker network connect boks-demo boks-proxy",
@@ -482,7 +496,8 @@ func TestRunHappyPath(t *testing.T) {
 		admitGive("demo"),
 		// The old copy finishes what the proxy still holds for it before it goes.
 		upstreams,
-		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/y:v2",
+		// Recorded, the image needs no claim any more.
+		"rm -f .boks/_pulling/claim",
 		cronClear("demo"),
 		"docker stop demo-v1-1",
 		"docker rm -v demo-v1-1",
@@ -570,12 +585,19 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []string{
-		"mkdir /tmp/boks-bot.lock",
+		// No other run holds the app, and what serves is remembered: the lock comes after the pull.
+		"sh -c [ ! -d /tmp/boks-bot.lock ] || echo held",
+		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",
 		netOwnerQuery("boks-bot"),
 		boxesQuery,
+		// Claimed first, and then given a name no other run moves.
+		claimCall("ghcr.io/x/bot", "bot-v2-1700000000"),
 		"docker pull ghcr.io/x/bot:v2",
-		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/bot:v2",
-		"docker image inspect --format {{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{end}} ghcr.io/x/bot:v2",
+		"docker tag ghcr.io/x/bot:v2@sha256:pulled ghcr.io/x/bot:boks-pulled",
+		"mkdir /tmp/boks-bot.lock",
+		// Nor did another run change what serves meanwhile.
+		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",
+		"docker image inspect --format {{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{end}} ghcr.io/x/bot:v2@sha256:pulled",
 		// Whether the app has routes to drop is its fragment's to say, not the proxy's.
 		frags + `; do [ -f "$f" ] && cat "$f"; done; true`,
 		// With the server's policy: a host the gate's app would share is refused here too.
@@ -602,11 +624,11 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		isRunningQuery + "bot-v1-1",
 		"docker run -d --name bot-v2-1700000000 --network boks-bot --network-alias bot --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
 			"--label boks.app=bot --label boks.version=v2 --label boks.ports=[] --label boks.replace=stop-first --pids-limit 512 " +
-			"--env-file .boks/bot/bot-v2-1700000000.env ghcr.io/x/bot:v2",
+			"--env-file .boks/bot/bot-v2-1700000000.env ghcr.io/x/bot:v2@sha256:pulled",
 		"docker inspect --format {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} bot-v2-1700000000",
 		// In stop-first the admission lasts until the new copy is up.
 		admitGive("bot"),
-		"docker inspect --type image --format {{json .RepoDigests}} ghcr.io/x/bot:v2",
+		"rm -f .boks/_pulling/claim",
 		cronClear("bot"),
 		// Recorded: no proxy routes to the app, so the proxy is not left on its network — asked under
 		// the lock.
@@ -1216,13 +1238,38 @@ func TestRoutelessWithoutRoutesLeavesTheProxyAlone(t *testing.T) {
 
 func TestRunLocked(t *testing.T) {
 	f := newFake()
-	f.fail["mkdir"] = errors.New("File exists")
+	f.out["sh -c [ ! -d /tmp/boks-demo.lock ]"] = "held"
 	err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", fixed)
 	if err == nil || !strings.Contains(err.Error(), "boks unlock") {
 		t.Fatalf("want lock error, got %v", err)
 	}
 	if len(f.calls) != 1 {
 		t.Errorf("nothing must run while locked, got %v", f.calls)
+	}
+	// Taken by another run during the pull, it is not this run's to give back.
+	g := newFake()
+	g.fail["mkdir"] = errors.New("File exists")
+	err = Run(context.Background(), g, io.Discard, parse(t, onePort), "v2", fixed)
+	if err == nil || !strings.Contains(err.Error(), "boks unlock") || g.has("rmdir") || g.has("docker run") || g.has("ln -sn") {
+		t.Errorf("want lock error and nothing changed, got %v: %v", err, g.calls)
+	}
+}
+
+// The app's lock is not held while an image is pulled, so another run may get through meanwhile. The one
+// whose image comes last does not put its version over it (boks#243).
+func TestARunOvertakenDuringItsPullChangesNothing(t *testing.T) {
+	f := newFake()
+	f.onRun = func(cmd string) {
+		if strings.HasPrefix(cmd, "docker pull") {
+			f.out["sh -c if [ -e '.boks/demo/serving' ]"] = "demo-v3-1700000005 demo-v3-1700000005"
+		}
+	}
+	err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", fixed)
+	if err == nil || !strings.Contains(err.Error(), "demo-v3-1700000005") || !strings.Contains(err.Error(), "boks deploy v2") {
+		t.Errorf("want the other release named, got %v", err)
+	}
+	if f.has("docker run") || f.has("docker stop") || f.has("ln -sn") || !f.has("rmdir /tmp/boks-demo.lock") {
+		t.Errorf("nothing changes, and the lock is given back: %v", f.calls)
 	}
 }
 
@@ -1271,8 +1318,8 @@ func TestRunKeepsOldWhenSwitchFails(t *testing.T) {
 	if journalOpen(f, journal) || !strings.Contains(f.appends[journal], `"result":"failed"`) {
 		t.Errorf("the routes are back, so the outcome is known: %q", f.appends[journal])
 	}
-	if f.calls[len(f.calls)-1] != "rmdir /tmp/boks-demo.lock" {
-		t.Errorf("lock must be released on failure, last call %s", f.calls[len(f.calls)-1])
+	if last := f.calls[len(f.calls)-2:]; !slices.Equal(last, []string{"rmdir /tmp/boks-demo.lock", "rm -f .boks/_pulling/claim"}) {
+		t.Errorf("the lock and the claim must be released on failure, last calls %s", last)
 	}
 }
 
@@ -1546,6 +1593,7 @@ func (f *fake) listsAfter(cmd, rows string) {
 // snapshot names any more, nor an untagged copy of other's.
 func TestPruneLeavesOtherAppsOfTheRepositoryAlone(t *testing.T) {
 	f, cfg := sharedRepo(t)
+	f.out[loginCall], f.out["docker pull"] = "Digest: sha256:a3", "Digest: sha256:a3"
 	others := strings.Join([]string{
 		"a3 sha256:a3 id-a3",
 		"b2 sha256:b2 id-b2",
@@ -1575,7 +1623,7 @@ func TestPruneLeavesOtherAppsOfTheRepositoryAlone(t *testing.T) {
 		t.Errorf("want the old copy retired before the image is pruned: %v", f.calls)
 	}
 	// a1 is gone, so it leaves the list; a3, pulled by this deploy and its release now, stays.
-	if got, want := f.files[appImages], `{"image":"`+depot+`","tag":"a3"}`+"\n"; got != want {
+	if got, want := f.files[appImages], `{"image":"`+depot+`","tag":"a3","digest":"sha256:a3"}`+"\n"; got != want {
 		t.Errorf("want the list %q, got %q", want, got)
 	}
 }
@@ -1585,6 +1633,7 @@ func TestPruneLeavesOtherAppsOfTheRepositoryAlone(t *testing.T) {
 // kept releases still name.
 func TestPruneRemovesTheUntaggedCopyOfADroppedRelease(t *testing.T) {
 	f, cfg := sharedRepo(t)
+	f.out[loginCall], f.out["docker pull"] = "Digest: sha256:new", "Digest: sha256:new"
 	f.out["sh -c ls -1 '.boks/demo/releases'"] = "demo-latest-1.json\ndemo-latest-2.json\ndemo-latest-1700000000.json\n"
 	f.out["cat .boks/demo/releases/demo-latest-1700000000.json"] = `{"id":"demo-latest-1700000000","image":"` + depot + `","tag":"latest","digest":"sha256:new","previous":"demo-latest-2"}`
 	f.out["cat .boks/demo/releases/demo-latest-2.json"] = `{"id":"demo-latest-2","image":"` + depot + `","tag":"latest","digest":"sha256:mid"}`
@@ -1602,7 +1651,7 @@ func TestPruneRemovesTheUntaggedCopyOfADroppedRelease(t *testing.T) {
 	}
 	// The tag still exists, on another image: the dropped release's image is gone, so is its line;
 	// the tag pulled stays, a release names it.
-	if got, want := f.files[appImages], `{"image":"`+depot+`","tag":"latest"}`+"\n"; got != want {
+	if got, want := f.files[appImages], `{"image":"`+depot+`","tag":"latest","digest":"sha256:new"}`+"\n"; got != want {
 		t.Errorf("want the list %q, got %q", want, got)
 	}
 }
@@ -1611,6 +1660,7 @@ func TestPruneRemovesTheUntaggedCopyOfADroppedRelease(t *testing.T) {
 // deploy of the app removes it, since no release names it.
 func TestPruneRemovesTheImageOfAFailedDeploy(t *testing.T) {
 	f, cfg := sharedRepo(t)
+	f.out[loginCall], f.out["docker pull"] = "Digest: sha256:bad", "Digest: sha256:bad"
 	f.fail["docker run -d --name demo-bad-"] = errors.New("exec format error")
 	if err := Run(context.Background(), f, io.Discard, cfg, "bad", fixed); err == nil {
 		t.Fatal("want the deploy refused")
@@ -1618,6 +1668,7 @@ func TestPruneRemovesTheImageOfAFailedDeploy(t *testing.T) {
 	if !strings.Contains(f.files[appImages], `"tag":"bad"`) {
 		t.Fatalf("the image pulled must be written down, got %q", f.files[appImages])
 	}
+	f.out[loginCall], f.out["docker pull"] = "Digest: sha256:a3", "Digest: sha256:a3"
 	f.out[depotImages] = "a3 sha256:a3 id-a3\nbad sha256:bad id-bad\na2 sha256:a2 id-a2\na1 sha256:a1 id-a1\n"
 	f.listsAfter("docker rmi "+depot+":a1", "a3 sha256:a3 id-a3\na2 sha256:a2 id-a2\n")
 	if err := Run(context.Background(), f, io.Discard, cfg, "a3", fixed); err != nil {
@@ -1633,14 +1684,13 @@ func TestPruneRemovesTheImageOfAFailedDeploy(t *testing.T) {
 func TestPruneRemovesTheUntaggedImageOfAFailedDeployOfAMovingTag(t *testing.T) {
 	f, cfg := sharedRepo(t)
 	f.out["sh -c ls -1 '.boks/demo/releases'"] = ""
-	inspect := "docker inspect --type image --format {{json .RepoDigests}} " + depot + ":latest"
-	f.out[inspect] = `["` + depot + `@sha256:failed"]`
+	f.out[loginCall], f.out["docker pull"] = "Digest: sha256:failed", "Digest: sha256:failed"
 	f.fail["docker run -d --name demo-latest-"] = errors.New("exec format error")
 	if err := Run(context.Background(), f, io.Discard, cfg, "latest", fixed); err == nil {
 		t.Fatal("want the deploy refused")
 	}
 	delete(f.fail, "docker run -d --name demo-latest-")
-	f.out[inspect] = `["` + depot + `@sha256:good"]`
+	f.out[loginCall], f.out["docker pull"] = "Digest: sha256:good", "Digest: sha256:good"
 	f.out[recordedRead] = `{"image":"` + depot + `","tag":"latest","digest":"sha256:good"}`
 	f.out[depotImages] = "latest sha256:good id-good\n<none> sha256:failed id-failed\n"
 	f.listsAfter("docker rmi id-failed", "latest sha256:good id-good\n")
@@ -1894,7 +1944,7 @@ func TestContainerNameFitsOneDNSLabel(t *testing.T) {
 func TestDeployRecordsWhatItRan(t *testing.T) {
 	f := newFake()
 	f.out["docker ps -a --filter name=^boks-proxy$"] = caddyUp
-	f.out[digests] = `["mirror.example.com/x/y@sha256:other","ghcr.io/x/y@sha256:abc"]`
+	f.out["docker pull"] = "v2: Pulling from x/y\nDigest: sha256:abc\nStatus: Downloaded newer image for ghcr.io/x/y:v2"
 	if err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", fixed); err != nil {
 		t.Fatal(err)
 	}
@@ -2012,14 +2062,6 @@ func TestDeployRecordsBeforeItRetires(t *testing.T) {
 // If the release cannot be written down, the previous containers are the only trace of what ran
 // before it, so they stay and the deploy reports the failure.
 func TestUnrecordedReleaseKeepsThePreviousContainers(t *testing.T) {
-	t.Run("digest", func(t *testing.T) {
-		f := routedFake(t)
-		f.fail[digests] = errors.New("connection reset")
-		err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", fixed)
-		if err == nil || !strings.Contains(err.Error(), "could not record") || f.has("docker rm -v demo-v1-1") {
-			t.Fatalf("a snapshot without its digest is not a record: %v %v", err, f.calls)
-		}
-	})
 	t.Run("routeless", func(t *testing.T) {
 		f := routelessFake("healthy")
 		f.pipeFail = func(path, _ string) error {
@@ -2216,24 +2258,6 @@ func TestJournalNamesTheReleaseBeingReplaced(t *testing.T) {
 	}
 }
 
-// A Docker Hub image configured by its short name is recorded under its canonical repository; the
-// digest is still the one to keep, not dropped because the names differ.
-func TestSnapshotKeepsTheDigestOfAShortImageName(t *testing.T) {
-	f := routedFake(t)
-	f.out[digests] = `["docker.io/library/redis@sha256:abc"]`
-	cfg := parse(t, strings.Replace(onePort, "image: ghcr.io/x/y", "image: redis", 1))
-	if err := Run(context.Background(), f, io.Discard, cfg, "7", fixed); err != nil {
-		t.Fatal(err)
-	}
-	var snap release.Snapshot
-	if err := json.Unmarshal([]byte(f.uploads[".boks/demo/releases/demo-7-1700000000.json"]), &snap); err != nil {
-		t.Fatal(err)
-	}
-	if snap.Digest != "sha256:abc" {
-		t.Errorf("want the canonical repository's digest, got %q", snap.Digest)
-	}
-}
-
 // A snapshot names the release it was deployed over: that, not deploy order, is where a rollback
 // without an id returns once a rollback has happened.
 func TestSnapshotNamesTheReleaseItWasDeployedOver(t *testing.T) {
@@ -2355,7 +2379,7 @@ func TestDeployRunsTheConfiguredCommandAndStopSignal(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := f.calls[f.callAt("docker run")]
-	if !strings.HasSuffix(run, " ghcr.io/x/bot:v2 redis-server --appendonly yes") || !strings.Contains(run, " --stop-signal SIGINT ") {
+	if !strings.HasSuffix(run, " ghcr.io/x/bot:v2@sha256:pulled redis-server --appendonly yes") || !strings.Contains(run, " --stop-signal SIGINT ") {
 		t.Errorf("want the signal among the options and the command after the image: %s", run)
 	}
 	snap := f.uploads[".boks/bot/releases/bot-v2-1700000000.json"]
@@ -2508,4 +2532,13 @@ func TestCheckDeployRefusesAsTheDeployWould(t *testing.T) {
 	if err := CheckDeploy(context.Background(), f, parse(t, stopFirst+"memory: 1g\n"), "v2", fixed); err != nil {
 		t.Errorf("the old copy's memory comes free: %v", err)
 	}
+}
+
+// claimCall is how a run claims the images of repo.
+func claimCall(repo, run string) string {
+	f := newFake()
+	if done, err := release.ClaimImage(context.Background(), f, repo, run); err == nil {
+		defer done()
+	}
+	return f.calls[0]
 }

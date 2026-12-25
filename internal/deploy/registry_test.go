@@ -84,7 +84,7 @@ func TestDeployPullsLoggedInBeforeTheProxy(t *testing.T) {
 	if info, boot := f.callAt(registryInfo), f.callAt("docker ps -a --filter name=^boks-proxy$"); info > at || at > boot {
 		t.Errorf("want the HTTPS check, then the login, then the proxy boot: %d %d %d", info, at, boot)
 	}
-	if run := f.calls[f.callAt("docker run -d --name demo-")]; !strings.HasSuffix(run, " --pull never registry.depot.dev/p:v2") {
+	if run := f.calls[f.callAt("docker run -d --name demo-")]; !strings.HasSuffix(run, " --pull never registry.depot.dev/p:v2@sha256:pulled") {
 		t.Errorf("the container must not fetch the image itself: %s", run)
 	}
 }
@@ -103,8 +103,8 @@ func TestARefusedLoginChangesNothing(t *testing.T) {
 	if !changedNothing(f) || f.has(admitTake("demo")) {
 		t.Errorf("nothing may change: %v", f.calls)
 	}
-	if !f.has("rmdir /tmp/boks-demo.lock") {
-		t.Errorf("the app's lock is given back: %v", f.calls)
+	if f.has("mkdir /tmp/boks-demo.lock") {
+		t.Errorf("the app's lock is not taken for a pull: %v", f.calls)
 	}
 	// A login that fails on the way to the registry is not blamed on the token.
 	g := depotFake()
@@ -238,6 +238,8 @@ func TestTheLoginScriptLogsOutWhateverHappens(t *testing.T) {
 		{name: "pull failed", pull: "fail", status: 3, ran: all},
 		// A logout that fails leaves the token behind, so it fails the script; a failed pull keeps its status.
 		{name: "logout failed", logout: "fail", status: 1, ran: all, says: "docker logout registry.depot.dev failed"},
+		// The image is on the server all the same, and the script says which.
+		{name: "logout failed after the pull", logout: "fail", status: 1, ran: all, says: "\nDigest: sha256:0a1b"},
 		{name: "pull and logout failed", pull: "fail", logout: "fail", status: 3, ran: all, says: "docker logout registry.depot.dev failed"},
 		// docker logout says 0 even when it could not write the config back: the token still there is
 		// what counts.
@@ -287,7 +289,7 @@ case "$1" in
 login) cat > "$DIR/login-stdin"; echo "WARNING! stored unencrypted" >&2; [ "$LOGIN" != fail ] || exit 1
   printf '{"auths":{"registry.depot.dev":{"auth":"eC10b2tlbg=="}}}' > "$CONF/config.json" ;;
 pull) echo $$ > "$DIR/pull-pid"
-  case "$PULL" in fail) exit 3 ;; hang) exec sleep 30 ;; esac ;;
+  case "$PULL" in fail) exit 3 ;; hang) exec sleep 30 ;; esac; echo "Digest: sha256:0a1b" ;;
 logout) case "$LOGOUT" in fail) exit 1 ;; kept) exit 0 ;; esac
   printf '{"auths":{}}' > "$CONF/config.json" ;;
 esac

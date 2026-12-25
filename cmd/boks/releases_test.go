@@ -14,6 +14,9 @@ type server map[string]string
 
 func (s server) Run(_ context.Context, args ...string) (string, error) {
 	cmd := strings.Join(args, " ")
+	if strings.HasPrefix(cmd, "docker image inspect --format {{.Id}} ") {
+		return "sha256:id", nil
+	}
 	for prefix, out := range s {
 		if strings.HasPrefix(cmd, prefix) {
 			return out, nil
@@ -21,6 +24,9 @@ func (s server) Run(_ context.Context, args ...string) (string, error) {
 	}
 	if args[0] == "cat" || s["fail"] != "" && strings.Contains(cmd, s["fail"]) {
 		return "", errors.New("no such file")
+	}
+	if strings.HasPrefix(cmd, "docker pull ") || strings.HasPrefix(cmd, "sh -c conf=${DOCKER_CONFIG") {
+		return "Digest: sha256:pulled", nil
 	}
 	return "", nil
 }
