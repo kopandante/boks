@@ -4,21 +4,23 @@ package ban
 // which boks hands the ban beside the gate's handler. The owner sells that read, and the partner's
 // server reads at a pace no visitor's browser keeps: counted, it would be banned on every host of the
 // server for the ban's duration. So a request the key lets in is neither counted nor flagged nor
-// refused for its address's ban; deny_ranges, the owner's own refusal, stays stronger than any key.
-// The key is checked as the gate checks it, by the SHA-256 of the token among the group's digests —
-// a header alone would let any scraper out of the ban by writing `Authorization: Bearer x`. The gate's
-// module is another one, so the check is written here again, as it is there.
+// refused for its address's ban.
+// The key is checked as the gate checks it, by the SHA-256 of the token among the group's digests (proxy/key) —
+// a header alone would let any scraper out of the ban by writing `Authorization: Bearer x`.
+//
+// A boks since #188 writes no keys here: its routes leave a request with a valid key out of the ban whole,
+// deny_ranges included (internal/proxy, keyMatches). This is for the config of an older boks or policy, where
+// deny_ranges stays stronger than a key.
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/kopandante/boks/proxy/key"
 )
 
 // Bearer is one gate group's partner access as boks writes it for the ban: the hosts of the group's
@@ -35,10 +37,8 @@ type bearer struct {
 	hosts   []string
 	paths   []*regexp.Regexp
 	methods []string
-	digests [][]byte
+	digests key.Digests
 }
-
-var bearerScheme = regexp.MustCompile(`(?i)^bearer\s+`)
 
 // compile is b with its hosts lowercase, its patterns compiled and its digests decoded.
 func (b *Bearer) compile() (*bearer, error) {
@@ -56,7 +56,7 @@ func (b *Bearer) compile() (*bearer, error) {
 	if out.paths, err = compilePaths(b.Paths); err != nil {
 		return nil, err
 	}
-	out.digests, err = decodeDigests(b.Digests)
+	out.digests, err = key.Decode(b.Digests)
 	return out, err
 }
 
@@ -72,18 +72,6 @@ func compilePaths(paths []string) ([]*regexp.Regexp, error) {
 	return out, nil
 }
 
-func decodeDigests(digests []string) ([][]byte, error) {
-	var out [][]byte
-	for i, d := range digests {
-		raw, err := hex.DecodeString(d)
-		if err != nil || len(raw) != sha256.Size {
-			return nil, fmt.Errorf("digests[%d]: not the hex of a SHA-256", i)
-		}
-		out = append(out, raw)
-	}
-	return out, nil
-}
-
 // admits says whether r is a read the group's key lets in: its host, method and cleaned path, then the
 // token, compared with every digest in constant time.
 func (b *bearer) admits(r *http.Request) bool {
@@ -92,22 +80,7 @@ func (b *bearer) admits(r *http.Request) bool {
 		!slices.ContainsFunc(b.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
 		return false
 	}
-	return b.holds(r.Header.Get("Authorization"))
-}
-
-// holds says whether the Authorization header carries a token among the digests.
-func (b *bearer) holds(header string) bool {
-	scheme := bearerScheme.FindString(header)
-	presented := strings.TrimSpace(header[len(scheme):])
-	if scheme == "" || presented == "" {
-		return false
-	}
-	sum := sha256.Sum256([]byte(presented))
-	match := 0
-	for _, d := range b.digests {
-		match |= subtle.ConstantTimeCompare(sum[:], d)
-	}
-	return match == 1
+	return b.digests.Hold(r, "Authorization")
 }
 
 // hostIs matches a host of the policy against the request's Host, without its port and the root's dot,

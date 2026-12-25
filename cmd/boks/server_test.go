@@ -416,13 +416,26 @@ func TestPolicyOfSparesTheBearer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if p := policyOf(sc); p.SpareBearer != want {
-			t.Errorf("%s: spare_bearer %v, want %v", doc, p.SpareBearer, want)
+		if p := policyOf(sc); p.SpareBearer != want || p.CheckKeys != want {
+			t.Errorf("%s: spare_bearer %v, check_keys %v, want %v", doc, p.SpareBearer, p.CheckKeys, want)
 		}
 	}
 	sc, _ := config.ParseServer([]byte("servers: [a]\nrevision: 1\nbots:\n  allow:\n    - {domains: [v1.backend.dev.habsidev.com], header: X-Cars-Key}\n"))
 	if a := policyOf(sc).Allow; len(a) != 1 || a[0].Header != "X-Cars-Key" || a[0].Domains[0] != "v1.backend.dev.habsidev.com" {
 		t.Errorf("the allow: %+v", a)
+	}
+}
+
+// The keys go to the policy with their variable's name alone, and are checked with no gate beside them.
+func TestPolicyOfCarriesTheKeys(t *testing.T) {
+	sc, err := config.ParseServer([]byte("servers: [a]\nrevision: 1\nkeys:\n  - {name: cars, header: X-Cars-Key, domains: [api.example.com], digests_env: CARS_DIGESTS}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := policyOf(sc)
+	if len(p.Keys) != 1 || !p.CheckKeys || p.SpareBearer || p.GateSecrets != nil ||
+		p.Keys[0].Name != "cars" || p.Keys[0].Header != "X-Cars-Key" || p.Keys[0].Domains[0] != "api.example.com" || p.Keys[0].DigestsEnv != "CARS_DIGESTS" {
+		t.Errorf("keys: %+v, check_keys %v", p.Keys, p.CheckKeys)
 	}
 }
 

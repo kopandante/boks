@@ -77,7 +77,7 @@ func groupsOf(gate json.RawMessage) ([]gateGroup, error) {
 	return out, nil
 }
 
-// secretNames are the variables p's gate takes its secrets from.
+// secretNames are the variables p's gate and its keys take their secrets from.
 func secretNames(p Policy) ([]string, error) {
 	gs, err := groupsOf(p.Gate)
 	var names []string
@@ -86,6 +86,9 @@ func secretNames(p Policy) ([]string, error) {
 		if g.Bearer != nil {
 			names = append(names, g.Bearer.DigestsEnv)
 		}
+	}
+	for _, k := range p.Keys {
+		names = append(names, k.DigestsEnv)
 	}
 	return names, err
 }
@@ -258,6 +261,29 @@ func gateMatches(hs []gateHandler, fragments []Fragment, tls bool) ([]gatedMatch
 	return out, nil
 }
 
+// keyMatches are the matcher sets of the requests with a valid key: each of p's keys on its domains, and each
+// gate group's bearer on its app's hosts, methods and paths. The key's digest is checked (proxy/key), so the
+// set matches no request without a key or with a wrong one, and every filter may leave it out: such a
+// request goes straight to what checks the key — the gate, or the app — while any other is judged as if it
+// brought none. The hosts are the app's on both servers: a key is as valid on 80, which redirects. A group
+// in log is no exception, as the header alone opens nothing here.
+func keyMatches(p Policy, hs []gateHandler, fragments []Fragment) ([]match, error) {
+	var out []match
+	for _, k := range p.Keys {
+		digests := p.GateSecrets[k.DigestsEnv]
+		if len(digests) == 0 {
+			return nil, fmt.Errorf("key %s: the server keeps no digests %s; apply the policy again with it set", k.Name, k.DigestsEnv)
+		}
+		out = append(out, match{HeaderRegexp: map[string]regexpMatch{"Host": {Pattern: domainsPattern(k.Domains)}},
+			Key: &keyMatch{Header: k.Header, Digests: digests}})
+	}
+	for _, b := range banBearers(hs, fragments) {
+		out = append(out, match{Host: b.Hosts, Method: b.methods(), PathRegexp: &regexpMatch{Pattern: anyOf(b.Paths)},
+			Key: &keyMatch{Header: "Authorization", Digests: b.Digests}})
+	}
+	return out, nil
+}
+
 // bearerAllows are the matchers of the requests no block refuses for their User-Agent on one server: a
 // group's own requests, as its gate route matches them, on its bearer's methods and paths, with
 // `Authorization: Bearer` and a token. A partner's server reading by the key is most often an HTTP
@@ -271,7 +297,8 @@ func gateMatches(hs []gateHandler, fragments []Fragment, tls bool) ([]gatedMatch
 // group in enforce refuses so: one in log passes every request on, and its site may check no token at
 // all (encarexport's does not), so a header alone would let a refused bot past the block to the API.
 // The partner of a group in log is spared by the ban and the gate's signatures, which check the key,
-// and by the blocks once its group is in enforce.
+// and by the blocks once its group is in enforce. All this is for a policy without check_keys: with it the
+// blocks check the key too (keyMatches), and none of these cases is left.
 func bearerAllows(hs []gateHandler, fragments []Fragment, tls bool) ([]match, error) {
 	gm, err := gateMatches(hs, fragments, tls)
 	var out []match

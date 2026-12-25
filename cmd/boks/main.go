@@ -822,14 +822,12 @@ func serverCmd(ctx context.Context, args []string, out io.Writer) error {
 			}
 			next.Egress.Password = pw
 		}
-		// The gate's secrets as well; one not set is left to what each server keeps.
-		if sc.Gate != nil {
-			secrets, err := sc.Gate.Secrets()
-			if err != nil {
-				return fmt.Errorf("%s: %w", args[1], err)
-			}
-			next.GateSecrets = secrets
+		// The gate's secrets and the keys' digests as well; one not set is left to what each server keeps.
+		secrets, err := sc.Secrets()
+		if err != nil {
+			return fmt.Errorf("%s: %w", args[1], err)
 		}
+		next.GateSecrets = secrets
 		// The apps the servers keep, read whole — boks.yml, environment, token — before any server is asked.
 		apps, err := sc.LoadApps(lookupEnv, true)
 		if err != nil {
@@ -1027,6 +1025,10 @@ func policyOf(sc *config.Server) proxy.Policy {
 		// leaves it out), so it neither raises the format nor asks the proxy for the ban of the keys.
 		p.SpareBearer = slices.ContainsFunc(g.Groups, func(gr config.GateGroup) bool { return gr.Bearer != nil && gr.Mode != "off" })
 	}
+	for _, k := range sc.Keys {
+		p.Keys = append(p.Keys, proxy.Key{Name: k.Name, Header: k.Header, Domains: k.Domains, DigestsEnv: k.DigestsEnv})
+	}
+	p.CheckKeys = p.SpareBearer || len(p.Keys) > 0
 	return p
 }
 

@@ -115,6 +115,9 @@ func CheckApply(ctx context.Context, r remote.Runner, next proxy.Policy, force b
 	if err := proxy.CheckBan(ctx, r, next); err != nil {
 		return err
 	}
+	if err := proxy.CheckKeys(ctx, r, next); err != nil {
+		return err
+	}
 	if err := proxy.CheckGate(ctx, r, next); err != nil {
 		return err
 	}
@@ -157,6 +160,9 @@ func CheckServerRollback(ctx context.Context, r remote.Runner, rev int, force bo
 		return err
 	}
 	if err := proxy.CheckBan(ctx, r, p); err != nil {
+		return err
+	}
+	if err := proxy.CheckKeys(ctx, r, p); err != nil {
 		return err
 	}
 	if err := proxy.CheckGate(ctx, r, p); err != nil {

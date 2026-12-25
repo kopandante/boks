@@ -5,15 +5,13 @@ package gate
 // not match is no exemption — the request goes to the token check like any other.
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"path"
 	"regexp"
 	"slices"
-	"strings"
+
+	"github.com/kopandante/boks/proxy/key"
 )
 
 // Bearer is the group's partner access: Digests are the hex SHA-256 of the tokens, never the tokens.
@@ -26,10 +24,8 @@ type Bearer struct {
 type bearer struct {
 	paths   []*regexp.Regexp
 	methods []string
-	digests [][]byte
+	digests key.Digests
 }
-
-var bearerScheme = regexp.MustCompile(`(?i)^bearer\s+`)
 
 func (b *Bearer) compile() (*bearer, error) {
 	out := &bearer{methods: b.Methods}
@@ -46,39 +42,16 @@ func (b *Bearer) compile() (*bearer, error) {
 		}
 		out.paths = append(out.paths, re)
 	}
-	if len(b.Digests) == 0 {
-		return nil, fmt.Errorf("digests: at least one")
-	}
-	for i, d := range b.Digests {
-		raw, err := hex.DecodeString(d)
-		if err != nil || len(raw) != sha256.Size {
-			return nil, fmt.Errorf("digests[%d]: not the hex of a SHA-256", i)
-		}
-		out.digests = append(out.digests, raw)
-	}
-	return out, nil
+	var err error
+	out.digests, err = key.Decode(b.Digests)
+	return out, err
 }
 
-// admits says whether the request is a partner's read: every digest is compared, in constant time.
+// admits says whether the request is a partner's read: its method and cleaned path p, then its key.
 func (b *bearer) admits(r *http.Request, p string) bool {
-	if !slices.Contains(b.methods, r.Method) || !slices.ContainsFunc(b.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
-		return false
-	}
-	header := r.Header.Get("Authorization")
-	scheme := bearerScheme.FindString(header)
-	if scheme == "" {
-		return false
-	}
-	presented := strings.TrimSpace(header[len(scheme):])
-	if presented == "" {
-		return false
-	}
-	sum := sha256.Sum256([]byte(presented))
-	match := 0
-	for _, d := range b.digests {
-		match |= subtle.ConstantTimeCompare(sum[:], d)
-	}
-	return match == 1
+	return slices.Contains(b.methods, r.Method) &&
+		slices.ContainsFunc(b.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) &&
+		b.digests.Hold(r, "Authorization")
 }
 
 // keyed says whether r is a partner's read the group's Bearer lets in, on its cleaned path.
