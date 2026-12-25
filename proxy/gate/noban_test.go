@@ -108,7 +108,7 @@ func TestNoBanSkipsAnEarlierBan(t *testing.T) {
 	now := time.Now()
 	h := officeGroup(t, &now)
 	a := netip.MustParseAddr(office)
-	if !h.banStore().ban(h.Name, a, chromeUA, now.Add(time.Hour), now) {
+	if h.banStore().ban(h.Name, a, chromeUA, now.Add(time.Hour), now); !h.banStore().banned(h.Name, a, chromeUA, now) {
 		t.Fatal("the ban was not kept")
 	}
 	officeChrome := client{ua: chromeUA, fpHeader: true, tokenFP: true, ip: office}

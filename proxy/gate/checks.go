@@ -43,7 +43,8 @@ type Checks struct {
 	// a client's office whose browsers fail the checks as ExemptRanges' do — Chrome behind a proxy that
 	// drops h2 — but whose scraper must still be stopped. No check, page_first or static_rhythm is asked of
 	// them; an enforced signature that matches refuses the request and writes it, and bans no one: a
-	// match would otherwise lock the whole office out for the signature_ban.
+	// match would otherwise lock out for the signature_ban every browser of the office with the scraper's
+	// User-Agent, and the whole office after maxAgents of them.
 	NoBanRanges []string `json:"no_ban_ranges,omitempty"`
 }
 

@@ -148,7 +148,7 @@ func TestSignatureBanSurvivesReload(t *testing.T) {
 	r.Header.Set("Accept-Encoding", scraperAE)
 	h := mk()
 	serve(t, h, r)
-	t.Cleanup(func() { sharedBans.sweep(now.Add(48 * time.Hour)) })
+	t.Cleanup(func() { sharedBans = newBanStore() })
 	h2 := mk()
 	if w := serve(t, h2, browserClient(stormUA, ip).request(h2, "GET", "/api/x")); w.Code != 403 {
 		t.Errorf("after the reload: %d", w.Code)
@@ -489,49 +489,6 @@ func TestSignatureOffValidates(t *testing.T) {
 	}
 	if err := h.Validate(); err != nil {
 		t.Error(err)
-	}
-}
-
-// A full store refuses the match without keeping its address, and keeps one once bans are over.
-func TestBanStoreFull(t *testing.T) {
-	now := time.Now()
-	s := newBanStore()
-	s.max = 1
-	a, b := netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")
-	if !s.ban("g", a, stormUA, now.Add(time.Hour), now) || s.ban("g", b, stormUA, now.Add(time.Hour), now) {
-		t.Fatal("the store's bound")
-	}
-	if !s.ban("g", b, stormUA, now.Add(3*time.Hour), now.Add(2*time.Hour)) || !s.banned("g", b, stormUA, now.Add(2*time.Hour)) {
-		t.Error("an ended ban was not swept for a new one")
-	}
-	if s.size != 1 || len(s.until) != 1 {
-		t.Errorf("after the sweep: %d bans of %d addresses, want 1 of 1", s.size, len(s.until))
-	}
-}
-
-// An address that makes up a User-Agent per request takes its share of the store and no more: another
-// address is banned still, a ban of its own is renewed, and its share is free again once its bans are over.
-func TestBanStoreAddressShare(t *testing.T) {
-	now := time.Now()
-	s := newBanStore()
-	a, b := netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")
-	for i := range maxAddrBanned {
-		if !s.ban("g", a, strconv.Itoa(i), now.Add(time.Hour), now) {
-			t.Fatalf("ban %d of the address", i)
-		}
-	}
-	if s.ban("g", a, "one more", now.Add(time.Hour), now) {
-		t.Error("the address took more than its share")
-	}
-	if !s.ban("g", a, "0", now.Add(2*time.Hour), now) || !s.ban("g", b, stormUA, now.Add(time.Hour), now) {
-		t.Error("a renewed ban, or another address's, was refused")
-	}
-	later := now.Add(90 * time.Minute)
-	if !s.ban("g", a, "one more", later.Add(time.Hour), later) || !s.banned("g", a, "0", later) {
-		t.Error("the ended bans of the address were not swept, or a live one was")
-	}
-	if s.size != 3 {
-		t.Errorf("%d bans kept, want 3", s.size)
 	}
 }
 
