@@ -150,6 +150,45 @@ func TestExemptions(t *testing.T) {
 	}
 }
 
+// The probe goes without a token unless the group names it in gated: then it is asked one as any path under
+// /api/ (boks#110: pakim's site keeps /api/health closed). A wider prefix does not name it — it closes the
+// API the probe is outside of — nor does an exemption open what gated names.
+func TestGatedHealth(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		name   string
+		h      Handler
+		closed bool
+	}{
+		{"nothing gated", Handler{}, false},
+		{"another prefix", Handler{Gated: []string{"/api/admin/"}}, false},
+		{"the whole API", Handler{Gated: []string{"/api/"}}, false},
+		{"part of its name", Handler{Gated: []string{"/api/heal"}}, false},
+		{"a path below it", Handler{Gated: []string{"/api/health/deep"}}, false},
+		{"named", Handler{Gated: []string{"/api/health"}}, true},
+		{"named with a slash", Handler{Gated: []string{"/api/health/"}}, true},
+		{"named among others", Handler{Gated: []string{"/api/admin/", "/api/health"}}, true},
+		{"named and exempt", Handler{Gated: []string{"/api/health"}, Exempt: []Exempt{{Exact: "/api/health"}}}, true},
+	} {
+		h := enforcing(t, &c.h, now)
+		for _, method := range []string{"GET", "HEAD"} {
+			status, reason := 200, "health"
+			if c.closed {
+				status, reason = 401, "no_token"
+			}
+			r, extra := withLog(request(method, "/api/health", visitor))
+			if w := serve(t, h, r); w.Code != status || fields(extra)["gate_reason"] != reason {
+				t.Errorf("%s, %s: %d %v, want %d %s", c.name, method, w.Code, fields(extra), status, reason)
+			}
+		}
+		r := request("GET", "/api/health", visitor)
+		r.AddCookie(&http.Cookie{Name: cookieName, Value: h.sign(fp, visitor)})
+		if w := serve(t, h, r); w.Code != 200 {
+			t.Errorf("%s, with a token: %d, want 200", c.name, w.Code)
+		}
+	}
+}
+
 // An exemption with methods covers those alone, as an exemptPaths entry {path, methods} does.
 func TestExemptMethods(t *testing.T) {
 	h := enforcing(t, &Handler{Exempt: []Exempt{{Exact: "/api/hook", Methods: []string{"POST"}}}}, time.Now())

@@ -60,7 +60,8 @@ type Handler struct {
 	// every site has (defaultExempt): request-gate's exemptPaths, exemptPrefixes and exemptPatterns.
 	Exempt []Exempt `json:"exempt,omitempty"`
 	// Gated are path prefixes kept under the gate though an exemption covers them — the site's
-	// gatedPrefixes: /api/admin/revalidate of autogroup and kiramax has no authorization of its own.
+	// gatedPrefixes: /api/admin/revalidate of autogroup and kiramax has no authorization of its own. The
+	// probe, /api/health, is kept under it only when named here itself (gatesHealth).
 	Gated []string `json:"gated,omitempty"`
 	// Bearer lets a partner's server read without the browser's token (glavdoroga).
 	Bearer *Bearer `json:"bearer,omitempty"`
@@ -431,8 +432,9 @@ func (h *Handler) decide(r *http.Request, ip string) decision {
 		h.sawFile(r, p, ip)
 		return decision{verdict: "page"}
 	}
-	// Before the gated prefixes, as request-gate answers the probe before its API gate.
-	if p == healthPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+	// Before the gated prefixes, as request-gate answers the probe before its API gate — but for a group
+	// that gates the probe by its name.
+	if p == healthPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) && !h.gatesHealth() {
 		return allow("health")
 	}
 	// page_first and static_rhythm ask no exemption — the servers calling them ask for no page — but
