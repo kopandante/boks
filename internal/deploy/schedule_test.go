@@ -295,6 +295,53 @@ cp "$1" "$HOME/installed"
 	}
 }
 
+// limited runs commands with files capped at 1 or 2 KiB (sh counts in 512 or 1024 bytes), a write past
+// which fails: what a full disk does to them, without one.
+type limited struct{ local }
+
+func (l limited) Run(ctx context.Context, args ...string) (string, error) {
+	return l.local.Run(ctx, append([]string{"sh", "-c", `trap '' XFSZ; ulimit -f 2; exec "$@"`, "sh"}, args...)...)
+}
+
+// A disk that fills up while the new table is written: Debian's crontab -l does not notice it and exits 0
+// (3.0pl1), nor may another tool. The table is installed only when all of it was written; where the
+// file breaks off, at another app's lines or at the app's own, does not matter.
+func TestACrontabNotWrittenWholeIsNotInstalled(t *testing.T) {
+	app := "# boks:app begin\n* * * * * sh $HOME/.boks/app/boks-job app j\n# boks:app end\n"
+	for name, others := range map[string]int{"within the others' lines": 200, "within the app's own": 20} {
+		t.Run(name, func(t *testing.T) {
+			before := strings.Repeat("0 1 * * * /usr/local/bin/backup-of-it\n", others) + app
+			many := &config.Config{App: "app"}
+			for i := range 60 {
+				many.Schedules = append(many.Schedules, config.Schedule{Name: fmt.Sprint("j", i), Cron: "0 3 * * *", Command: "true"})
+			}
+			for what, cfg := range map[string]*config.Config{"adding": many, "removing": {App: "app"}} {
+				if what == "removing" && others == 20 {
+					continue // what is left fits
+				}
+				home, bin := t.TempDir(), t.TempDir()
+				stub(t, bin, "crontab", `if [ "$1" = -l ]; then cat "$HOME/installed" 2>/dev/null; exit 0; fi
+echo installed >> "$HOME/calls"
+`)
+				realFlock(t, bin)
+				os.WriteFile(filepath.Join(home, "installed"), []byte(before), 0o600)
+				os.MkdirAll(filepath.Join(home, ".boks", "app"), 0o700)
+				os.WriteFile(filepath.Join(home, ".boks", "app", "crontab"), []byte(app), 0o600)
+				r := limited{local{home, bin + ":/usr/bin:/bin"}}
+				if err := applySchedules(context.Background(), r, io.Discard, cfg); !errors.Is(err, errCrontabUnread) {
+					t.Errorf("%s: %v", what, err)
+				}
+				if _, err := os.Stat(filepath.Join(home, "calls")); err == nil {
+					t.Errorf("%s: a table was installed", what)
+				}
+				if left, _ := filepath.Glob(filepath.Join(home, ".boks/app/*.new")); left != nil {
+					t.Errorf("%s: a part of the table is left: %v", what, left)
+				}
+			}
+		})
+	}
+}
+
 // A crontab that stops being readable while the deploy runs fails it, though the release serves: its
 // copy is recorded and the old one is retired. A table that would not install is a warning, as before.
 func TestDeployFailsWhenTheCrontabCannotBeRead(t *testing.T) {

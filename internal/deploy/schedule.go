@@ -74,20 +74,31 @@ wait "$reader"
 echo "$(ts) end exit=$rc"
 `
 
-// readCrontab is the shell that writes the user's crontab to the file to, and fails when it cannot be
-// read. crontab exits 1 both then and for a user without one; only its own words "no crontab for" mean
-// an empty table. Anything else taken for one would have the edit after it install a table without the
-// jobs of every other app and of the operator (boks#230).
-func readCrontab(to string) string {
-	return `{ e=$(LC_ALL=C crontab -l 2>&1 >&3) || case "$e" in *"no crontab for "*) ;; *) echo "` + crontabUnread + `: $e" >&2; exit 1;; esac; } 3> ` + to
+// canReadCrontab is the shell that fails when the user's crontab cannot be read. crontab exits 1 both then
+// and for a user without one; only its own words "no crontab for" mean an empty table. Anything else taken
+// for one would have an edit install a table without the jobs of every other app and of the operator
+// (boks#230).
+const canReadCrontab = `{ e=$(LC_ALL=C crontab -l 2>&1 >/dev/null) || case "$e" in *"no crontab for "*) ;; *) echo "` + crontabUnread + `: $e" >&2; exit 1;; esac; }`
+
+// nextCrontab is the shell that writes the user's crontab without app's block, then what the command add
+// prints, to the file to, and fails, removing it, unless all of it is there. crontab -l writes into a pipe
+// alone: Debian's does not notice a write that failed, and on a full disk exits 0 having written nothing.
+// Each step says how it ended on descriptor 3, and the file must hold as many bytes as went through the pipe.
+func nextCrontab(app, add, to string) string {
+	return `{ s=$({ { { LC_ALL=C crontab -l 2>&3; echo "read=$?" >&3; } | sed -e ` +
+		remote.Quote("/^# boks:"+app+" begin$/") + "," + remote.Quote("/^# boks:"+app+" end$/") + `d; echo "strip=$?" >&3; ` +
+		add + `; echo "add=$?" >&3; } | tee ` + to + ` | echo "size=$(($(wc -c)))" >&3; } 3>&1); ` +
+		`case "$s" in *read=0*strip=0*add=0*size=*|*"no crontab for "*read=1*strip=0*add=0*size=*) [ "${s##*size=}" = "$(($(wc -c < ` + to + `)))" ];; *) false;; esac || ` +
+		`{ rm -f ` + to + `; echo "` + crontabUnread + `: $s" >&2; exit 1; }; }`
 }
 
-const crontabUnread = "crontab -l failed"
+const crontabUnread = "crontab not copied"
 
-// errCrontabUnread is an edit given up, the crontab as it was, because the crontab could not be read.
-var errCrontabUnread = errors.New("the server's crontab could not be read, so it was not changed")
+// errCrontabUnread is an edit given up, the crontab as it was, because it could not be read, or its new text
+// not written, whole.
+var errCrontabUnread = errors.New("the server's crontab could not be read or its new text not written whole, so it was not changed")
 
-// crontabError names a failed read of the crontab in err as errCrontabUnread.
+// crontabError names such a failure in err as errCrontabUnread.
 func crontabError(err error) error {
 	if strings.Contains(err.Error(), crontabUnread) {
 		return fmt.Errorf("%w: %w", errCrontabUnread, err)
@@ -102,7 +113,7 @@ func checkCron(ctx context.Context, r remote.Runner, cfg *config.Config) error {
 	if len(cfg.Schedules) == 0 {
 		return nil
 	}
-	out, err := r.Run(ctx, "sh", "-c", "command -v crontab >/dev/null && command -v flock >/dev/null || { echo no; exit 0; }; "+readCrontab("/dev/null")+" && echo yes")
+	out, err := r.Run(ctx, "sh", "-c", "command -v crontab >/dev/null && command -v flock >/dev/null || { echo no; exit 0; }; "+canReadCrontab+" && echo yes")
 	if err != nil {
 		return fmt.Errorf("checking for cron on the server: %w; nothing was changed", crontabError(err))
 	}
@@ -143,14 +154,11 @@ func cronBlock(app string, schedules []config.Schedule) string {
 // (re)written, and the app's block replaced — or removed when the release has no schedules. The
 // block is also kept on the server beside the app's releases, which is how an app that never had
 // schedules costs one cheap call and nothing else. It runs after the release is recorded, so a
-// failure here leaves the release serving and is reported for the next deploy to fix, not taken for
-// a failed deploy.
+// failure here leaves the release serving, for the next deploy to fix: errCrontabUnread fails the deploy
+// in the end, any other is a warning.
 func applySchedules(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config) error {
 	blockPath := path.Join(release.Dir(cfg.App), "crontab")
 	b := remote.Quote(blockPath)
-	// Read whole into a file first: a pipe into sed would hide that the read failed.
-	strip := readCrontab(b+".tmp") + " && sed -e " + remote.Quote("/^# boks:"+cfg.App+" begin$/") + "," +
-		remote.Quote("/^# boks:"+cfg.App+" end$/") + "d " + b + ".tmp > " + b + ".new && rm -f " + b + ".tmp"
 	lock := "mkdir -p .boks && exec 9>> " + cronLock + " && flock 9"
 	block := cronBlock(cfg.App, cfg.Schedules)
 	if block == "" {
@@ -158,7 +166,7 @@ func applySchedules(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 		// without flock never had an app with schedules (checkCron) that could edit the crontab alongside.
 		script := "[ -s " + b + " ] || exit 0; command -v crontab >/dev/null || { : > " + b + "; exit 0; }; " +
 			"{ ! command -v flock >/dev/null || { " + lock + "; }; } && " +
-			strip + " && crontab " + b + ".new && rm -f " + b + ".new && : > " + b
+			nextCrontab(cfg.App, "true", b+".new") + " && crontab " + b + ".new && rm -f " + b + ".new && : > " + b
 		if _, err := r.Run(ctx, "sh", "-c", script); err != nil {
 			return fmt.Errorf("removing the schedules of the previous release from the crontab: %w", crontabError(err))
 		}
@@ -170,7 +178,7 @@ func applySchedules(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 	if err := remote.UploadAtomic(ctx, r, []byte(block), blockPath); err != nil {
 		return err
 	}
-	if _, err := r.Run(ctx, "sh", "-c", lock+" && "+strip+" && cat "+b+" >> "+b+".new && crontab "+b+".new && rm -f "+b+".new"); err != nil {
+	if _, err := r.Run(ctx, "sh", "-c", lock+" && "+nextCrontab(cfg.App, "cat "+b, b+".new")+" && crontab "+b+".new && rm -f "+b+".new"); err != nil {
 		return fmt.Errorf("updating the crontab: %w", crontabError(err))
 	}
 	fmt.Fprintf(log, "cron: %d job(s) of %s scheduled\n", len(cfg.Schedules), cfg.App)
