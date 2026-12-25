@@ -15,7 +15,7 @@ import (
 
 // cleanupLimit is how long an interrupted run may take to finish the command under way and clean up. The
 // longest part is putting the routes back behind another deploy, which waits for the admission lock
-// up to five minutes; the rest is stops of up to 30s each and starts.
+// up to five minutes; the rest is stops of up to 45s each and starts.
 const cleanupLimit = 7 * time.Minute
 
 // repeatWindow is how soon after the first a signal of the same kind is that one again: GNU timeout,

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kopandante/boks/internal/config"
+	"github.com/kopandante/boks/internal/proxy"
 	"github.com/kopandante/boks/internal/release"
 	"github.com/kopandante/boks/internal/remote"
 )
@@ -460,5 +462,67 @@ func TestAnInterruptLeavesAnotherAppsAdmissionAlone(t *testing.T) {
 	}
 	if s.admit != "other.1" || len(s.locks) != 0 || s.served() != oldCopy {
 		t.Errorf("admission %q, locks %v, serves %s", s.admit, s.locks, s.served())
+	}
+}
+
+// signalledFake is a fake whose run is interrupted while call number at is under way.
+type signalledFake struct {
+	*fake
+	n, at  int
+	signal context.CancelCauseFunc
+}
+
+func (s *signalledFake) call(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if s.n++; s.n == s.at {
+		s.signal(remote.ErrInterrupted)
+	}
+	return nil
+}
+
+func (s *signalledFake) Run(ctx context.Context, args ...string) (string, error) {
+	if err := s.call(ctx); err != nil {
+		return "", err
+	}
+	return s.fake.Run(ctx, args...)
+}
+
+func (s *signalledFake) Pipe(ctx context.Context, content []byte, args ...string) (string, error) {
+	if err := s.call(ctx); err != nil {
+		return "", err
+	}
+	return s.fake.Pipe(ctx, content, args...)
+}
+
+// Interrupted at any call, `server apply` leaves the proxy publishing the port of the policy on the server:
+// both changed or neither.
+func TestAnInterruptedApplyKeepsPortAndPolicyTogether(t *testing.T) {
+	before, after := 0, 0
+	for at := 1; ; at++ {
+		f := serverFake(t, proxy.Policy{Revision: 1, Floor: 1})
+		f.out["docker inspect -f {{range"] = "443/tcp 80/tcp |"
+		f.out["docker exec boks-proxy caddy list-modules"] = "http.handlers.forward_proxy"
+		f.out[proxyImage] = config.DefaultProxyImage
+		s := &signalledFake{fake: f, at: at}
+		ctx, cancel := context.WithCancelCause(context.Background())
+		s.signal = cancel
+		_ = ApplyServer(ctx, s, io.Discard, proxy.Policy{Revision: 2, Egress: &proxy.Egress{Port: 3128, Allow: []string{"203.0.113.10/32"}, Ports: []int{443}}}, fixed)
+		if s.n < at {
+			break
+		}
+		published, applied := f.has("docker create --name boks-proxy"), strings.Contains(f.files[policyFile], `"egress"`)
+		if published != applied {
+			t.Errorf("interrupted at call %d: the port published %v, its policy applied %v", at, published, applied)
+		}
+		if applied {
+			after++
+		} else {
+			before++
+		}
+	}
+	if before == 0 || after == 0 {
+		t.Errorf("%d before the change, %d after", before, after)
 	}
 }
