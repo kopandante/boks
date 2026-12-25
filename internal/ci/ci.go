@@ -42,7 +42,9 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 		workers[s.String()] = &worker{set: s, role: c.Roles[s.Role], machine: c.Machine, probe: c.Probe, docker: d,
 			log: log.With("set", s.String()), poll: 3 * time.Second, runners: map[string]*runner{}}
 	}
-	left, err := d.jobs(ctx)
+	ask, cancel := context.WithTimeout(ctx, time.Minute)
+	left, err := d.jobs(ask)
+	cancel()
 	if err != nil {
 		return err
 	}

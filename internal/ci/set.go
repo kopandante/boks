@@ -156,9 +156,11 @@ func (w *worker) reconcile(ctx context.Context) {
 		default:
 			w.log.Info("spare runner removed", "runner", name)
 			w.mark(name, func(r *runner) { r.done = time.Now() })
-			if _, err := w.docker(ctx, nil, "kill", name); err != nil {
+			kill, cancel := context.WithTimeout(ctx, 30*time.Second)
+			if _, err := w.docker(kill, nil, "kill", name); err != nil {
 				w.log.Warn("spare runner's container", "runner", name, "err", err)
 			}
+			cancel()
 		}
 	}
 }

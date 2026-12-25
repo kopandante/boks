@@ -482,6 +482,7 @@ owner: o
 app: {id_file: /id, key_file: /key, installation: 1}
 probe: [/probe]
 mounts: [/files]
+networks: [ci]
 roles:
   check: {image: job, run: [--cpus, "1.5", --network, ci, -v, "/files:/files:ro", -v, "locks:/locks"]}
 sets:
@@ -513,6 +514,12 @@ func TestLoad(t *testing.T) {
 		"mount":           {"--cpus, \"1.5\"", "--mount, \"type=bind,src=/,dst=/h\""},
 		"device":          {"--cpus, \"1.5\"", "--device, /dev/sda"},
 		"capability":      {"--cpus, \"1.5\"", "--cap-add, ALL"},
+		"image an option": {"image: job,", "image: --privileged,"},
+		"sidecar's image": {"image: job,", "image: job, sidecars: [{name: a, image: --privileged}],"},
+		"other's network": {"--network, ci", "--network, \"container:hb-agent\""},
+		"open network":    {"--network, ci", "--network, bridge"},
+		"unmasked /proc":  {"--network, ci", "--network, ci, --security-opt, systempaths=unconfined"},
+		"no slice":        {"--network, ci", "--network, ci, --cgroup-parent, /"},
 		"host's variable": {"--network, ci", "--network, ci, -e, GH_TOKEN"},
 		"no value":        {"--network, ci", "--network"},
 		"name=host":       {"--network, ci", "--network, name=host"},

@@ -36,10 +36,12 @@ type Config struct {
 	// Probe must succeed on the host before each job: the check that the network guard is in force.
 	Probe []string `yaml:"probe"`
 	// Mounts are the paths of the host a job may see, read-only.
-	Mounts []string        `yaml:"mounts"`
-	Images []Image         `yaml:"images"`
-	Roles  map[string]Role `yaml:"roles"`
-	Sets   []Set           `yaml:"sets"`
+	Mounts []string `yaml:"mounts"`
+	// Networks are the docker networks a job may join: the ones the guard of Probe watches.
+	Networks []string        `yaml:"networks"`
+	Images   []Image         `yaml:"images"`
+	Roles    map[string]Role `yaml:"roles"`
+	Sets     []Set           `yaml:"sets"`
 }
 
 // Image is a local image the dispatcher builds at start and once a day. The order matters: a later image may be
@@ -118,8 +120,8 @@ func (c *Config) validate() error {
 		bad("probe: required, a job must not start without the network guard")
 	}
 	for name, r := range c.Roles {
-		if r.Image == "" {
-			bad("roles.%s: image is required", name)
+		if !image(r.Image) {
+			bad("roles.%s: image %q", name, r.Image)
 		}
 		if r.Max < 0 {
 			bad("roles.%s: max is negative", name)
@@ -129,7 +131,7 @@ func (c *Config) validate() error {
 		}
 		parts := map[string]bool{partJob: true, partVolume: true}
 		for _, s := range r.Sidecars {
-			if !nameRE.MatchString(s.Name) || s.Image == "" || parts[s.Name] {
+			if !nameRE.MatchString(s.Name) || !image(s.Image) || parts[s.Name] {
 				bad("roles.%s: a sidecar needs an image and a name of its own, not %q", name, s.Name)
 			}
 			parts[s.Name] = true
@@ -169,6 +171,9 @@ var allowed = map[string]bool{
 	"--network": true, "--dns": true, "--tmpfs": true, "-v": true, "-e": true, "--group-add": true, "--security-opt": true,
 }
 
+// image tells an image from an option: docker would read a leading dash as one.
+func image(ref string) bool { return ref != "" && ref[0] != '-' }
+
 func (c *Config) checkRun(run []string) error {
 	for i := 0; i < len(run); i++ {
 		name, value, eq := strings.Cut(run[i], "=")
@@ -181,11 +186,18 @@ func (c *Config) checkRun(run []string) error {
 			}
 			value = run[i]
 		}
-		value = strings.ReplaceAll(value, "{job}", "job")
 		switch name {
 		case "--network":
-			if n := strings.TrimPrefix(value, "container:"); value == "host" || !nameRE.MatchString(n) {
-				return fmt.Errorf("network %q is not allowed", value)
+			if !slices.Contains(c.Networks, value) && !strings.HasPrefix(value, "container:{job}-") {
+				return fmt.Errorf("network %q: neither one of networks nor that of the job's own sidecar", value)
+			}
+		case "--security-opt":
+			if !slices.Contains([]string{"seccomp=unconfined", "apparmor=unconfined", "no-new-privileges"}, value) {
+				return fmt.Errorf("--security-opt %s is not allowed", value)
+			}
+		case "--cgroup-parent":
+			if !nameRE.MatchString(value) || !strings.HasSuffix(value, ".slice") {
+				return fmt.Errorf("--cgroup-parent %s is not a slice", value)
 			}
 		case "-e":
 			// Without a value docker takes it from the environment of the dispatcher.
@@ -193,7 +205,7 @@ func (c *Config) checkRun(run []string) error {
 				return fmt.Errorf("-e %s: no value", value)
 			}
 		case "-v":
-			src, _, _ := strings.Cut(value, ":")
+			src, _, _ := strings.Cut(strings.TrimPrefix(value, "{job}-"), ":")
 			if !nameRE.MatchString(src) && !(slices.Contains(c.Mounts, src) && strings.HasSuffix(value, ":ro")) {
 				return fmt.Errorf("mount %q: neither a named volume nor a path of mounts with :ro", value)
 			}

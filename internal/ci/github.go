@@ -115,7 +115,7 @@ func sameLabels(a, b []scaleset.Label) bool {
 func (s *scaleSet) listen(ctx context.Context, owner string, max int, scale func(context.Context, listener.Client, *scaleset.RunnerScaleSetMessage) error) error {
 	session, err := s.MessageSessionClient(ctx, s.id, owner)
 	if errors.Is(err, scaleset.ConflictError) {
-		return errSessionTaken
+		return fmt.Errorf("%w: %w", errSessionTaken, err)
 	}
 	if err != nil {
 		return fmt.Errorf("open the session: %w", err)
