@@ -134,7 +134,7 @@ func TestADeployRecordsTheRegistryWithoutTheToken(t *testing.T) {
 	if !strings.Contains(got, `"registry":{"host":"registry.depot.dev","user":"x-token","token_env":"DEPOT_TOKEN"}`) || strings.Contains(got, "tok-secret") {
 		t.Errorf("want the registry and no token: %s", snapshot)
 	}
-	// A boks before the field reads the snapshot still: its deploys would stop on a newer format.
+	// A boks before the field reads the snapshot still: on a newer format it would refuse every rollback.
 	if !strings.Contains(got, `"version":12,`) {
 		t.Errorf("the registry alone does not raise the format: %s", snapshot)
 	}
