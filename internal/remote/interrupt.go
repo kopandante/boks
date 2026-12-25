@@ -68,6 +68,14 @@ func Exec(ctx context.Context, set func(*exec.Cmd), name string, args ...string)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	set(cmd)
+	// Told once, whether by ctx, by StopAll or by both: a second SIGTERM would end a script in the middle
+	// of undoing what it did on the first, a pull before its logout.
+	stop := cmd.Cancel
+	var once sync.Once
+	cmd.Cancel = func() (err error) {
+		once.Do(func() { err = stop() })
+		return err
+	}
 	running.Lock()
 	if running.over {
 		running.Unlock()
