@@ -283,21 +283,29 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if err != nil {
 		return err
 	}
+	// The new copy serves: an interrupt from here on no longer undoes the run, it only leaves out what
+	// can wait. Left unrecorded, the serving copy would be one the server's memory does not know.
+	commit := context.WithoutCancel(ctx)
 	if dropRoutes {
-		err := underAdmission(ctx, r, log, cfg.App, o, nil, func() error {
-			_, err := proxy.SetRoutes(ctx, r, log, cfg.App, nil)
+		err := underAdmission(commit, r, log, cfg.App, o, nil, func() error {
+			_, err := proxy.SetRoutes(commit, r, log, cfg.App, nil)
 			return err
 		})
 		if err != nil {
 			return keptOld(err, l.again, old)
 		}
 	}
-	if err := l.record(ctx, name, op); err != nil {
+	if err := l.record(commit, name, op); err != nil {
 		return unrecorded(err, l.again, name, old)
 	}
 	// Cron follows the release that now serves, the one just recorded.
-	if err := applySchedules(ctx, r, log, cfg); err != nil {
+	if err := applySchedules(commit, r, log, cfg); err != nil {
 		fmt.Fprintf(log, "warning: the release serves, but its schedules were not applied: %v\nrun `%s` again to apply them\n", err, l.again)
+	}
+	// The old copies may still hold requests an interrupt stopped draining, so they are not stopped here.
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w once %s served: it is recorded as the current release; the previous containers %v were not removed, "+
+			"and the next deploy retires them", context.Cause(ctx), name, names(old))
 	}
 	// Once the release is recorded: leaving waits for the server's admission lock, and a wait before
 	// the record would be one more window in which a cut run leaves the new version unrecorded.
@@ -486,12 +494,13 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	// running. The old copy comes back only once the new one is verifiably gone; otherwise both would
 	// run at once. The entry closes only after the cleanup, so a run cut during it stays visibly
 	// unfinished.
-	if !discard(cleanup, r, log, cfg.App, name) {
+	gone, down := swapBack(cleanup, r, log, cfg.App, name, stopped)
+	if !gone {
 		finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
 		return fmt.Errorf("%w\n%s could not be confirmed removed, so %v were left stopped rather than risk two copies running at once: remove it, then `docker start` them",
 			err, name, stopped)
 	}
-	err = errors.Join(err, revive(cleanup, r, log, stopped))
+	err = errors.Join(err, down)
 	finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
 	return err
 }
@@ -541,6 +550,53 @@ func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name stri
 	best(ctx, r, log, "docker", "rm", "-f", "-v", name)
 	_, there, err = nameOwner(ctx, r, name)
 	return err == nil && !there
+}
+
+// swapBack removes the new copy of a stop-first run that failed and starts the stopped ones again, and
+// reports whether the new one is verifiably gone and which of the others are not back. The two cannot
+// overlap, so between them the app has no copy running: they are one command on the server, which goes
+// on without boks, and a second signal in the middle does not leave the app down (boks#222). The old
+// copies start only once docker says the new one is gone. The stop's wait and a name another app holds are
+// as in discard.
+func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string) (gone bool, down error) {
+	owner, there, err := nameOwner(ctx, r, name)
+	if err != nil {
+		return false, nil
+	}
+	if there && owner != app {
+		fmt.Fprintf(log, "%s belongs to %q, not to this deploy, and is left alone\n", name, owner)
+		return true, revive(ctx, r, log, stopped)
+	}
+	fmt.Fprintf(log, "remove %s, restart %v\n", name, stopped)
+	script := swapBackScript(name, stopped)
+	// A failed call may be a lost connection, with the script going on: run again, it waits for the same
+	// stop and ends in the same place.
+	for range 2 {
+		var out string
+		if out, err = r.Run(ctx, "sh", "-c", script); out != "" {
+			fmt.Fprintf(log, "warning: %s\n", strings.ReplaceAll(out, "\n", "; "))
+		}
+		if err == nil {
+			return true, notRunning(ctx, r, stopped)
+		}
+	}
+	fmt.Fprintf(log, "warning: %v\n", err)
+	if _, there, err := nameOwner(ctx, r, name); err != nil || there {
+		return false, nil
+	}
+	return true, revive(ctx, r, log, stopped)
+}
+
+// swapBackScript is swapBack's command. What docker says of a failure is its output; it fails when the
+// new copy is still there.
+func swapBackScript(name string, stopped []string) string {
+	const quiet = " 2>&1 >/dev/null\n"
+	script := remote.Unstoppable + remote.Shell("docker", "stop", name) + quiet + remote.Shell("docker", "rm", "-f", "-v", name) + quiet +
+		"left=$(" + remote.Shell("docker", "ps", "-a", "--filter", "name=^"+regexp.QuoteMeta(name)+"$", "--format", "{{.Names}}") + ") && [ -z \"$left\" ] || exit 1\n"
+	for _, c := range stopped {
+		script += remote.Shell("docker", "start", c) + quiet
+	}
+	return script + "true"
 }
 
 // nameOwner says whether a container is named exactly name and which app labelled it. The name
@@ -649,10 +705,17 @@ func stateOf(up bool, err error) string {
 // says which of them are not running afterwards: one `docker start` that returned is not a copy
 // that is back.
 func revive(ctx context.Context, r remote.Runner, log io.Writer, stopped []string) error {
-	var down []string
 	for _, c := range stopped {
 		fmt.Fprintf(log, "restart %s\n", c)
 		best(ctx, r, log, "docker", "start", c)
+	}
+	return notRunning(ctx, r, stopped)
+}
+
+// notRunning is an error naming those of the restarted containers that are not up.
+func notRunning(ctx context.Context, r remote.Runner, stopped []string) error {
+	var down []string
+	for _, c := range stopped {
 		if up, err := isRunning(ctx, r, c); err != nil || !up {
 			down = append(down, c)
 		}
@@ -718,7 +781,7 @@ func waitHealthy(ctx context.Context, r remote.Runner, log io.Writer, cfg *confi
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-time.After(poll):
 		}
 	}
@@ -942,6 +1005,9 @@ func envFile(app, name string, env []byte) string {
 
 func lock(ctx context.Context, r remote.Runner, app string) error {
 	if _, err := r.Run(ctx, "mkdir", lockPath(app)); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("the deploy lock of %s was not taken: %w", app, context.Cause(ctx))
+		}
 		return fmt.Errorf("another deploy of %s seems to be in progress (run `boks unlock` to clear %s)", app, lockPath(app))
 	}
 	return nil
@@ -1030,7 +1096,7 @@ func pull(ctx context.Context, r remote.Runner, log io.Writer, ref string, enabl
 			strings.ReplaceAll(err.Error(), "\n", "; "), pullPause, try+1, pullTries)
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w; stopped waiting to try again: %w", err, ctx.Err())
+			return fmt.Errorf("%w; stopped waiting to try again: %w", err, context.Cause(ctx))
 		case <-time.After(pullPause):
 		}
 	}
@@ -1044,6 +1110,9 @@ var (
 )
 
 func pullOnce(ctx context.Context, r remote.Runner, log io.Writer, ref string, login *Login) error {
+	// Nothing of the app has changed yet, and a pull told to stop, or whose connection ends, logs itself
+	// out (loginPull).
+	ctx = remote.Cuttable(ctx)
 	if login != nil && login.Logs(ref) {
 		if login.missing != nil {
 			return fmt.Errorf("%s is not on this server and has to be pulled: %w\nnothing was changed on this server", ref, login.missing)
@@ -1438,7 +1507,7 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 		path = "/" + path
 	}
 	deadline := time.Now().Add(timeout)
-	pctx, cancel := context.WithDeadline(ctx, deadline)
+	pctx, cancel := context.WithDeadline(remote.Cuttable(ctx), deadline)
 	defer cancel()
 	for {
 		err := proxy.Probe(pctx, r, name, port, path)
@@ -1454,7 +1523,7 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		case <-pctx.Done():
 		case <-time.After(poll):
 		}
@@ -1465,9 +1534,17 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 // the server's admission lock — adm when the caller holds it. It reports whether the proxy may now run
 // the new routes, which a failed reload does not rule out. A reload re-reads every certificate file,
 // so it is recorded as a load of this app's certificate.
+//
+// An interrupt before it stops the run; one during it does not: the new copy has passed its checks, and
+// in stop-first it is the only one running, so taking the routes back from it half-way would send them
+// to a stopped copy until the rest of the cleanup is done.
 func switchRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, o Options, adm *admission) (bool, error) {
 	touched := false
 	err := underAdmission(ctx, r, log, cfg.App, o, adm, func() error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		ctx := context.WithoutCancel(ctx)
 		fmt.Fprintf(log, "proxy: routes of %s → %s\n", cfg.App, name)
 		reloaded, err := proxy.SetRoutes(ctx, r, log, cfg.App, routesTo(cfg, name))
 		touched = reloaded
@@ -1523,7 +1600,7 @@ func drain(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Conf
 	}
 	deadline := time.Now().Add(timeout)
 	// The bound covers the questions themselves: one that hangs is cut off at it.
-	bctx, cancel := context.WithDeadline(ctx, deadline)
+	bctx, cancel := context.WithDeadline(remote.Cuttable(ctx), deadline)
 	defer cancel()
 	// held is the proxy's last answer: a question the bound cuts off says nothing new, and the warning
 	// reports what the proxy did say.

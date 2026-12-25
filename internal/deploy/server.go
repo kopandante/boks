@@ -235,6 +235,9 @@ func withServer(ctx context.Context, r remote.Runner, log io.Writer, o Options, 
 		finish(ctx, r, log, serverJournal, op, "failed", o.Now())
 		return err
 	}
+	// An interrupt no longer stops the run: the proxy may publish next's egress port already, and the old
+	// policy would leave it listening on the one before.
+	ctx = context.WithoutCancel(ctx)
 	if err := proxy.SetPolicy(ctx, r, log, next); err != nil {
 		finish(ctx, r, log, serverJournal, op, "failed", o.Now())
 		return err

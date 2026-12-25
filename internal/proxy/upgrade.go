@@ -74,7 +74,7 @@ func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, 
 		return err
 	}
 	fmt.Fprintf(log, "pull %s\n", image)
-	if _, err := r.Run(ctx, "docker", "pull", image); err != nil {
+	if _, err := r.Run(remote.Cuttable(ctx), "docker", "pull", image); err != nil {
 		return fmt.Errorf("%w; the proxy was not touched", err)
 	}
 	fs, err := Fragments(ctx, r)
@@ -144,6 +144,12 @@ const upgradeStopWait = "3"
 // create and start the new one; any failure after the stop puts the old one back. stopWait, when set, is
 // docker stop's -t for the old one; empty leaves docker's own.
 func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, s Shape, stopWait string) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	// Once begun, an interrupt does not turn it back: that would be a second outage of every site on the
+	// server, and the new proxy is seconds away.
+	ctx = context.WithoutCancel(ctx)
 	stop := []string{"docker", "stop", Container}
 	if stopWait != "" {
 		stop = []string{"docker", "stop", "-t", stopWait, Container}

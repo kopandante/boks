@@ -6,7 +6,11 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 )
+
+// localDelay is how long a cancelled command of this machine has to undo what it did before it is killed.
+const localDelay = 10 * time.Second
 
 // Local runs commands on the machine boks runs on, as SSH runs them on a server: the same script
 // through sh, from Dir — the home directory, where ssh starts — so the paths boks writes relative to
@@ -24,16 +28,20 @@ func (l Local) Pipe(ctx context.Context, content []byte, args ...string) (string
 }
 
 func (l Local) exec(ctx context.Context, stdin []byte, args []string) (string, error) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", Shell(args...))
-	cmd.Dir = l.Dir
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
 	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errb
-	// As SSH: a cancelled call ends at its context even when a child of the command holds its output.
-	cmd.WaitDelay = waitDelay
-	if err := cmd.Run(); err != nil {
+	// exec: the process told to stop is then the command itself, not a shell around it. Here it is the
+	// server's own process, where the end of an ssh leaves it to notice and undo what it did: killed
+	// outright, a pull would leave the registry's token behind (loginPull). So it gets SIGTERM, and
+	// localDelay to end on it.
+	err := Exec(ctx, func(cmd *exec.Cmd) {
+		cmd.Dir = l.Dir
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		cmd.WaitDelay = localDelay
+	}, "sh", "-c", "exec "+Shell(args...))
+	if err != nil {
 		return "", fmt.Errorf("%s: %w: %s", args[0], err, strings.TrimSpace(errb.String()))
 	}
 	return strings.TrimSpace(out.String()), nil

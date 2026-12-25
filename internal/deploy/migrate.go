@@ -135,7 +135,7 @@ func MigrateProxy(ctx context.Context, r remote.Runner, log io.Writer, image str
 	}
 	// Fetched before kamal-proxy stops, so the time without a proxy is the swap and not a download.
 	fmt.Fprintf(log, "pull %s\n", image)
-	if _, err := r.Run(ctx, "docker", "pull", image); err != nil {
+	if _, err := r.Run(remote.Cuttable(ctx), "docker", "pull", image); err != nil {
 		return fmt.Errorf("%w; nothing was changed", err)
 	}
 	// The proxy is not Caddy yet, so this writes the files Caddy will load, and reloads nothing. The
@@ -156,6 +156,11 @@ func MigrateProxy(ctx context.Context, r remote.Runner, log io.Writer, image str
 			return fmt.Errorf("%w; kamal-proxy still serves, untouched", err)
 		}
 	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("%w; kamal-proxy still serves, untouched", context.Cause(ctx))
+	}
+	// Once begun, an interrupt does not turn the swap back: that would be a second outage of every site.
+	ctx = context.WithoutCancel(ctx)
 	fmt.Fprintf(log, "proxy: replacing kamal-proxy with Caddy\n")
 	if _, err := r.Run(ctx, "docker", "stop", proxy.Container); err != nil {
 		// The stop may have gone through with its answer lost: kamal-proxy is started again either way.
