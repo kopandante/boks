@@ -42,7 +42,7 @@ func TestAContainerJoinsTheNetworksOfTheAppsItUses(t *testing.T) {
 	if err := Run(context.Background(), f, io.Discard, parse(t, usesCache), "v2", fixed); err != nil {
 		t.Fatal(err)
 	}
-	created := f.callAt("docker create --name " + newCopy + " --network boks-demo --network-alias demo ")
+	created := f.callAt("docker create --name " + newCopy + " --network boks-demo ")
 	joined := f.callAt("docker network connect boks-cache " + newCopy)
 	started := f.callAt("docker start " + newCopy)
 	if created < 0 || joined < created || started < joined || f.has("docker run -d --name "+newCopy) {

@@ -40,12 +40,34 @@ type simServer struct {
 	asked int
 	// single is an app two copies of which must never run at once.
 	single bool
-	broken []string // what was wrong at some moment of the run
+	// neighbours are the addresses other containers hold on the app's network.
+	neighbours []int
+	// fragile is an app that exits when it cannot reach its database, as while it is off its network;
+	// docker starts it again.
+	fragile bool
+	broken  []string // what was wrong at some moment of the run
 }
 
 type simBox struct {
 	app, ports, replace string
 	running             bool
+	// named is a copy the app's name leads to; healthy, one that has passed its health check.
+	named, healthy bool
+	// addr is its address on the app's network while it runs, and born the one its process started on.
+	addr, born int
+}
+
+// address is the lowest free one, as docker gives it.
+func (s *simServer) address() int {
+	for a := 2; ; a++ {
+		free := !slices.Contains(s.neighbours, a)
+		for _, b := range s.boxes {
+			free = free && b.addr != a
+		}
+		if free {
+			return a
+		}
+	}
 }
 
 const oldCopy = "demo-v1-1"
@@ -54,7 +76,7 @@ func newSim(t *testing.T, app string, routed bool) *simServer {
 	s := &simServer{fake: newFake(), t: t, app: app, boxes: map[string]*simBox{}, locks: map[string]bool{}, slow: 2}
 	s.fake.out["docker inspect -f {{json .Config.Healthcheck"] = ""
 	s.fake.out["docker image inspect --format {{if .Config.Healthcheck}}"] = `["CMD","true"]`
-	s.boxes[oldCopy] = &simBox{app: app, ports: "[]", replace: "stop-first", running: true}
+	s.boxes[oldCopy] = &simBox{app: app, ports: "[]", replace: "stop-first", running: true, named: true, healthy: true, addr: 2, born: 2}
 	if routed {
 		s.boxes[oldCopy].ports, s.boxes[oldCopy].replace = ports(t, webPort), "overlap"
 		s.files[".boks/_proxy/routes/"+app+".json"] = fragment(t, app, oldCopy, webPort)
@@ -72,6 +94,27 @@ func (s *simServer) runningCopies() []string {
 	}
 	slices.Sort(up)
 	return up
+}
+
+// names are what is wrong, when copies overlap, with where the app's name leads: to a copy that has not
+// passed its health check, or to none.
+func (s *simServer) names() (bad []string) {
+	reached := false
+	for n, b := range s.boxes {
+		if b.running && b.named {
+			reached = true
+			if b.addr != b.born {
+				bad = append(bad, fmt.Sprintf("the name leads to %s, whose process started on address %d and is on %d", n, b.born, b.addr))
+			}
+			if !s.single && !b.healthy && !s.fragile {
+				bad = append(bad, "the name leads to "+n+", which has not passed its health check")
+			}
+		}
+	}
+	if !s.single && !reached {
+		bad = append(bad, "the name leads nowhere")
+	}
+	return bad
 }
 
 var dialRe = regexp.MustCompile(`"dial":\s*"([^":]+):`)
@@ -107,8 +150,14 @@ func (s *simServer) step(ctx context.Context, cmd string, act func() (string, er
 	if up := s.runningCopies(); s.single && len(up) > 1 {
 		s.broken = append(s.broken, fmt.Sprintf("two copies at once after %q: %v", cmd, up))
 	}
+	if to := s.served(); s.boxes[to] != nil && !s.boxes[to].healthy {
+		s.broken = append(s.broken, fmt.Sprintf("the proxy sends to %s, which has not passed its health check since it started, after %q", to, cmd))
+	}
 	if to := s.served(); !s.single && to != "" && (s.boxes[to] == nil || !s.boxes[to].running) {
 		s.broken = append(s.broken, fmt.Sprintf("the proxy sends to %s, which is not running, after %q", to, cmd))
+	}
+	for _, bad := range s.names() {
+		s.broken = append(s.broken, fmt.Sprintf("%s, after %q", bad, cmd))
 	}
 	if now && (strings.HasPrefix(cmd, "docker pull") || strings.HasPrefix(cmd, probe) || strings.HasPrefix(cmd, upstreams)) {
 		return "", errors.New("signal: killed")
@@ -131,11 +180,37 @@ var (
 	quoted    = regexp.MustCompile(`'([^']+)'`)
 	nameFlag  = regexp.MustCompile(` --name (\S+) `)
 	exactName = regexp.MustCompile(`name=\^(.+)\$ `)
+	probed    = regexp.MustCompile(`http://([^:/]+):`)
 )
 
 func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, error) {
 	last := args[len(args)-1]
 	has := func(p string) bool { return strings.HasPrefix(cmd, p) }
+	if c, names, ok := rejoined(args); ok {
+		if s.single {
+			s.broken = append(s.broken, c+" is taken off its network, with no other copy to serve")
+		}
+		b := s.boxes[c]
+		if b == nil {
+			return "", errors.New("No such container")
+		}
+		if !b.running {
+			return "off", nil
+		}
+		if b.named {
+			s.broken = append(s.broken, c+" is taken off its network with the connections open to it")
+		}
+		b.addr = 0
+		if b.addr = s.address(); b.addr != b.born {
+			b.born, b.healthy, s.asked = b.addr, false, 0
+			return "moved", nil
+		}
+		if s.fragile {
+			b.healthy, s.asked = false, 0
+		}
+		b.named = slices.Contains(names, s.app)
+		return "", nil
+	}
 	switch {
 	case isSwapBack(cmd):
 		return swappedBack(args[2], func(a ...string) (string, error) { return s.do(ctx, strings.Join(a, " "), a) })
@@ -174,15 +249,25 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 		return strings.Join(s.runningCopies(), "\n"), nil
 	case has("docker run -d "), has("docker create --name "):
 		n := nameFlag.FindStringSubmatch(cmd)[1]
-		s.boxes[n] = &simBox{app: s.app, running: has("docker run"),
+		s.boxes[n] = &simBox{app: s.app, running: has("docker run"), named: strings.Contains(cmd, "--network-alias "+s.app+" "),
 			ports:   strings.TrimPrefix(args[slices.IndexFunc(args, func(a string) bool { return strings.HasPrefix(a, "boks.ports=") })], "boks.ports="),
 			replace: strings.TrimPrefix(args[slices.IndexFunc(args, func(a string) bool { return strings.HasPrefix(a, "boks.replace=") })], "boks.replace=")}
+		if b := s.boxes[n]; b.running {
+			b.addr = s.address()
+			b.born = b.addr
+		}
 		s.asked = 0
 	case has("docker start "), has("docker stop "):
 		if s.boxes[last] == nil {
 			return "", errors.New("No such container")
 		}
-		s.boxes[last].running = args[1] == "start"
+		b := s.boxes[last]
+		if b.running = args[1] == "start"; !b.running {
+			b.addr = 0
+		} else if b.addr == 0 {
+			b.addr = s.address()
+		}
+		b.born = b.addr
 	case has("docker rm "):
 		if b := s.boxes[last]; b != nil && b.running && !slices.Contains(args, "-f") {
 			return "", errors.New("container is running")
@@ -197,11 +282,13 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 		if s.asked++; s.asked <= s.slow {
 			return "starting", nil
 		}
+		s.boxes[last].healthy = true
 		return "healthy", nil
 	case has(probe):
 		if s.asked++; s.asked <= s.slow {
 			return "\nboks-probe 502 0", nil
 		}
+		s.boxes[probed.FindStringSubmatch(cmd)[1]].healthy = true
 		return "\nboks-probe 200 0", nil
 	case has(frags):
 		var out []string
@@ -266,9 +353,10 @@ func TestAnInterruptAtEveryStepOfADeployLeavesTheSiteServed(t *testing.T) {
 	for _, c := range []struct {
 		name, yaml     string
 		routed, single bool
-		uses           bool
+		uses, fragile  bool
 	}{
 		{name: "overlap", yaml: onePort, routed: true},
+		{name: "overlap, exits without its database", yaml: onePort, routed: true, fragile: true},
 		{name: "stop-first", yaml: stopFirst, routed: true, single: true},
 		{name: "worker", yaml: worker, single: true},
 		{name: "worker with uses", yaml: worker + "uses: [db]\n", single: true, uses: true},
@@ -277,7 +365,7 @@ func TestAnInterruptAtEveryStepOfADeployLeavesTheSiteServed(t *testing.T) {
 			back, forward := 0, 0
 			for at := 1; ; at++ {
 				s := newSim(t, "demo", c.routed)
-				s.single, s.at = c.single, at
+				s.single, s.at, s.fragile = c.single, at, c.fragile
 				if c.uses {
 					s.fake.out[netOwnerQuery("boks-db")] = `{"boks.app":"db"}`
 					s.fake.out[boxes] = `{"id":"0123456789abcdef","name":"/db-1","hostname":"db","labels":{"boks.app":"db"},` +
@@ -362,6 +450,9 @@ func TestASecondSignalNeverTakesTheAppDown(t *testing.T) {
 				s.signal = cancel
 				_ = Run(ctx, s, io.Discard, parse(t, c.yaml), "v2",
 					Options{Now: func() time.Time { return time.Unix(1700000000, 0) }, Poll: time.Microsecond})
+				if bad := s.names(); len(bad) > 0 {
+					t.Errorf("signalled at call %d, gone at %d: %v", at, kill, bad)
+				}
 				up := s.runningCopies()
 				if c.routed {
 					return s, slices.Contains(up, s.served())

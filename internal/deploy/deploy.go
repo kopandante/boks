@@ -104,8 +104,8 @@ func Run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	defer unlock(context.WithoutCancel(ctx), r, log, cfg.App)
 	return put(ctx, r, log, cfg, launch{
 		action: "deploy", again: "boks deploy " + tag, tag: tag, ref: cfg.Image + ":" + tag, pull: true,
-		start: func(ctx context.Context, name string) error {
-			return start(ctx, r, log, cfg, name, tag, o.Env, o.Files)
+		start: func(ctx context.Context, name string, named bool) error {
+			return start(ctx, r, log, cfg, name, tag, named, o.Env, o.Files)
 		},
 		record: func(ctx context.Context, name string, op operation) error {
 			return record(ctx, r, log, cfg, name, tag, op, o.Env, fileRecords(o.Files), o.Now())
@@ -128,9 +128,9 @@ type launch struct {
 	// stopFirst is a vote for stop-first from outside the release being put in place: today's
 	// config, for a rollback to a release that recorded overlap.
 	stopFirst bool
-	// start runs the container. record writes down that it is now the release serving and closes
+	// start runs the container, named with the app's aliases from its start or without them. record writes down that it is now the release serving and closes
 	// the journal entry; the previous containers are retired only once it succeeds.
-	start  func(ctx context.Context, name string) error
+	start  func(ctx context.Context, name string, named bool) error
 	record func(ctx context.Context, name string, op operation) error
 	// id is the release that serves once recorded, whose rollback chain keep counts back from: the
 	// release being restored for a rollback; empty for a deploy, whose release is the new copy's name.
@@ -278,7 +278,7 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if stopFirst {
 		err = replaceStopFirst(ctx, r, log, cfg, l, o, op, adm, name, live, was)
 	} else {
-		err = replaceOverlap(ctx, r, log, cfg, l, o, op, adm, name, was, names(old))
+		err = replaceOverlap(ctx, r, log, cfg, l, o, op, adm, name, was, old)
 	}
 	if err != nil {
 		return err
@@ -413,32 +413,42 @@ func preflight(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 }
 
 // replaceOverlap starts the new copy beside the old one, waits for it to answer every port's health
-// check, and moves the routes to it with one reload; then the old copies finish the requests they
-// hold. The server's admission ends once the container exists and the proxy is on its network (or
+// check, gives it the app's name, and moves the routes to it with one reload; then the old copies
+// finish the requests they hold. The server's admission ends once the container exists and the proxy is on its network (or
 // the copy is gone again): from then on the memory check of the next deploy counts its limit, and
 // the proxy's networks are settled. The switch takes it again, since the config is every app's.
 func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options,
-	op operation, adm *admission, name string, was []proxy.Route, previous []string) error {
-	err := l.start(ctx, name)
+	op operation, adm *admission, name string, was []proxy.Route, previous []container) error {
+	// Beside a running copy the new one starts without the app's name. With none, as on the first deploy or
+	// over one that crashed, it has the name at once: there is no other for the name to lead to, and its
+	// health check may ask it by that name.
+	alone := !slices.ContainsFunc(previous, container.up)
+	err := l.start(ctx, name, alone)
 	if err == nil {
 		// The proxy joins before it is asked to probe the new copy, under the admission lock, like
 		// every change to the proxy's networks.
 		err = joinProxy(ctx, r, log, cfg)
 	}
 	adm.release(ctx)
+	// A copy is waited for here, with the lock free for other apps; switchRoutes asks it once more.
 	if err == nil {
 		err = awaitReady(ctx, r, log, cfg, name, o.Poll)
+	}
+	// Before the routes: the copy is off its network for a moment, and nothing is sent to it yet.
+	if err == nil && !alone {
+		err = takeName(ctx, r, log, cfg, name, o.Poll)
 	}
 	touched := false
 	if err == nil {
 		if touched, err = switchRoutes(ctx, r, log, cfg, name, o, nil); err == nil {
-			drain(ctx, r, log, cfg, previous, o.Poll)
+			drain(ctx, r, log, cfg, names(previous), o.Poll)
 			return nil
 		}
 	}
-	// A copy that never got the routes saw no traffic: it simply goes. One whose switch failed may
-	// have them after all — the answer of a reload can be lost after Caddy acted — so they are put
-	// back first; until that is known, the copy stays, since it may be what serves.
+	// A copy that never got the routes simply goes: requests that came to it by name, if it got that far,
+	// it finishes as it stops. One whose switch failed may have them after all — the answer of a reload can
+	// be lost after Caddy acted — so they are put back first; until that is known, the copy stays, since it
+	// may be what serves.
 	if touched {
 		if rerr := restoreRoutes(context.WithoutCancel(ctx), r, log, cfg, o, nil, was); rerr != nil {
 			return fmt.Errorf("%w\nputting the routes back failed too (%v), so %s may be serving and is left running; "+
@@ -481,16 +491,16 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	}
 	routed := len(cfg.Ports) > 0
 	touched := false
-	err = l.start(ctx, name)
+	// With the app's name at once: no other copy has it, and taking the copy off its network later would
+	// cut the clients of its published ports and keep the name away for longer (boks#89).
+	err = l.start(ctx, name, true)
 	if err == nil && routed {
 		// Before the probe: the proxy reaches the new copy only over the app's network.
 		err = joinProxy(ctx, r, log, cfg)
 	}
 	if err == nil {
 		if routed {
-			if err = awaitReady(ctx, r, log, cfg, name, o.Poll); err == nil {
-				touched, err = switchRoutes(ctx, r, log, cfg, name, o, adm)
-			}
+			touched, err = switchRoutes(ctx, r, log, cfg, name, o, adm)
 		} else {
 			err = waitHealthy(ctx, r, log, cfg, name, o.Poll)
 		}
@@ -1288,7 +1298,12 @@ type container struct {
 	// replace is the mode its release asks for, from its `boks.replace` label; empty on a copy
 	// started before the label existed.
 	replace string
+	// state is docker's word for it: running, restarting, exited.
+	state string
 }
+
+// up is a copy that runs now; one docker keeps restarting is not.
+func (c container) up() bool { return c.state == "" || c.state == "running" }
 
 // asksStopFirst reports whether this copy must not run beside the one replacing it. A copy without
 // the label was started by a boks that had no stop-first for routed apps, so its shape is what
@@ -1323,7 +1338,7 @@ func anyStopFirst(cs []container) bool {
 func containers(ctx context.Context, r remote.Runner, app string) ([]container, error) {
 	out, err := r.Run(ctx, "docker", "ps", "-a", "--filter", "label=boks.app="+app,
 		// `.Label "k"` looks a key up; `.Labels` is the flat comma-joined string and cannot be indexed.
-		"--format", "{{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}")
+		"--format", "{{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}")
 	if err != nil {
 		return nil, err
 	}
@@ -1333,10 +1348,11 @@ func containers(ctx context.Context, r remote.Runner, app string) ([]container, 
 		if name == "" {
 			continue
 		}
-		label, replace, _ := strings.Cut(rest, "\t")
+		label, rest, _ := strings.Cut(rest, "\t")
+		replace, state, _ := strings.Cut(rest, "\t")
 		var ports []config.Port
 		routeless := json.Unmarshal([]byte(label), &ports) == nil && ports != nil && len(ports) == 0
-		cs = append(cs, container{name: name, routeless: routeless, replace: strings.TrimSpace(replace)})
+		cs = append(cs, container{name: name, routeless: routeless, replace: strings.TrimSpace(replace), state: strings.TrimSpace(state)})
 	}
 	return cs, nil
 }
@@ -1365,7 +1381,7 @@ func portLabel(ports []config.Port) string {
 	return string(b)
 }
 
-func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag string, env []byte, files []config.FileContent) error {
+func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag string, named bool, env []byte, files []config.FileContent) error {
 	envPath := envFile(cfg.App, name, env)
 	if envPath != "" {
 		if err := remote.Upload(ctx, r, env, envPath); err != nil {
@@ -1379,7 +1395,7 @@ func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Conf
 	if err != nil {
 		return err
 	}
-	return run(ctx, r, log, cfg, name, tag, cfg.Image+":"+tag, envPath, binds)
+	return run(ctx, r, log, cfg, name, tag, cfg.Image+":"+tag, named, envPath, binds)
 }
 
 // fileRecords is what a release records of the files it mounts.
@@ -1437,17 +1453,18 @@ func mounts(ctx context.Context, r remote.Runner, app, id string, files []releas
 	return out, nil
 }
 
-// run starts container name from image ref, labelled as version tag of the app cfg describes.
-func run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag, ref, envPath string, binds []string) error {
+// run starts container name from image ref, labelled as version tag of the app cfg describes, and named
+// with the app's aliases or not.
+func run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag, ref string, named bool, envPath string, binds []string) error {
 	fmt.Fprintf(log, "run %s\n", name)
 	nets := cfg.Networks()
 	if len(nets) == 1 {
-		_, err := r.Run(ctx, runArgs(cfg, name, tag, ref, envPath, binds)...)
+		_, err := r.Run(ctx, runArgs(cfg, name, tag, ref, named, envPath, binds)...)
 		return err
 	}
 	// `docker run` attaches one network; the others are joined before the container starts, or the
 	// app would start unable to reach the apps it uses, and fail or retry on its own schedule.
-	_, err := r.Run(ctx, append([]string{"docker", "create"}, runOptions(cfg, name, tag, ref, envPath, binds)...)...)
+	_, err := r.Run(ctx, append([]string{"docker", "create"}, runOptions(cfg, name, tag, ref, named, envPath, binds)...)...)
 	if err == nil {
 		if err = joinAll(ctx, r, name, nets[1:]); err == nil {
 			_, err = r.Run(ctx, "docker", "start", name)
@@ -1465,30 +1482,29 @@ func run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 
 func joinAll(ctx context.Context, r remote.Runner, name string, nets []config.Network) error {
 	for _, n := range nets {
-		a := []string{"docker", "network", "connect"}
-		for _, alias := range n.Aliases {
-			a = append(a, "--alias", alias)
-		}
-		if _, err := r.Run(ctx, append(a, n.Name, name)...); err != nil {
+		if _, err := r.Run(ctx, "docker", "network", "connect", n.Name, name); err != nil {
 			return fmt.Errorf("joining network %s: %w", n.Name, err)
 		}
 	}
 	return nil
 }
 
-func runArgs(cfg *config.Config, name, tag, ref, envPath string, binds []string) []string {
-	return append([]string{"docker", "run", "-d"}, runOptions(cfg, name, tag, ref, envPath, binds)...)
+func runArgs(cfg *config.Config, name, tag, ref string, named bool, envPath string, binds []string) []string {
+	return append([]string{"docker", "run", "-d"}, runOptions(cfg, name, tag, ref, named, envPath, binds)...)
 }
 
 // runOptions are what `docker run -d` and `docker create` take after the command: the options, the
 // image, then the configured command, if any.
-func runOptions(cfg *config.Config, name, tag, ref, envPath string, binds []string) []string {
-	// The alias rides on the network the container starts on: it is how whoever shares that network
-	// reaches the app, under a name that outlives this container.
+func runOptions(cfg *config.Config, name, tag, ref string, named bool, envPath string, binds []string) []string {
+	// The alias is how whoever shares the network reaches the app, under a name that outlives this
+	// container. Docker answers it with this copy at once, so beside another copy it starts without, and
+	// takes the alias once healthy (takeName).
 	n := cfg.Networks()[0]
 	a := []string{"--name", name, "--network", n.Name}
-	for _, alias := range n.Aliases {
-		a = append(a, "--network-alias", alias)
+	if named {
+		for _, alias := range n.Aliases {
+			a = append(a, "--network-alias", alias)
+		}
 	}
 	// The log is capped here rather than by the daemon's defaults (B5): a server boks did not install
 	// rotates nothing, and a chatty app fills its disk.
@@ -1646,8 +1662,11 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 	}
 }
 
-// switchRoutes moves every route of the app to container name with one reload of the proxy, under
-// the server's admission lock — adm when the caller holds it. It reports whether the proxy may now run
+// switchRoutes waits for container name to pass its health checks and moves every route of the app to it
+// with one reload of the proxy, under the server's admission lock — adm when the caller holds it. The
+// check is here, the last thing before the routes and under the lock, so that nothing done to the copy
+// after an earlier one, nor the wait for the lock, comes between it and the visitors: a copy that lost its
+// database while it was taken off its network to be named may have exited since (boks#237). It reports whether the proxy may now run
 // the new routes, which a failed reload does not rule out. A reload re-reads every certificate file,
 // so it is recorded as a load of this app's certificate.
 //
@@ -1657,6 +1676,9 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 func switchRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, o Options, adm *admission) (bool, error) {
 	touched := false
 	err := underAdmission(ctx, r, log, cfg.App, o, adm, func() error {
+		if err := awaitReady(ctx, r, log, cfg, name, o.Poll); err != nil {
+			return err
+		}
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}

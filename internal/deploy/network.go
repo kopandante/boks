@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/kopandante/boks/internal/config"
 	"github.com/kopandante/boks/internal/proxy"
@@ -117,7 +118,7 @@ func inventory(ctx context.Context, r remote.Runner) ([]box, error) {
 // Docker gives one name to as many containers as ask for it and answers it with all of them, so
 // whoever reaches the app by name would land on either at random: a name the new container brings
 // (its own, its alias) must not be one that a container of another owner answers to there. The
-// app's own copies are not in the way — overlap runs two under one alias on purpose. A routed app is
+// app's own copies are not in the way — overlap has two healthy ones under one alias for a moment. A routed app is
 // joined there by the proxy too, with the names it already has. The network itself must be this
 // app's, or one boks has yet to make: another's network under its name would put the app among
 // containers it was never meant to see. An empty name is not checked: a fleet rollback asks before
@@ -276,6 +277,70 @@ func makeNetwork(ctx context.Context, r remote.Runner, log io.Writer, cfg *confi
 	fmt.Fprintf(log, "creating network %s\n", n)
 	_, err := r.Run(ctx, "docker", "network", "create", "--label", "boks.app="+cfg.App, n)
 	return err
+}
+
+// nameTries is how many times a copy whose address changes under it is given the app's name.
+const nameTries = 3
+
+// takeName gives the new copy, healthy beside the old one, the names whoever uses the app reaches it by.
+//
+// Docker changes the aliases of a running container only by taking it off the network and back, and may
+// give it another address then; every connection open to it or from it hangs, for minutes. So the rule
+// (boks#237): only a copy nobody could have reached by name is taken off its network while it runs. That
+// is this one, before its name and its routes. The old copy is never touched: it answers to the name
+// until it stops, as it always did, and finishes what it holds.
+//
+// This copy's own connections, a pool to its database, die with its address too. One that came back under
+// another has then been stopped and started anew, without the name, and is waited for and named again: a
+// copy keeps the name, and gets the routes after it, only with the address its process started on.
+func takeName(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, poll time.Duration) error {
+	n := cfg.Networks()[0]
+	fail := func(err error) error { return fmt.Errorf("giving %s the name of the app: %w", name, err) }
+	for range nameTries {
+		fmt.Fprintf(log, "name %s → %s\n", strings.Join(n.Aliases, ", "), name)
+		state, err := r.Run(ctx, "sh", "-c", nameScript(n, name))
+		switch {
+		case err != nil:
+			return fail(err)
+		case state == stateOff:
+			return fail(fmt.Errorf("it is not running on %s", n.Name))
+		case state != stateMoved:
+			return nil
+		}
+		fmt.Fprintf(log, "%s came back to %s under another address, so it was started anew\n", name, n.Name)
+		if err := awaitReady(ctx, r, log, cfg, name, poll); err != nil {
+			return fail(fmt.Errorf("its address on %s changed, and started anew it does not answer: %w", n.Name, err))
+		}
+	}
+	return fail(fmt.Errorf("its address on %s changed %d times in a row", n.Name, nameTries))
+}
+
+// What nameScript says of a container it did not name: stopped or not on the network, or started anew.
+const stateOff, stateMoved = "off", "moved"
+
+// nameScript puts running container c back on network n with n's aliases: one command on the server, so
+// that a boks gone in the middle does not leave it off its network, or with a process older than its
+// address. Docker gives the lowest free address, which is the same one unless a lower one was freed since,
+// and cannot be asked for it: 26.1 refuses that on a network made without a subnet, as boks's are.
+//
+// By the time the address is seen to have changed, the name led there for a moment. So the copy is
+// stopped first, finishing what came to it, and loses the name only once it holds nothing.
+func nameScript(n config.Network, c string) string {
+	named := []string{"docker", "network", "connect"}
+	for _, alias := range n.Aliases {
+		named = append(named, "--alias", alias)
+	}
+	leave := remote.Shell("docker", "network", "disconnect", n.Name, c)
+	return remote.Unstoppable +
+		"at() { " + remote.Shell("docker", "inspect", "--format",
+		`{{if .State.Running}}{{with index .NetworkSettings.Networks "`+n.Name+`"}}{{.IPAddress}}{{end}}{{end}}`, c) + "; }\n" +
+		"ip=$(at) || exit 1\n" +
+		"[ -n \"$ip\" ] || { echo " + stateOff + "; exit 0; }\n" +
+		leave + " && " + remote.Shell(append(named, n.Name, c)...) + " && now=$(at) || exit 1\n" +
+		"[ \"$now\" = \"$ip\" ] && exit 0\n" +
+		remote.Shell("docker", "stop", c) + " >/dev/null && " + leave + " && " + remote.Shell("docker", "network", "connect", n.Name, c) +
+		" && " + remote.Shell("docker", "start", c) + " >/dev/null || exit 1\n" +
+		"echo " + stateMoved
 }
 
 // joinProxy puts the proxy on the app's network once the new copy runs: the proxy probes it and then

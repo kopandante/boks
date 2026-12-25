@@ -272,7 +272,7 @@ func TestRollbackPutsTheReleaseBackOnItsNetworks(t *testing.T) {
 	if err := Rollback(context.Background(), f, &log, parse(t, onePort), "", fixed); err != nil {
 		t.Fatal(err)
 	}
-	if !f.has("docker run -d --name demo-v1-1700000000 --network boks-demo --network-alias demo --network-alias api ") {
+	if !f.has("docker run -d --name demo-v1-1700000000 --network boks-demo ") || !f.has(rejoinCall("demo-v1-1700000000", "demo", "api")) {
 		t.Errorf("want the recorded networks: %v", f.calls)
 	}
 	if strings.Contains(log.String(), "shared one network") {

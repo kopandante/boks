@@ -185,7 +185,13 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return attachsim.Run(func(a ...string) (string, error) { return f.Run(ctx, a...) }, args)
 	}
 	cmd := strings.Join(args, " ")
-	if isSwapBack(cmd) {
+	if c, names, ok := rejoined(args); ok {
+		// One script on the server, recorded as what it comes to.
+		if cmd = rejoinCall(c, names...); f.stopped[c] {
+			f.calls = append(f.calls, cmd)
+			return "off", nil
+		}
+	} else if isSwapBack(cmd) {
 		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) })
 	}
 	f.calls = append(f.calls, cmd)
@@ -221,6 +227,8 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return "", nil
 	}
 	switch c := args[len(args)-1]; {
+	case strings.HasPrefix(cmd, "docker run -d --name "):
+		delete(f.stopped, args[4])
 	case strings.HasPrefix(cmd, "docker stop "):
 		f.stopped[c] = true
 	case strings.HasPrefix(cmd, "docker start "):
@@ -229,6 +237,29 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return map[bool]string{true: "false", false: "true"}[f.stopped[c]], nil
 	}
 	return "", nil
+}
+
+// rejoined reads nameScript: the container, and the names it is given.
+func rejoined(args []string) (c string, names []string, ok bool) {
+	if len(args) != 3 || !strings.HasPrefix(args[2], remote.Unstoppable+"at() {") {
+		return "", nil, false
+	}
+	for _, line := range strings.Split(args[2], "\n") {
+		if _, rest, found := strings.Cut(line, " && 'docker' 'network' 'connect' "); found {
+			rest, _, _ = strings.Cut(rest, " && ")
+			q := quotedArg.FindAllStringSubmatch(rest, -1)
+			for i := 0; i+1 < len(q) && q[i][1] == "--alias"; i += 2 {
+				names = append(names, q[i+1][1])
+			}
+			return q[len(q)-1][1], names, true
+		}
+	}
+	return "", nil, false
+}
+
+// rejoinCall is how the fake records nameScript.
+func rejoinCall(c string, names ...string) string {
+	return strings.TrimSpace("rejoin " + c + " " + strings.Join(names, " "))
 }
 
 func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable) }
@@ -412,7 +443,7 @@ func TestRunHappyPath(t *testing.T) {
 		fragsRead,
 		// With the server's policy: a host the gate's app would share is refused here too.
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
-		"docker ps -a --filter label=boks.app=demo --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}",
+		"docker ps -a --filter label=boks.app=demo --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}",
 		admitTake("demo"),
 		// Asked again under the admission lock, then the network is made.
 		netOwnerQuery("boks-demo"),
@@ -420,7 +451,7 @@ func TestRunHappyPath(t *testing.T) {
 		"docker network create --label boks.app=demo boks-demo",
 		"sh -c cat '.boks/demo/journal.jsonl' 2>/dev/null || true",
 		"sh -c cat '.boks/demo/current' 2>/dev/null || true",
-		"docker run -d --name demo-v2-1700000000 --network boks-demo --network-alias demo --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
+		"docker run -d --name demo-v2-1700000000 --network boks-demo --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --restart unless-stopped " +
 			"--label boks.app=demo --label boks.version=v2 " +
 			"--label boks.ports=[{\"name\":\"web\",\"port\":3000,\"host\":\"demo.example.com\",\"health_path\":\"/up\",\"health_port\":0}] " +
 			"--label boks.replace=overlap --pids-limit 512 --env-file .boks/demo/demo-v2-1700000000.env -v demo.data:/data ghcr.io/x/y:v2",
@@ -433,8 +464,12 @@ func TestRunHappyPath(t *testing.T) {
 		admitGive("demo"),
 		// The health check, from the proxy, by the name the route will dial.
 		probe + "http://demo-v2-1700000000:3000/up" + probeEnd,
-		// One reload moves every route, under the lock again: the config is every app's.
+		// Healthy, it takes the app's name.
+		rejoinCall("demo-v2-1700000000", "demo"),
+		// One reload moves every route, under the lock again: the config is every app's. The copy is asked
+		// once more right before it, whatever was done to it since.
 		admitTake("demo"),
+		probe + "http://demo-v2-1700000000:3000/up" + probeEnd,
 		fragsRead,
 		// The gate's host rule asked again under the lock, then the policy the config is assembled with.
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
@@ -545,7 +580,7 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		frags + `; do [ -f "$f" ] && cat "$f"; done; true`,
 		// With the server's policy: a host the gate's app would share is refused here too.
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
-		"docker ps -a --filter label=boks.app=bot --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}",
+		"docker ps -a --filter label=boks.app=bot --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}",
 		// A copy an older boks started, without the ports label, may have had routes: the proxy must not
 		// be the kamal-proxy whose routes to it this boks cannot drop.
 		proxyState + " --format {{.State}}\t{{.Label \"boks.proxy\"}}",
@@ -1287,7 +1322,8 @@ func TestAnUnhealthyCopyGetsNoRoute(t *testing.T) {
 }
 
 // Each port is checked where kamal-proxy checked it: its health_port when set, its path or /up, by the
-// name the route will dial; a port that answered is not asked again while another one is waited for.
+// name the route will dial; a port that answered is not asked again while another one is waited for, only
+// once more right before the routes.
 func TestTheHealthCheckOfEveryPortComesFirst(t *testing.T) {
 	f := routedFake(t)
 	const ready = probe + "http://" + newCopy + ":3002/ready"
@@ -1305,11 +1341,11 @@ func TestTheHealthCheckOfEveryPortComesFirst(t *testing.T) {
 	if err := Run(context.Background(), f, io.Discard, cfg, "v2", quick()); err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(strings.Join(f.calls, "\n"), probe+"http://"+newCopy+":3000/up"); n != 4 {
-		t.Errorf("web (3000/up) three times, actions (health_port 3000) once: %d probes %v", n, f.calls)
+	if n := strings.Count(strings.Join(f.calls, "\n"), probe+"http://"+newCopy+":3000/up"); n != 6 {
+		t.Errorf("web (3000/up) three times, actions (health_port 3000) once, and each before the routes: %d probes %v", n, f.calls)
 	}
-	if n := strings.Count(strings.Join(f.calls, "\n"), ready); n != 1 {
-		t.Errorf("admin answered at once and is not asked again: %d probes %v", n, f.calls)
+	if n := strings.Count(strings.Join(f.calls, "\n"), ready); n != 2 {
+		t.Errorf("admin answered at once and is asked again only before the routes: %d probes %v", n, f.calls)
 	}
 	if last, reload := f.lastAt(probe), f.at(reloadVia); reload < last {
 		t.Errorf("the routes move once every port answers: %v", f.calls)
@@ -2233,7 +2269,7 @@ func TestRoutelessDeploysAStockImageWithAHealthcheckBlock(t *testing.T) {
 	}
 	// The fake joins arguments with spaces, so the command's boundaries are checked on the arguments:
 	// docker must get the whole command as the one value of --health-cmd.
-	opts := runOptions(cfg, "bot-v2", "v2", "bot:v2", "", nil)
+	opts := runOptions(cfg, "bot-v2", "v2", "bot:v2", true, "", nil)
 	if i := slices.Index(opts, "--health-cmd"); i < 0 || i+1 >= len(opts) || opts[i+1] != "pg_isready -U postgres" {
 		t.Errorf("the health command must be one argument: %q", opts)
 	}
@@ -2329,7 +2365,7 @@ func TestDeployRunsTheConfiguredCommandAndStopSignal(t *testing.T) {
 	// The fake joins arguments with spaces, so the command's boundaries are checked on the arguments:
 	// each element is one argument, a phrase and an empty one included.
 	cfg = parse(t, noPorts+"command: [sh, -c, 'exec redis-server --requirepass \"$P\"', \"\"]\n")
-	opts := runOptions(cfg, "bot-v2", "v2", "bot:v2", "", nil)
+	opts := runOptions(cfg, "bot-v2", "v2", "bot:v2", true, "", nil)
 	if want := []string{"bot:v2", "sh", "-c", `exec redis-server --requirepass "$P"`, ""}; len(opts) < len(want) || !slices.Equal(opts[len(opts)-len(want):], want) {
 		t.Errorf("each element of the command must be one argument after the image: %q", opts)
 	}
