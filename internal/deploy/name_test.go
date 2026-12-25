@@ -62,8 +62,8 @@ func TestStopFirstNamesTheCopyAtItsStartAndKeepsItOnItsNetwork(t *testing.T) {
 	}
 }
 
-// A copy that comes back to its network under another address is asked there before it gets the name and
-// the routes.
+// A copy that comes back to its network under another address, and was restarted there, passes its health
+// check again before it gets the name and the routes.
 func TestACopyWhoseAddressChangedIsCheckedAgain(t *testing.T) {
 	f, take := routedFake(t), rejoinCall(newCopy, "demo")
 	f.out[take] = "moved"
@@ -88,10 +88,10 @@ func TestACopyWhoseAddressChangedIsCheckedAgain(t *testing.T) {
 	}
 }
 
-// One that listens only on the address it started with answers nowhere after the change, and one whose
-// address goes on changing is never where it was checked: neither gets the routes, and the old copy stays.
+// One that does not come up after the restart, and one whose address goes on changing: neither gets the
+// routes, and the old copy stays.
 func TestACopyLostWithItsAddressIsRemoved(t *testing.T) {
-	for name, answers := range map[string]bool{"listens on the old address": false, "goes on changing": true} {
+	for name, answers := range map[string]bool{"does not come up again": false, "goes on changing": true} {
 		f, take := routedFake(t), rejoinCall(newCopy, "demo")
 		f.out[take] = "moved"
 		f.onRun = func(cmd string) {
@@ -168,16 +168,17 @@ func TestACopyThatCannotTakeTheNameIsRemoved(t *testing.T) {
 }
 
 // rejoin's script against a docker that keeps one container's address in a file and gives it next.
-func TestRejoinLeavesNoNameOnAnAddressThatChanged(t *testing.T) {
+func TestRejoinNeverLeavesAnOldProcessOnANewAddress(t *testing.T) {
 	const docker = `#!/bin/sh
 echo "$*" >> calls
 case "$1 $2" in
 "inspect --format") cat ip ;;
 "network disconnect") : > ip ;;
+"restart c") cp ip process ;;
 "network connect") [ -s next ] || { echo "no space" >&2; exit 1; }; cat next > ip ;;
 esac
 `
-	const off, named, bare = "network disconnect boks-demo c", "network connect --alias demo boks-demo c", "network connect boks-demo c"
+	const off, named, bare, restart = "network disconnect boks-demo c", "network connect --alias demo boks-demo c", "network connect boks-demo c", "restart c"
 	demo := []string{"demo"}
 	for _, c := range []struct {
 		name, ip, next string
@@ -187,7 +188,7 @@ esac
 		calls          []string
 	}{
 		{name: "the same address", ip: "10.0.0.5", next: "10.0.0.5", aliases: demo, calls: []string{off, named}},
-		{name: "a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", aliases: demo, out: "moved", calls: []string{off, named, off, bare}},
+		{name: "a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", aliases: demo, out: "moved", calls: []string{off, named, off, bare, restart}},
 		{name: "the name dropped", ip: "10.0.0.5", next: "10.0.0.5", calls: []string{off, bare}},
 		{name: "the name dropped, a lower one was freed", ip: "10.0.0.5", next: "10.0.0.3", out: "moved", calls: []string{off, bare}},
 		{name: "not running", aliases: demo, out: "off"},
@@ -195,7 +196,7 @@ esac
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := t.TempDir()
-			for f, body := range map[string]string{"docker": docker, "ip": c.ip, "next": c.next, "calls": ""} {
+			for f, body := range map[string]string{"docker": docker, "ip": c.ip, "process": c.ip, "next": c.next, "calls": ""} {
 				if err := os.WriteFile(filepath.Join(dir, f), []byte(body), 0o755); err != nil {
 					t.Fatal(err)
 				}
@@ -206,10 +207,16 @@ esac
 			if strings.TrimSpace(string(out)) != c.out || (err != nil) != c.fails {
 				t.Errorf("printed %q, err %v", out, err)
 			}
+			// With aliases to come, the process started on the address the container has now.
+			ip, _ := os.ReadFile(filepath.Join(dir, "ip"))
+			process, _ := os.ReadFile(filepath.Join(dir, "process"))
+			if !c.fails && len(c.aliases) > 0 && string(ip) != string(process) {
+				t.Errorf("the process started on %q and the container is on %q", process, ip)
+			}
 			b, _ := os.ReadFile(filepath.Join(dir, "calls"))
 			var calls []string
 			for _, l := range strings.Split(string(b), "\n") {
-				if strings.HasPrefix(l, "network ") {
+				if strings.HasPrefix(l, "network ") || strings.HasPrefix(l, "restart ") {
 					calls = append(calls, l)
 				}
 			}
