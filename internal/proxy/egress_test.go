@@ -226,7 +226,7 @@ func TestBootCreatesTheProxyInTheAppliedShape(t *testing.T) {
 		s.out["sh -c if [ -f '.boks/_server/policy.json' ]"] = "present\n" + string(pol)
 		s.out["docker inspect -f {{range"] = "443/tcp 80/tcp |"
 		s.out["docker network inspect"] = "{}"
-		if err := Boot(context.Background(), s, io.Discard, oldImage); err != nil {
+		if err := Boot(context.Background(), s, io.Discard, oldImage, true); err != nil {
 			t.Fatalf("%q: %v", state, err)
 		}
 		create := s.at("docker create --name " + Container)

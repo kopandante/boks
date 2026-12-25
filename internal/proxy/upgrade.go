@@ -163,10 +163,15 @@ func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, ima
 	if err := startNew(ctx, r, log, image, abs, fs, s); err != nil {
 		return putBack(ctx, r, current, fmt.Errorf("the new proxy failed: %w", err))
 	}
+	dropAside(ctx, r, log)
+	return nil
+}
+
+// dropAside removes the old proxy once the new one has taken its place.
+func dropAside(ctx context.Context, r remote.Runner, log io.Writer) {
 	if _, err := r.Run(ctx, "docker", "rm", "-v", asideName); err != nil {
 		fmt.Fprintf(log, "warning: the old proxy %s could not be removed: %v\n", asideName, err)
 	}
-	return nil
 }
 
 // startNew creates the proxy from image in shape s, on the networks its routes dial, and waits for it
@@ -270,4 +275,14 @@ func Older(image, current string) bool {
 	b, g, ok := imageLevel(image)
 	cb, cg, cok := imageLevel(current)
 	return ok && cok && (b < cb || g < cg)
+}
+
+// imageFor is the image a proxy made from current is made again from when nobody asked for an upgrade:
+// the config's only where `boks proxy upgrade` would take it without --force — named in the config, not
+// the one built into boks, and no older — and otherwise its own, as Reshape makes it.
+func imageFor(image string, named bool, current string) string {
+	if named && !Older(image, current) {
+		return image
+	}
+	return current
 }

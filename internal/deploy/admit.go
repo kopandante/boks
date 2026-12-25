@@ -49,13 +49,13 @@ const proxyHolder = "_proxy"
 // under the server's admission lock: the proxy and its networks are shared by every app on the
 // server, and the deploys that join or leave them take the same lock. then, when given, runs under the
 // same lock once the proxy is up — a certificate reload, which must not race a deploy's reload.
-func BootProxy(ctx context.Context, r remote.Runner, log io.Writer, image string, then func() error) error {
+func BootProxy(ctx context.Context, r remote.Runner, log io.Writer, image string, named bool, then func() error) error {
 	adm, err := admit(ctx, r, log, proxyHolder, Options{Now: time.Now})
 	if err != nil {
 		return err
 	}
 	defer adm.release(ctx)
-	if err := proxy.Boot(ctx, r, log, image); err != nil || then == nil {
+	if err := proxy.Boot(ctx, r, log, image, named); err != nil || then == nil {
 		return err
 	}
 	return then()
@@ -92,13 +92,13 @@ func UpgradeProxy(ctx context.Context, r remote.Runner, log io.Writer, image str
 
 const upgradeAction = "proxy upgrade"
 
-func bootProxy(ctx context.Context, r remote.Runner, log io.Writer, holder, image string, o Options) error {
+func bootProxy(ctx context.Context, r remote.Runner, log io.Writer, holder, image string, named bool, o Options) error {
 	adm, err := admit(ctx, r, log, holder, o)
 	if err != nil {
 		return err
 	}
 	defer adm.release(ctx)
-	return proxy.Boot(ctx, r, log, image)
+	return proxy.Boot(ctx, r, log, image, named)
 }
 
 // admit takes the server's admission lock, waiting for another deploy to finish with it. The token

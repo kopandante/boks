@@ -331,7 +331,7 @@ func TestUpgradeSaysWhenThePutBackFails(t *testing.T) {
 func TestBootNamesAnotherImage(t *testing.T) {
 	s := newSwap(oldImage)
 	var log strings.Builder
-	if err := Boot(context.Background(), s, &log, newImage); err != nil {
+	if err := Boot(context.Background(), s, &log, newImage, true); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(log.String(), "and the config names "+newImage+"; `boks proxy upgrade` replaces it once proxy_image names it") {
@@ -342,14 +342,14 @@ func TestBootNamesAnotherImage(t *testing.T) {
 	}
 	s = newSwap(newImage)
 	log.Reset()
-	if err := Boot(context.Background(), s, &log, newImage); err != nil || strings.Contains(log.String(), "warning") {
+	if err := Boot(context.Background(), s, &log, newImage, true); err != nil || strings.Contains(log.String(), "warning") {
 		t.Errorf("the image the config names: want no warning, got %v %s", err, log.String())
 	}
 	// An older image the config names: the warning says so and that upgrade will not take it (boks#145).
 	const running, older = "boks-caddy:2.11.7-ban10-gate9-go1.27.3", "boks-caddy:2.11.7-ban9-gate4-go1.27.3"
 	s = newSwap(running)
 	log.Reset()
-	if err := Boot(context.Background(), s, &log, older); err != nil ||
+	if err := Boot(context.Background(), s, &log, older, true); err != nil ||
 		!strings.Contains(log.String(), "the config names the older "+older+"; `boks proxy upgrade` refuses") {
 		t.Errorf("an older image: want it named older, got %v %s", err, log.String())
 	}

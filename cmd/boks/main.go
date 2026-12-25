@@ -652,7 +652,7 @@ func certCmd(ctx context.Context, cfg *config.Config, args []string, out io.Writ
 		return err
 	}
 	return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error {
-		return deploy.BootProxy(ctx, r, out, cfg.ProxyImage, func() error {
+		return deploy.BootProxy(ctx, r, out, cfg.ProxyImage, cfg.ProxyImageNamed, func() error {
 			if err := cert.Install(ctx, r, out, cfg); err != nil {
 				return err
 			}
@@ -703,7 +703,7 @@ func proxyCmd(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 	switch args[0] {
 	case "boot":
 		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error {
-			return deploy.BootProxy(ctx, r, out, cfg.ProxyImage, nil)
+			return deploy.BootProxy(ctx, r, out, cfg.ProxyImage, cfg.ProxyImageNamed, nil)
 		})
 	case "list":
 		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error {
