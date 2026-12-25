@@ -100,7 +100,8 @@ Certificates are issued where boks runs, not on the servers: DNS tokens are ofte
 IP. Export the provider's credentials (e.g. CLOUDFLARE_DNS_API_TOKEN) before cert issue/renew.
 
 An image on a private registry (a registry block in boks.yml) is pulled with the token from the
-environment boks runs in, under the name registry.token_env; deploy and rollback refuse without it.
+environment boks runs in, under the name registry.token_env; deploy refuses without it, rollback only when the image
+is not on the server.
 The server is logged in for the pull only and logged out after it.
 
 Interrupted (Ctrl-C, SIGTERM, SIGHUP), boks lets the command under way on the server finish, undoes what

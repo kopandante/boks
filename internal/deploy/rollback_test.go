@@ -3,8 +3,15 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +21,7 @@ import (
 	"time"
 
 	"github.com/kopandante/boks/internal/config"
+	"github.com/kopandante/boks/internal/proxy"
 	"github.com/kopandante/boks/internal/release"
 )
 
@@ -357,7 +365,7 @@ func TestCheckRollbackAsksForTheMigration(t *testing.T) {
 		t.Errorf("no routes either side: kamal-proxy is not in the way, got %v", err)
 	}
 	f.out["cat .boks/bot/releases/bot-v1-1.json"] = strings.Replace(f.out["cat .boks/bot/releases/bot-v1-1.json"],
-		`"ports":[]`, `"ports":[{"name":"web","port":80,"host":"bot.example.com"}]`, 1)
+		`"ports":[]`, `"tls":true,"ports":[{"name":"web","port":80,"host":"bot.example.com"}]`, 1)
 	if _, err := CheckRollback(context.Background(), f, parse(t, noPorts), ""); err == nil || !strings.Contains(err.Error(), "boks proxy migrate") {
 		t.Errorf("want the migration asked for, got %v", err)
 	}
@@ -739,5 +747,161 @@ func TestRollbackRefusesADamagedStopTimeout(t *testing.T) {
 		if g.callAt("docker stop") >= 0 || g.callAt("docker run") >= 0 {
 			t.Errorf("stop_timeout %s: nothing may change before the refusal: %v", v, g.calls)
 		}
+	}
+}
+
+// routedReleases is a server where demo-v2-2 serves and demo-v1-1, the release before it, was recorded
+// with the given fields after its port.
+func routedReleases(t *testing.T, host, fields string) *fake {
+	f := routedFake(t)
+	f.out["sh -c ls -1"] = "demo-v1-1.json\ndemo-v2-2.json\n"
+	f.out["sh -c cat '.boks/demo/current'"] = "demo-v2-2\n"
+	f.out["cat .boks/demo/releases/demo-v2-2.json"] = `{"id":"demo-v2-2","previous":"demo-v1-1"}`
+	f.out["cat .boks/demo/releases/demo-v1-1.json"] = `{"version":12,"id":"demo-v1-1","app":"demo","image":"ghcr.io/x/y","tag":"v1",
+		"digest":"sha256:old","ports":[{"name":"web","port":3000,"host":"` + host + `"}],"networks":[{"name":"boks-demo","aliases":["demo"]}]` + fields + `}`
+	return f
+}
+
+// certPEM is a self-signed certificate for names that ends at notAfter.
+func certPEM(t *testing.T, notAfter time.Time, names ...string) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: notAfter.Add(-time.Hour), NotAfter: notAfter, DNSNames: names}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+// Today's `tls: true` decides, with today's certificate. A config that has lost `ports` or `tls` does not
+// bring a release that ran with TLS back over plain HTTP and call it done (boks#223): its hosts go to
+// automatic HTTPS, a wildcard to the release's own certificate, and one that cannot serve it is a refusal.
+func TestRollbackServesTheRoutesOfTheRelease(t *testing.T) {
+	const (
+		app    = "app: demo\nimage: ghcr.io/x/y\nservers: [lab]\n"
+		ports  = "ports: [{name: web, port: 3000, host: demo.example.com}]\n"
+		tls    = "tls: true\n"
+		exact  = "demo.example.com"
+		wild   = "*.example.com"
+		own    = `,"tls":true,"cert_domains":["*.example.com"]`
+		listed = `,"tls":true,"cert_domains":["a.example.com","demo.example.com"]` // the file is named by the first
+		second = `,"tls":true,"cert_domains":["example.com","*.example.com"]`
+		file   = "/certs/boks/_.example.com.crt"
+		apex   = "/certs/boks/example.com.crt"
+	)
+	narrowed := app + ports + tls + "cert: {domains: [a.example.com], dns: cloudflare, email: a@example.com}\n"
+	covering := app + ports + tls + "cert: {domains: [demo.example.com], dns: cloudflare, email: a@example.com}\n"
+	later, past := time.Now().Add(24*time.Hour), time.Now().Add(-time.Hour)
+	valid, expired := certPEM(t, later, "example.com", wild), certPEM(t, past, "example.com", wild)
+	for _, c := range []struct {
+		name, config, host, fields string
+		held                       string // the release's certificate on the server; "" is no file, or no key
+		down                       bool   // the proxy is stopped
+		tls                        bool
+		certFile                   string // the certificate the host is routed at; "" is automatic HTTPS
+		refused                    string
+	}{
+		// Today's tls: true is what main does: the release's certificate is not looked for.
+		{name: "tls today, own cert expired", config: app + ports + tls, host: exact, fields: own, held: expired, tls: true},
+		{name: "tls today, own cert gone", config: app + ports + tls, host: exact, fields: own, tls: true},
+		{name: "tls today, own cert expired, proxy down", config: app + ports + tls, host: exact, fields: own, held: expired, down: true, tls: true},
+		{name: "tls today, cert narrowed", config: narrowed, host: exact, fields: listed, held: certPEM(t, later, "a.example.com"), tls: true},
+		{name: "tls today, own cert valid", config: app + ports + tls, host: exact, fields: own, held: valid, tls: true},
+		{name: "tls and cert today", config: covering, host: exact, fields: own, tls: true, certFile: "/certs/boks/demo.example.com.crt"},
+		{name: "tls today, ran without", config: app + ports + tls, host: exact, fields: `,"tls":false`, tls: true},
+		{name: "tls today, not recorded", config: app + ports + tls, host: exact, tls: true},
+		// Lost today: a host automatic HTTPS can serve goes there.
+		{name: "ports removed", config: app, host: exact, fields: `,"tls":true`, tls: true},
+		{name: "tls removed", config: app + ports, host: exact, fields: `,"tls":true`, tls: true},
+		{name: "ports removed, own cert expired", config: app, host: exact, fields: own, held: expired, tls: true},
+		{name: "ports removed, own cert gone, proxy down", config: app, host: exact, fields: own, down: true, tls: true},
+		// And a wildcard needs the release's own certificate, fit to serve it.
+		{name: "wildcard", config: app, host: wild, fields: own, held: valid, tls: true, certFile: file},
+		{name: "wildcard, proxy down", config: app, host: wild, fields: own, held: valid, down: true, tls: true, certFile: file},
+		{name: "wildcard, not the first domain", config: app, host: wild, fields: second, held: valid, tls: true, certFile: apex},
+		{name: "wildcard, cert gone", config: app, host: wild, fields: own, refused: "cannot be used"},
+		{name: "wildcard, cert expired", config: app, host: wild, fields: own, held: expired, refused: "expired on"},
+		{name: "wildcard, cert expired, proxy down", config: app, host: wild, fields: own, held: expired, down: true, refused: "expired on"},
+		{name: "wildcard, cert narrowed", config: app, host: wild, fields: second, held: certPEM(t, later, "example.com"), refused: "not for *.example.com"},
+		{name: "wildcard, none recorded", config: app, host: wild, fields: `,"tls":true`, refused: "needs a cert: block"},
+		// No TLS then and none now.
+		{name: "ran without tls", config: app, host: exact, fields: `,"tls":false`},
+		{name: "ran without tls, cert recorded", config: app, host: wild, fields: `,"tls":false,"cert_domains":["*.example.com"]`},
+		{name: "not recorded, none today", config: app + ports, host: exact, refused: "does not say whether"},
+		{name: "not recorded, no ports today", config: app, host: exact, refused: "does not say whether"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := routedReleases(t, c.host, c.fields)
+			const cp = "sh -c crt=$(docker cp"
+			if c.held == "" {
+				f.fail[cp] = errors.New("Could not find the file in container boks-proxy")
+			} else {
+				f.out[cp] = c.held
+				for _, p := range []string{file, apex} {
+					f.out["docker exec boks-proxy cat "+p] = c.held
+				}
+			}
+			f.out["docker exec boks-proxy cat /certs/boks/demo.example.com.crt"] = certPEM(t, later, exact)
+			if c.down {
+				f.out[proxyState] = "exited\tcaddy"
+				f.onRun = func(cmd string) {
+					if cmd == "docker start boks-proxy" {
+						f.out[proxyState] = "running\tcaddy"
+					}
+				}
+			}
+			cfg := parse(t, c.config)
+			_, checked := CheckRollback(context.Background(), f, cfg, "")
+			var log strings.Builder
+			err := Rollback(context.Background(), f, &log, cfg, "", quick())
+			if c.refused != "" {
+				for _, err := range []error{checked, err} {
+					if err == nil || !strings.Contains(err.Error(), c.refused) {
+						t.Errorf("want a refusal with %q, got %v", c.refused, err)
+					}
+				}
+				if f.has("docker run") || f.has("docker start") || f.has("docker stop") || f.has("docker pull") || f.has("docker network create") || len(f.uploads) > 0 || len(f.appends) > 0 {
+					t.Errorf("a refusal must leave the server as it was: %v", f.calls)
+				}
+				return
+			}
+			if checked != nil || err != nil {
+				t.Fatalf("want the rollback done: %v, %v", checked, err)
+			}
+			// The first line is the fragment's format.
+			_, body, _ := strings.Cut(f.fragmentWrite("demo"), "\n")
+			var got proxy.Fragment
+			if err := json.Unmarshal([]byte(body), &got); err != nil || len(got.Routes) != 1 {
+				t.Fatalf("want one route written: %v %q", err, f.fragmentWrite("demo"))
+			}
+			rt, certFile := got.Routes[0], ""
+			if rt.Cert != nil {
+				certFile = rt.Cert.Certificate
+			}
+			if rt.Host != c.host || rt.TLS != c.tls || rt.TLS && certFile != c.certFile {
+				t.Errorf("want %s tls=%v cert=%q, got %+v cert=%q", c.host, c.tls, c.certFile, rt, certFile)
+			}
+			// Automatic HTTPS: Caddy listens on 443, and on 80 for HTTP-01, with the host left to ACME.
+			next := f.uploads[".boks/_proxy/caddy.next.json"]
+			if c.tls && (!strings.Contains(next, `":443"`) || !strings.Contains(next, `":80"`) || strings.Contains(next, "skip_certificates") != (c.certFile != "")) {
+				t.Errorf("want the host on 443, out of ACME only with a certificate file: %s", next)
+			}
+			// A certificate of the release is asked for only when it is the one served.
+			if used := c.certFile == file || c.certFile == apex; f.has(cp) != used || strings.Contains(log.String(), "nothing renews it") != used {
+				t.Errorf("the release's certificate used: want %v: %s\n%v", used, log.String(), f.calls)
+			}
+		})
+	}
+}
+
+// An exact host beside a wildcard keeps automatic HTTPS unless the wildcard's certificate serves it.
+func TestWildcardCertLeavesOtherHostsToAutomaticHTTPS(t *testing.T) {
+	s := &release.Snapshot{CertDomains: []string{"*.a.com", "b.com"}, Ports: []config.Port{{Host: "*.a.com"}, {Host: "b.com"}}}
+	if c := wildcardCert(s); !c.Covers("*.a.com") || c.Covers("b.com") || c.Slug() != "_.a.com" {
+		t.Errorf("want the wildcard alone: %+v", c)
 	}
 }

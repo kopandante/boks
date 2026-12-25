@@ -909,7 +909,7 @@ func record(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 	}
 	snapshot := release.Snapshot{
 		ID: name, App: cfg.App, Image: cfg.Image, Tag: tag, Digest: digest,
-		Ports: cfg.Ports, Volumes: cfg.Volumes, TLS: cfg.TLS, Networks: cfg.Networks(), Uses: cfg.Uses,
+		Ports: cfg.Ports, Volumes: cfg.Volumes, TLS: &cfg.TLS, Networks: cfg.Networks(), Uses: cfg.Uses,
 		EnvPath: envFile(cfg.App, name, env), Memory: cfg.Memory, MemoryReservation: cfg.MemoryReservation, CPUs: cfg.CPUs, PidsLimit: cfg.PidsLimit, Replace: cfg.ReplaceMode(),
 		Healthcheck: cfg.Healthcheck, Files: files, Command: cfg.Command, StopSignal: cfg.StopSignal, StopTimeout: cfg.StopTimeout,
 		Previous: op.from, CreatedAt: now,

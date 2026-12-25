@@ -308,16 +308,37 @@ func Read(ctx context.Context, r remote.Runner, cfg *config.Config) (*Status, er
 	if err != nil {
 		return nil, err
 	}
-	block, _ := pem.Decode(content)
-	if block == nil {
-		return nil, fmt.Errorf("%s: not a PEM certificate", crtRemote)
-	}
-	parsed, err := x509.ParseCertificate(block.Bytes)
+	parsed, err := parse(content, crtRemote)
 	if err != nil {
 		return nil, err
 	}
 	settled := markMatches(ctx, r, fingerprint(content), reloadedPath(cfg.Cert))
 	return &Status{Cert: parsed, Pending: !settled}, nil
+}
+
+func parse(content []byte, path string) (*x509.Certificate, error) {
+	block, _ := pem.Decode(content)
+	if block == nil {
+		return nil, fmt.Errorf("%s: not a PEM certificate", path)
+	}
+	return x509.ParseCertificate(block.Bytes)
+}
+
+// Stored is the certificate of c on the server, once its private key is known to be there too. It is
+// read with `docker cp`, which a stopped proxy answers as well as a running one, so that it can be judged
+// before anything is started. The key is looked at on the server and does not leave it.
+func Stored(ctx context.Context, r remote.Runner, c *config.Cert) (*x509.Certificate, error) {
+	crt, key := ServerPaths(c)
+	from := func(path string) string {
+		return "docker cp " + remote.Quote(proxy.Container+":"+path) + " - | tar -xOf -"
+	}
+	out, err := r.Run(ctx, "sh", "-c", "crt=$("+from(crt)+") || exit 1\n"+
+		from(key)+" | grep 'PRIVATE KEY' >/dev/null || { echo "+remote.Quote("no private key at "+key)+" >&2; exit 1; }\n"+
+		"echo \"$crt\"")
+	if err != nil {
+		return nil, err
+	}
+	return parse([]byte(out), crt)
 }
 
 func fingerprint(pemBytes []byte) string {
