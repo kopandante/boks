@@ -7,7 +7,6 @@ import (
 	"github.com/kopandante/boks/internal/proxy/attachsim"
 	"io"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -233,44 +232,37 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 
 func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable) }
 
-var (
-	quotedArg  = regexp.MustCompile(`'([^']*)'`)
-	dockerCall = regexp.MustCompile(`'docker'( '[^']*')+`)
-)
-
-// swappedBack runs bringBackScript as a shell would, each docker command of it through run, with the app's
-// lock free to take.
+// swappedBack is bringBackRule on a server where nothing fails for longer than a moment and the lock is
+// free: its docker commands go through run. The rule itself is run by a shell in bringback_test.go.
 func swappedBack(script string, run func(...string) (string, error)) (string, error) {
+	set := func(name string) string {
+		_, v, _ := strings.Cut(script, "\n"+name+"='")
+		v, _, _ = strings.Cut(v, "'\n")
+		return v
+	}
 	var said, back []string
-	for _, call := range dockerCall.FindAllString(script, -1) {
-		if c, ok := strings.CutPrefix(call, "'docker' 'start' "); ok {
-			back = append(back, strings.Trim(c, "'"))
+	ask := func(args ...string) string {
+		out, err := run(args...)
+		if err != nil {
+			said = append(said, err.Error())
+		}
+		return out
+	}
+	_, line, _ := strings.Cut(script, "\nset --")
+	line, _, _ = strings.Cut(line, "\n")
+	for _, c := range strings.Fields(line) {
+		back = append(back, strings.Trim(c, "'"))
+	}
+	if name := set("new"); name != "" {
+		ask("docker", "stop", name)
+		ask("docker", "rm", "-f", "-v", name)
+		out, err := run("docker", "ps", "-a", "--filter", set("exact"), "--format", "{{.Names}}")
+		if err != nil || slices.ContainsFunc(strings.Split(out, "\n"), func(l string) bool { l, _, _ = strings.Cut(l, "\t"); return l == name }) {
+			return "", errors.New("sh: exit status 1: " + strings.Join(said, "\n"))
 		}
 	}
-	for _, line := range strings.Split(strings.TrimPrefix(script, remote.Unstoppable), "\n") {
-		for _, call := range dockerCall.FindAllString(line, -1) {
-			var args []string
-			for _, m := range quotedArg.FindAllStringSubmatch(call, -1) {
-				args = append(args, m[1])
-			}
-			out, err := run(args...)
-			if err != nil {
-				said = append(said, err.Error())
-			}
-			switch {
-			case strings.HasPrefix(line, "left=") && (err != nil || slices.ContainsFunc(strings.Split(out, "\n"), func(l string) bool {
-				l, _, _ = strings.Cut(l, "\t")
-				return strings.HasSuffix(line, " grep -qxF '"+l+"' || { printf '%s\\n' \"$said\" \"$left\" >&2; exit 1; }")
-			})), strings.HasPrefix(line, "up=") && err != nil:
-				return "", errors.New("sh: exit status 1: " + strings.Join(said, "\n"))
-			case strings.HasPrefix(line, "up="):
-				for _, c := range strings.Fields(out) {
-					if !slices.Contains(back, c) {
-						return strings.Join(append(said, otherRuns+c), "\n"), nil
-					}
-				}
-			}
-		}
+	for _, c := range back {
+		ask("docker", "start", c)
 	}
 	return strings.Join(said, "\n"), nil
 }

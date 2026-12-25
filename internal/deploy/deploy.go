@@ -475,7 +475,7 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 		}
 	}
 	if err != nil {
-		err = errors.Join(err, bringBack(cleanup, r, log, cfg.App, "", stopped, adm.token))
+		err = errors.Join(err, bringBack(cleanup, r, log, cfg.App, "", stopped, live, adm.token))
 		finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
 		return err
 	}
@@ -511,7 +511,7 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	// running. The old copy comes back only once the new one is verifiably gone; otherwise both would
 	// run at once. The entry closes only after the cleanup, so a run cut during it stays visibly
 	// unfinished.
-	gone, down := swapBack(cleanup, r, log, cfg.App, name, stopped, adm.token)
+	gone, down := swapBack(cleanup, r, log, cfg.App, name, stopped, live, adm.token)
 	if !gone {
 		finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
 		return fmt.Errorf("%w\n%s could not be confirmed removed (%w), so %v were left stopped rather than risk two copies running at once: remove it, then `docker start` them",
@@ -572,16 +572,16 @@ func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name stri
 // swapBack removes the new copy of a stop-first run that failed and starts the stopped ones again, and
 // reports whether the new one is verifiably gone, and why it is not or which of the others are not back.
 // A name another app holds is as in discard. token is this run's admission lock.
-func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string, token string) (gone bool, why error) {
+func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped, live []string, token string) (gone bool, why error) {
 	owner, there, err := nameOwner(ctx, r, name)
 	if err != nil {
 		return false, err
 	}
 	if there && owner != app {
 		fmt.Fprintf(log, "%s belongs to %q, not to this deploy, and is left alone\n", name, owner)
-		return true, bringBack(ctx, r, log, app, "", stopped, token)
+		return true, bringBack(ctx, r, log, app, "", stopped, live, token)
 	}
-	if err = bringBack(ctx, r, log, app, name, stopped, token); err != nil {
+	if err = bringBack(ctx, r, log, app, name, stopped, live, token); err != nil {
 		if _, there, asked := nameOwner(ctx, r, name); asked != nil || there {
 			return false, err
 		}
@@ -591,8 +591,9 @@ func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name str
 
 // bringBack starts again the copies a stop-first run stopped, once it has removed the run's own copy, if
 // name gives one, and says which of them are not running afterwards: a `docker start` that returned is
-// not a copy that is back. It is the only way boks starts an earlier copy, by the rule of bringBackScript.
-func bringBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped []string, token string) (err error) {
+// not a copy that is back. live are the copies that ran before this run, stopped by it or not. It is the only
+// way boks starts an earlier copy, by the rule of bringBackRule.
+func bringBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped, live []string, token string) (err error) {
 	if name != "" {
 		fmt.Fprintf(log, "remove %s\n", name)
 	} else if len(stopped) == 0 {
@@ -601,7 +602,7 @@ func bringBack(ctx context.Context, r remote.Runner, log io.Writer, app, name st
 	if len(stopped) > 0 {
 		fmt.Fprintf(log, "restart %s\n", strings.Join(stopped, ", "))
 	}
-	script := bringBackScript(app, name, stopped, token)
+	script := bringBackScript(app, name, stopped, live, token)
 	// A failed call may be a lost connection, with the script going on: run again, it waits for the same
 	// stop and ends in the same place.
 	for range 2 {
@@ -610,70 +611,110 @@ func bringBack(ctx context.Context, r remote.Runner, log io.Writer, app, name st
 			fmt.Fprintf(log, "warning: %s\n", strings.ReplaceAll(out, "\n", "; "))
 		}
 		if err == nil {
-			if _, other, ok := strings.Cut(out, otherRuns); ok {
-				return fmt.Errorf("%s runs instead, started by another run, so %v were left stopped", other, stopped)
+			if _, other, ok := strings.Cut(out, otherServes); ok {
+				return fmt.Errorf("%s, deployed by another run, serves the app now, so %v were left stopped", other, stopped)
 			}
 			return notRunning(ctx, r, stopped)
 		}
-		if strings.Contains(err.Error(), lockBusy) {
-			break
-		}
 	}
 	fmt.Fprintf(log, "warning: %v\n", err)
+	if len(stopped) > 0 {
+		err = fmt.Errorf("%w\n%v may be stopped: look at `docker ps -a --filter label=boks.app=%s`, then `docker start %s`", err, stopped, app, strings.Join(stopped, " "))
+	}
 	return err
 }
 
-// otherRuns and lockBusy are what bringBackScript says when it starts nothing.
-const (
-	otherRuns = "boks: another copy runs: "
-	lockBusy  = "boks: the app's lock was not given back"
-)
+// otherServes is what bringBackRule says when it leaves the old copies stopped.
+const otherServes = "boks: serving already: "
 
 // bringBackWait is how long an earlier copy waits, stopped, for the app's lock: longer than a deploy
 // holds it, whose pull may be tried again for minutes and whose copy may be waited for for more.
 var bringBackWait = 30 * time.Minute
 
-// bringBackScript is bringBack's command, one on the server: the new copy and the old ones cannot overlap,
-// so between them the app has none, and a boks gone in the middle must not leave it so (boks#222).
-//
-// It can outlive its boks by a whole stop_timeout, and the app may be unlocked and deployed again
-// meanwhile. So an earlier copy is started only by who holds the app, and only if no other copy of it
-// runs (boks#235). Who holds it: this run, while its admission lock is there, or the script itself, which
-// waits for the app's lock and takes it for the start. A lock that is held says nothing of a copy to
-// come: the run holding it may fail with nothing started, and nobody else knows of the stopped ones.
-//
-// What docker says of a failure is its output, or its error when the new copy is still there. What needs
-// a person goes to the server's log too, since boks may be gone.
-func bringBackScript(app, name string, stopped []string, token string) string {
-	script := remote.Unstoppable
-	if name != "" {
-		script += "said=$({ " + remote.Shell("docker", "stop", name) + "; " + remote.Shell("docker", "rm", "-f", "-v", name) + "; } 2>&1 >/dev/null)\n" +
-			"left=$(" + remote.Shell("docker", "ps", "-a", "--filter", "name=^"+regexp.QuoteMeta(name)+"$", "--format", "{{.Names}}") + " 2>&1) && ! printf '%s\\n' \"$left\" | grep -qxF " + remote.Quote(name) + " || " +
-			"{ printf '%s\\n' \"$said\" \"$left\" >&2; exit 1; }\n" +
-			"[ -z \"$said\" ] || echo \"$said\"\n"
+// bringBackScript is bringBack's command: what it is about, then bringBackRule.
+func bringBackScript(app, name string, stopped, live []string, token string) string {
+	var set strings.Builder
+	for _, v := range [][2]string{
+		{"app", app}, {"new", name}, {"exact", "name=^" + regexp.QuoteMeta(name) + "$"},
+		{"known", " " + strings.Join(append(slices.Clone(live), stopped...), " ") + " "},
+		{"admit", admitLock}, {"token", token}, {"lock", lockPath(app)}, {"wait", strconv.Itoa(int(bringBackWait.Seconds()))},
+		{"routes", proxy.RoutesPath(app)}, {"serving", release.ServingPath(app)}, {"proxy", proxy.Container}, {"config", proxy.ConfigURL},
+	} {
+		set.WriteString(v[0] + "=" + remote.Quote(v[1]) + "\n")
 	}
-	if len(stopped) == 0 {
-		return script + "true"
+	set.WriteString("set --")
+	if len(stopped) > 0 {
+		set.WriteString(" " + remote.Shell(stopped...))
 	}
-	lock, all := remote.Quote(lockPath(app)), strings.Join(stopped, " ")
-	script += "took= n=0\n" +
-		"held() { [ \"$(readlink " + admitLock + ")\" = " + remote.Quote(token) + " ] || { mkdir " + lock + " 2>/dev/null && took=1; }; }\n" +
-		"trap '[ -z \"$took\" ] || rmdir " + lockPath(app) + "' EXIT\n" +
-		"loud() { echo \"$1\" >&2; logger -t boks \"$1\" 2>/dev/null; exit 1; }\n" +
-		"until held; do\n" +
-		"  [ \"$n\" -lt " + strconv.Itoa(int(bringBackWait.Seconds())) + " ] || loud " +
-		remote.Quote(fmt.Sprintf("%s in %s, so %s of %s was not started and the app may have no copy running: "+
-			"look at `docker ps --filter label=boks.app=%s`; if nothing deploys it, `boks unlock`, then `docker start %s`",
-			lockBusy, bringBackWait, all, app, app, all)) + "\n" +
-		"  n=$((n+1)); sleep 1\n" +
-		"done\n" +
-		"up=$(" + remote.Shell("docker", "ps", "--filter", "label=boks.app="+app, "--format", "{{.Names}}") + ") || exit 1\n" +
-		"for c in $up; do case " + remote.Quote(" "+all+" ") + " in *\" $c \"*) ;; *) echo " + remote.Quote(otherRuns) + "\"$c\"; exit 0;; esac; done\n"
-	for _, c := range stopped {
-		script += remote.Shell("docker", "start", c) + " 2>&1 >/dev/null\n"
-	}
-	return script + "true"
+	return remote.Unstoppable + set.String() + "\n" + bringBackRule
 }
+
+// bringBackRule decides, on the server and in one command, whether the copies a stop-first run stopped ($@)
+// start again. The new copy and the old ones cannot overlap, so between them the app has none, and a boks
+// gone in the middle must not leave it so (boks#222).
+//
+// The old copies start, unless it is proved that a copy of another run serves the app: one that runs, that
+// did not run before this run, and that Caddy sends the app's requests to — or, for an app without routes,
+// that is recorded as the serving one. Nothing less is a proof: not a held lock, whose run may fail with
+// nothing started; not a copy that merely runs, which may be a leftover or a run cut before its switch; not
+// a docker or a proxy that does not answer. Each of those left an app down with nobody to bring it back
+// (the reviews of boks#238), while a start too many is a second copy, which is said.
+//
+// Two things come before. The new copy is gone, by docker's list or, if it does not answer, by the removal's
+// own success; one still there is not joined by an old one. And the app's lock is waited for, for a run
+// deploying the app now is about to stop what runs or to be the proof: it is held by this run's admission
+// lock, or taken for the start. That admission lock may be cleared between the look and the start, so a
+// deploy within that moment can still meet the old copy.
+//
+// What needs a person goes to the server's log too, since boks may be gone.
+const bringBackRule = `say() { echo "boks: $1"; logger -t boks "$app: $1" 2>/dev/null; }
+try() { i=1; until "$@"; do [ "$i" -lt 5 ] || return 1; i=$((i+1)); sleep 1; done; }
+look="look at 'docker ps -a --filter label=boks.app=$app'"
+
+removed() {
+	why=$(docker rm -f -v "$new" 2>&1 >/dev/null) && forced=1 || forced=
+	left=$(docker ps -a --filter "$exact" --format '{{.Names}}' 2>&1) || { [ -n "$forced" ]; return; }
+	! printf '%s\n' "$left" | grep -qxF -e "$new"
+}
+if [ -n "$new" ]; then
+	note=$(docker stop "$new" 2>&1 >/dev/null)
+	try removed || { say "$new could not be removed ($note $why $left), so $* stay stopped and the app may be down: $look; 'docker rm -f $new', then 'docker start $*'" >&2; exit 1; }
+	[ -z "$note$why" ] || echo "$note $why"
+fi
+[ $# -gt 0 ] || exit 0
+
+took= n=0 doubt=
+held() { [ "$(readlink "$admit")" = "$token" ] || { mkdir "$lock" 2>/dev/null && took=1; }; }
+trap '[ -z "$took" ] || rmdir "$lock"' EXIT
+until held; do
+	[ "$n" -lt "$wait" ] || { doubt="$lock was not given back in $wait s; "; break; }
+	n=$((n+1)); sleep 1
+done
+
+running() { up=$(docker ps --filter "label=boks.app=$app" --format '{{.Names}}'); }
+dialled() { dials=$(docker exec "$proxy" wget -q -T 5 -O - "$config"); }
+serves() {
+	if [ -e "$routes" ]; then
+		[ -n "$dials" ] || try dialled || { doubt="${doubt}the proxy did not say where it sends requests; "; return 1; }
+		case "$(printf %s "$dials" | tr -d '[:space:]')" in *"\"dial\":\"$1:"*) return 0;; esac
+		return 1
+	fi
+	read -r _ by 2>/dev/null < "$serving" && [ "$by" = "$1" ]
+}
+dials=
+try running || { up=; doubt="${doubt}docker did not say what runs; "; }
+for c in $up; do
+	case "$known" in *" $c "*) continue;; esac
+	if serves "$c"; then echo "` + otherServes + `$c"; exit 0; fi
+	doubt="$doubt$c of another run may run beside; "
+done
+
+start() { why=$(docker start "$1" 2>&1 >/dev/null); }
+down=
+for c; do try start "$c" || down="$down $c ($why)"; done
+[ -z "$down" ] || say "not started:$down; the app may be down: $look, then 'docker start $*'"
+[ -z "$doubt" ] || say "${doubt}so $* were started: $look, and see that one copy runs; 'docker stop' one too many, 'docker start $*' if none does; 'boks unlock' if no deploy is running"
+exit 0`
 
 // nameOwner says whether a container is named exactly name and which app labelled it. The name
 // filter is a regular expression and tags keep their dots, so it is quoted, and only the line naming
@@ -732,7 +773,7 @@ func running(ctx context.Context, r remote.Runner, app string) ([]string, error)
 // The copy that failed is among those returned: `docker start` of a container that is still running
 // is a no-op, so it is safe to bring back with the rest. One that is gone is as stopped as can be, and there
 // is nothing of it to bring back: a cleanup that outlived its run removes the copy that run started, and
-// this one found it still stopping (bringBackScript).
+// this one found it still stopping (bringBackRule).
 func stopAll(ctx context.Context, r remote.Runner, log io.Writer, live []string) ([]string, error) {
 	var stopped []string
 	for _, c := range live {

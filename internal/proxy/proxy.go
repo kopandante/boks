@@ -32,6 +32,8 @@ const (
 	// adminURL is Caddy's admin endpoint, inside the container only. By address, not as localhost:
 	// busybox resolves localhost to ::1, and Caddy listens on 127.0.0.1 (measured, 2.11.7-alpine).
 	adminURL = "http://127.0.0.1:2019"
+	// ConfigURL answers, inside the container, with the config Caddy runs.
+	ConfigURL = adminURL + "/config/"
 	// migrateReq is the sysctl that makes a reload lose no connection: without it, connections waiting
 	// in the accept queue of the listener a reload closes are reset.
 	migrateReq = "net.ipv4.tcp_migrate_req"

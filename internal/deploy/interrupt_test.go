@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -597,57 +594,47 @@ func TestOnlyTheScriptStartsAnEarlierCopy(t *testing.T) {
 	}
 }
 
-// bringBackScript under a real shell. A lock nobody gives back ends the wait with what a person has to do,
-// in the error and in the server's log; another copy running leaves the old ones as they are; the lock it
-// took is given back.
-func TestBringBackScript(t *testing.T) {
-	was := bringBackWait
-	bringBackWait = time.Second
-	t.Cleanup(func() { bringBackWait = was })
-	for _, c := range []struct {
-		name          string
-		locked, admit bool // the app's lock is there; the admission lock is this run's
-		up            string
-		started       bool
-		says          string
-	}{
-		{name: "nothing runs", started: true},
-		{name: "this run still holds the app", locked: true, admit: true, started: true},
-		{name: "another copy runs", up: "demo-v3-3", says: otherRuns + "demo-v3-3"},
-		{name: "the lock stays", locked: true, says: "docker start demo-v1-1"},
-	} {
-		dir := t.TempDir()
-		if err := os.Mkdir(filepath.Join(dir, "tmp"), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		for name, body := range map[string]string{"docker": "[ \"$1\" != ps ] || echo '" + c.up + "'\n[ \"$1\" != start ] || touch started", "logger": "echo \"$*\" > logged"} {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
-				t.Fatal(err)
+// Two copies ran before the deploy — a run cut after its switch left the one it replaced — and it is a
+// stop-first one, which stops them in turn. Interrupted at any call, the copy the proxy sends to runs, and a
+// second signal leaves the site no worse than the first would have without a cleanup.
+func TestAnInterruptWithTwoCopiesBefore(t *testing.T) {
+	const other = "demo-v9-1"
+	run := func(serving string, at, kill int) *simServer {
+		s := newSim(t, "demo", true)
+		s.boxes[other] = &simBox{app: "demo", ports: ports(t, webPort), replace: "overlap", running: true}
+		s.files[".boks/_proxy/routes/demo.json"] = fragment(t, "demo", serving, webPort)
+		s.caddy = `{"dial":"` + serving + `:3000"}`
+		s.single, s.at, s.kill = true, at, kill // broken is not looked at: two did run before
+		ctx, cancel := context.WithCancelCause(context.Background())
+		defer cancel(nil)
+		s.signal = cancel
+		_ = Run(ctx, s, io.Discard, parse(t, stopFirst), "v2", Options{Now: func() time.Time { return time.Unix(1700000000, 0) }, Poll: time.Microsecond})
+		return s
+	}
+	up := func(s *simServer) bool { return slices.Contains(s.runningCopies(), s.served()) }
+	for _, serving := range []string{oldCopy, other} {
+		at := 1
+		for ; ; at++ {
+			s := run(serving, at, 0)
+			if s.hit == "" {
+				break
+			}
+			if !up(s) || len(s.locks) > 0 || s.admit != "" {
+				t.Errorf("%s serves, signal at call %d (%.120s): the proxy sends to %s, running %v, locks %v %q", serving, at, s.hit, s.served(), s.runningCopies(), s.locks, s.admit)
+			}
+			first := up(run(serving, 0, at))
+			for kill := at + 1; ; kill++ {
+				k := run(serving, at, kill)
+				if !k.dead {
+					break
+				}
+				if first && !up(k) {
+					t.Fatalf("%s serves, signals at calls %d (%.120s) and %d: the proxy sends to %s, running %v", serving, at, k.hit, kill, k.served(), k.runningCopies())
+				}
 			}
 		}
-		lock := filepath.Join(dir, "tmp/boks-demo.lock")
-		if c.locked {
-			if err := os.Mkdir(lock, 0o700); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if c.admit {
-			if err := os.Symlink("demo.1", filepath.Join(dir, "tmp/boks.admit.lock")); err != nil {
-				t.Fatal(err)
-			}
-		}
-		cmd := exec.Command("sh", "-c", strings.ReplaceAll(bringBackScript("demo", "", []string{"demo-v1-1"}, "demo.1"), "/tmp/boks", dir+"/tmp/boks"))
-		cmd.Dir, cmd.Env = dir, []string{"PATH=" + dir + ":/usr/bin:/bin"}
-		out, err := cmd.CombinedOutput()
-		_, startErr := os.Stat(filepath.Join(dir, "started"))
-		_, lockErr := os.Stat(lock)
-		if (startErr == nil) != c.started || (lockErr == nil) != c.locked || !strings.Contains(string(out), c.says) {
-			t.Errorf("%s: started %v, lock there %v, said %q", c.name, startErr == nil, lockErr == nil, out)
-		}
-		if stays := c.name == "the lock stays"; stays != (err != nil) {
-			t.Errorf("%s: %v", c.name, err)
-		} else if logged, _ := os.ReadFile(filepath.Join(dir, "logged")); stays != strings.Contains(string(logged), "docker start demo-v1-1") {
-			t.Errorf("%s: the server's log has %q", c.name, logged)
+		if at < 50 {
+			t.Errorf("only %d calls", at)
 		}
 	}
 }
