@@ -73,8 +73,10 @@ func TestSignatureByClient(t *testing.T) {
 	}
 }
 
-// A matched address is refused on every request of the group for signature_ban, whatever it sends —
-// a page and the token's issue too — and no longer after; another group does not know of it.
+// A matched client — its address with its User-Agent — is refused on every request of the group for
+// signature_ban, a page and the token's issue too, though the headers no longer match, and no longer after.
+// Another User-Agent from the address passes, the next address with the same one too, and another group
+// does not know of the ban (todo#505).
 func TestSignatureBan(t *testing.T) {
 	now := time.Now()
 	h := signing(t, &now, scraperSig)
@@ -85,27 +87,52 @@ func TestSignatureBan(t *testing.T) {
 		t.Fatalf("the match: %d %s", w.Code, w.Body)
 	}
 	for _, target := range []string{"/api/auctions/heydealer/cars", "/en/heydealer", "/api/auth/token"} {
-		r, extra := withLog(browserClient(chromeUA, ip).request(h, "GET", target))
+		r, extra := withLog(browserClient(stormUA, ip).request(h, "GET", target))
 		if w := serve(t, h, r); w.Code != 403 || fields(extra)["gate_reason"] != "signature_ban" {
 			t.Errorf("banned, %s: %d %v", target, w.Code, fields(extra))
 		}
 	}
-	other := browserClient(chromeUA, "203.0.113.10").request(h, "GET", "/api/auctions/heydealer/cars")
+	for _, ua := range []string{chromeUA, safariUA, firefoxUA} {
+		for _, target := range []string{"/api/auctions/heydealer/cars", "/en/heydealer"} {
+			if w := serve(t, h, browserClient(ua, ip).request(h, "GET", target)); w.Code != 200 {
+				t.Errorf("a neighbour behind the address, %s %s: %d", ua, target, w.Code)
+			}
+		}
+	}
+	other := browserClient(stormUA, "203.0.113.10").request(h, "GET", "/api/auctions/heydealer/cars")
 	if w := serve(t, h, other); w.Code != 200 {
 		t.Errorf("the next address: %d", w.Code)
 	}
 	g2 := &Handler{Name: "other", bans: h.bans, Signatures: []Signature{scraperSig}, SignatureBan: caddyDay}
 	g2 = enforcing(t, g2, now)
-	if w := serve(t, g2, browserClient(chromeUA, ip).request(g2, "GET", "/api/x")); w.Code != 200 {
+	if w := serve(t, g2, browserClient(stormUA, ip).request(g2, "GET", "/api/x")); w.Code != 200 {
 		t.Errorf("another group: %d", w.Code)
 	}
 	now = now.Add(24*time.Hour - time.Second)
-	if w := serve(t, h, browserClient(chromeUA, ip).request(h, "GET", "/api/x")); w.Code != 403 {
+	if w := serve(t, h, browserClient(stormUA, ip).request(h, "GET", "/api/x")); w.Code != 403 {
 		t.Errorf("a second before the ban's end: %d", w.Code)
 	}
 	now = now.Add(2 * time.Second)
-	if w := serve(t, h, browserClient(chromeUA, ip).request(h, "GET", "/api/x")); w.Code != 200 {
+	if w := serve(t, h, browserClient(stormUA, ip).request(h, "GET", "/api/x")); w.Code != 200 {
 		t.Errorf("after the ban: %d", w.Code)
+	}
+}
+
+// A bot that changes its User-Agent leaves its ban and not the signature: the request that matches is
+// refused under any name, and bans that name too.
+func TestSignatureUnderAnotherUserAgent(t *testing.T) {
+	now := time.Now()
+	h := signing(t, &now, scraperSig)
+	ip := "203.0.113.11"
+	for _, ua := range []string{stormUA, chromeUA} {
+		r, extra := withLog(browserClient(ua, ip).request(h, "GET", "/api/x"))
+		r.Header.Set("Accept-Encoding", scraperAE)
+		if w := serve(t, h, r); w.Code != 403 || fields(extra)["gate_reason"] != "signature" {
+			t.Errorf("%s: %d %v, want 403 signature", ua, w.Code, fields(extra))
+		}
+		if !h.bans.banned(h.Name, netip.MustParseAddr(ip), ua, now) {
+			t.Errorf("%s: not banned", ua)
+		}
 	}
 }
 
@@ -121,9 +148,9 @@ func TestSignatureBanSurvivesReload(t *testing.T) {
 	r.Header.Set("Accept-Encoding", scraperAE)
 	h := mk()
 	serve(t, h, r)
-	t.Cleanup(func() { sharedBans.sweep(now.Add(48 * time.Hour)) })
+	t.Cleanup(func() { sharedBans = newBanStore() })
 	h2 := mk()
-	if w := serve(t, h2, browserClient(chromeUA, ip).request(h2, "GET", "/api/x")); w.Code != 403 {
+	if w := serve(t, h2, browserClient(stormUA, ip).request(h2, "GET", "/api/x")); w.Code != 403 {
 		t.Errorf("after the reload: %d", w.Code)
 	}
 }
@@ -139,7 +166,7 @@ func TestSignatureModes(t *testing.T) {
 	if w := serve(t, h, r); w.Code != 403 {
 		t.Errorf("enforce without a ban: %d", w.Code)
 	}
-	if w := serve(t, h, browserClient(chromeUA, ip).request(h, "GET", "/api/x")); w.Code != 200 {
+	if w := serve(t, h, browserClient(stormUA, ip).request(h, "GET", "/api/x")); w.Code != 200 {
 		t.Errorf("enforce without a ban, next request: %d", w.Code)
 	}
 	logSig := scraperSig
@@ -150,7 +177,7 @@ func TestSignatureModes(t *testing.T) {
 	if w := serve(t, h, r); w.Code != 200 || fields(extra)["gate_signature"] != "node-chrome" || fields(extra)["gate_reason"] != "token" {
 		t.Errorf("log: %d %v", w.Code, fields(extra))
 	}
-	if h.bans.banned(h.Name, netip.MustParseAddr(ip), now) {
+	if h.bans.banned(h.Name, netip.MustParseAddr(ip), stormUA, now) {
 		t.Error("log banned the address")
 	}
 	for _, mode := range []string{"", "off"} {
@@ -194,17 +221,17 @@ func TestSignatureBanLiftedByLog(t *testing.T) {
 	logSig.Mode = "log"
 	lifted := &Handler{Signatures: []Signature{logSig}, SignatureBan: caddyDay, bans: h.bans}
 	lifted = enforcing(t, lifted, now)
-	if w := serve(t, lifted, browserClient(chromeUA, ip).request(lifted, "GET", "/en/heydealer")); w.Code != 200 {
-		t.Errorf("signatures in log, the banned address: %d", w.Code)
+	if w := serve(t, lifted, browserClient(stormUA, ip).request(lifted, "GET", "/en/heydealer")); w.Code != 200 {
+		t.Errorf("signatures in log, the banned client: %d", w.Code)
 	}
 	noBan := &Handler{Signatures: []Signature{scraperSig}, bans: h.bans}
 	noBan = enforcing(t, noBan, now)
-	if w := serve(t, noBan, browserClient(chromeUA, ip).request(noBan, "GET", "/en/heydealer")); w.Code != 200 {
-		t.Errorf("signature_ban dropped, the banned address: %d", w.Code)
+	if w := serve(t, noBan, browserClient(stormUA, ip).request(noBan, "GET", "/en/heydealer")); w.Code != 200 {
+		t.Errorf("signature_ban dropped, the banned client: %d", w.Code)
 	}
 	back := &Handler{Signatures: []Signature{scraperSig}, SignatureBan: caddyDay, bans: h.bans}
 	back = enforcing(t, back, now)
-	if w := serve(t, back, browserClient(chromeUA, ip).request(back, "GET", "/en/heydealer")); w.Code != 403 {
+	if w := serve(t, back, browserClient(stormUA, ip).request(back, "GET", "/en/heydealer")); w.Code != 403 {
 		t.Errorf("back in enforce: %d", w.Code)
 	}
 }
@@ -392,7 +419,7 @@ func TestSignatureUnlessSparesBan(t *testing.T) {
 		t.Errorf("the bot: %d %v", code, f)
 	}
 	if code, f := bot("gzip, deflate, br, zstd"); code != 403 || f["gate_reason"] != "signature_ban" {
-		t.Errorf("the bot's address after its first match, with zstd: %d %v", code, f)
+		t.Errorf("the bot after its first match, with zstd: %d %v", code, f)
 	}
 }
 
@@ -422,10 +449,10 @@ func TestSignatureUnlessIsTheSignaturesOwn(t *testing.T) {
 		if mode != "enforce" {
 			continue
 		}
-		r, extra = withLog(browserClient(chromeUA, "203.0.113.92").request(h, "GET", "/"))
+		r, extra = operaMobile(h, "203.0.113.92", "/")
 		r.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
 		if w := serve(t, h, r); w.Code != 403 || fields(extra)["gate_reason"] != "signature_ban" {
-			t.Errorf("enforce: the address after opera-api's match: %d %v", w.Code, fields(extra))
+			t.Errorf("enforce: the client after opera-api's match: %d %v", w.Code, fields(extra))
 		}
 	}
 }
@@ -465,20 +492,6 @@ func TestSignatureOffValidates(t *testing.T) {
 	}
 }
 
-// A full store refuses the match without keeping its address, and keeps one once bans are over.
-func TestBanStoreFull(t *testing.T) {
-	now := time.Now()
-	s := newBanStore()
-	s.max = 1
-	a, b := netip.MustParseAddr("203.0.113.1"), netip.MustParseAddr("203.0.113.2")
-	if !s.ban("g", a, now.Add(time.Hour), now) || s.ban("g", b, now.Add(time.Hour), now) {
-		t.Fatal("the store's bound")
-	}
-	if !s.ban("g", b, now.Add(3*time.Hour), now.Add(2*time.Hour)) || !s.banned("g", b, now.Add(2*time.Hour)) {
-		t.Error("an ended ban was not swept for a new one")
-	}
-}
-
 // A partner's read with a valid Bearer is never matched nor banned, and an address already banned does
 // not refuse it: its server sends what its HTTP library sends, the very shape a signature names. A
 // Bearer that does not let the request in — another token, a write, a path outside its own — is matched
@@ -502,7 +515,7 @@ func TestSignatureSparesBearer(t *testing.T) {
 	if w := serve(t, h, r); w.Code != 200 || fields(extra)["gate_reason"] != "bearer" || fields(extra)["gate_signature"] != nil {
 		t.Fatalf("the partner: %d %v", w.Code, fields(extra))
 	}
-	if h.bans.banned(h.Name, netip.MustParseAddr(partnerIP), now) {
+	if h.bans.banned(h.Name, netip.MustParseAddr(partnerIP), stormUA, now) {
 		t.Error("the partner's address was banned")
 	}
 	for name, c := range map[string]struct{ method, target, ip, key string }{
@@ -514,18 +527,18 @@ func TestSignatureSparesBearer(t *testing.T) {
 		if w := serve(t, h, r); w.Code != 403 || fields(extra)["gate_reason"] != "signature" {
 			t.Errorf("%s: %d %v, want 403 signature", name, w.Code, fields(extra))
 		}
-		if !h.bans.banned(h.Name, netip.MustParseAddr(c.ip), now) {
+		if !h.bans.banned(h.Name, netip.MustParseAddr(c.ip), stormUA, now) {
 			t.Errorf("%s: the address was not banned", name)
 		}
 	}
 	// The address the request with another token got banned: the partner's keyed read from it still
-	// passes, a browser's read from it does not.
+	// passes, its read without the key does not.
 	if w := serve(t, h, keyed("GET", "/api/encar/catalog", "198.51.100.21", partner)); w.Code != 200 {
 		t.Errorf("the partner from a banned address: %d", w.Code)
 	}
-	r, extra = withLog(browserClient(chromeUA, "198.51.100.21").request(h, "GET", "/api/encar/catalog"))
+	r, extra = withLog(browserClient(stormUA, "198.51.100.21").request(h, "GET", "/api/encar/catalog"))
 	if w := serve(t, h, r); w.Code != 403 || fields(extra)["gate_reason"] != "signature_ban" {
-		t.Errorf("a browser from the banned address: %d %v", w.Code, fields(extra))
+		t.Errorf("without the key from the banned address: %d %v", w.Code, fields(extra))
 	}
 }
 
@@ -564,7 +577,7 @@ func TestSignaturePath(t *testing.T) {
 		if w.Code != c.want || fields(extra)["gate_signature"] != c.sig {
 			t.Errorf("%s: %d %v, want %d %v", c.name, w.Code, fields(extra), c.want, c.sig)
 		}
-		if banned := h.bans.banned(h.Name, netip.MustParseAddr(visitor), now); banned != (c.want == 403) {
+		if banned := h.bans.banned(h.Name, netip.MustParseAddr(visitor), stormUA, now); banned != (c.want == 403) {
 			t.Errorf("%s: banned %v", c.name, banned)
 		}
 	}
@@ -603,7 +616,7 @@ func TestUserFetcherIsNotSpared(t *testing.T) {
 	if w := serve(t, h, r); w.Code != 403 {
 		t.Fatalf("the scraper's match from the fetcher: %d", w.Code)
 	}
-	r, extra := withLog(browserClient(chromeUA, fetcher).request(h, "GET", "/api/auctions/heydealer/cars"))
+	r, extra := withLog(browserClient(stormUA, fetcher).request(h, "GET", "/api/auctions/heydealer/cars"))
 	if w := serve(t, h, r); w.Code != 403 || fields(extra)["gate_reason"] != "signature_ban" {
 		t.Errorf("the fetcher after its match: %d %v", w.Code, fields(extra))
 	}

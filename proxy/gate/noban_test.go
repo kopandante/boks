@@ -47,7 +47,7 @@ func TestNoBanRefusesWithoutBan(t *testing.T) {
 			t.Errorf("the office's Chrome after the match, %s: %d %v", target, w.Code, fields(extra))
 		}
 	}
-	if h.banStore().banned(h.Name, netip.MustParseAddr(office), now) {
+	if h.banStore().banned(h.Name, netip.MustParseAddr(office), stormUA, now) {
 		t.Error("the office is banned")
 	}
 	// The rhythm neither times it nor refuses it.
@@ -73,9 +73,9 @@ func TestNoBanLeavesExemptAndOthersAsTheyWere(t *testing.T) {
 			t.Errorf("the scraper from %s: %d %v", ip, w.Code, f)
 		}
 	}
-	r, extra := withLog(browserClient(chromeUA, "198.51.100.9").request(h, "GET", "/api/x"))
+	r, extra := withLog(browserClient(stormUA, "198.51.100.9").request(h, "GET", "/api/x"))
 	if w := serve(t, h, r); w.Code != 403 || fields(extra)["gate_reason"] != "signature_ban" {
-		t.Errorf("another address after its match: %d %v", w.Code, fields(extra))
+		t.Errorf("another address's scraper after its match: %d %v", w.Code, fields(extra))
 	}
 }
 
@@ -108,7 +108,7 @@ func TestNoBanSkipsAnEarlierBan(t *testing.T) {
 	now := time.Now()
 	h := officeGroup(t, &now)
 	a := netip.MustParseAddr(office)
-	if !h.banStore().ban(h.Name, a, now.Add(time.Hour), now) {
+	if h.banStore().ban(h.Name, a, chromeUA, now.Add(time.Hour), now); !h.banStore().banned(h.Name, a, chromeUA, now) {
 		t.Fatal("the ban was not kept")
 	}
 	officeChrome := client{ua: chromeUA, fpHeader: true, tokenFP: true, ip: office}

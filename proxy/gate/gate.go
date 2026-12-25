@@ -5,7 +5,7 @@
 // bodies, so the sites' client (lib/security 2.5) refreshes and retries as it does now; in log it
 // writes its verdict into the access log and lets everything through to the site, which still checks.
 //
-// The handler keeps no state but the addresses its signatures banned (signature.go), the pages of
+// The handler keeps no state but the clients its signatures banned (signature.go), the pages of
 // page_first (pagefirst.go) and the files' rhythms of static_rhythm (rhythm.go), each shared by the
 // process's handlers: a reload loses nothing, a restart of the proxy all of them.
 package gate
@@ -74,7 +74,8 @@ type Handler struct {
 	// Metadata, h2 from a browser — each off, log or enforce (checks.go).
 	Checks *Checks `json:"checks,omitempty"`
 	// Signatures are shapes of headers no browser sends, each off, log or enforce; SignatureBan, when
-	// set, is how long an address an enforced one matched is refused by the group (signature.go).
+	// set, is how long a client an enforced one matched — its address with its User-Agent — is refused by the
+	// group (signature.go).
 	Signatures   []Signature    `json:"signatures,omitempty"`
 	SignatureBan caddy.Duration `json:"signature_ban,omitempty"`
 	// RangeSets are named sets of addresses — a country's, by its registry's delegations — a signature's
