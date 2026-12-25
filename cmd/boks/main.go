@@ -39,6 +39,11 @@ const usage = `usage: boks [-f boks.yml] <command>
                    With --token-env <NAME> a pruned private image is pulled with the token
                    in that variable: needed when boks.yml has no registry for the release's host
                    The ids are what "boks releases" prints. Then asks each TLS host as deploy does
+  rm <app> [--confirm <app>]
+                   take the app off every server: its routes, cron jobs, containers, network, env
+                   files and release snapshots. Its volumes stay, and are listed with the command
+                   that deletes them. Without --confirm only prints what would go; run again after
+                   a cut run, it goes on from there. Refuses while another app uses this one
   ps               containers and proxy routes of this app on every server
   releases         releases recorded on each server, newest last
   version          the commit this boks was built from
@@ -286,6 +291,8 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		}
 		// As after a deploy, once the restored release serves everywhere.
 		return everyServer(cfg.Servers, out, "hairpin", func(r remote.Runner) error { return deploy.CheckRolledBackHairpin(ctx, r, out, cfg) })
+	case "rm":
+		return rmCmd(ctx, cfg, rest, out)
 	case "releases":
 		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error { return releases(ctx, r, out, cfg) })
 	case "ps":
@@ -306,6 +313,40 @@ func dispatch(ctx context.Context, cfg *config.Config, args []string, out io.Wri
 		return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error { return unlock(ctx, r, cfg.App) })
 	}
 	return fmt.Errorf("unknown command %q\n%s", cmd, usage)
+}
+
+// rmCmd takes the app off its servers. The name is asked twice, once to act: the command cannot be
+// undone, and the boks.yml it reads is whichever lies in the current directory. Every server is asked
+// before any changes, so a refusal of one leaves the app whole on all.
+func rmCmd(ctx context.Context, cfg *config.Config, args []string, out io.Writer) error {
+	confirmed := len(args) == 3 && args[1] == "--confirm"
+	if len(args) != 1 && !confirmed {
+		return fmt.Errorf("rm takes the app's name, and to act its confirmation: boks rm <app> --confirm <app>")
+	}
+	if args[0] != cfg.App {
+		return fmt.Errorf("rm: boks.yml describes %s, not %s; nothing was removed", cfg.App, args[0])
+	}
+	if confirmed && args[2] != cfg.App {
+		return fmt.Errorf("rm: --confirm %s does not name %s; nothing was removed", args[2], cfg.App)
+	}
+	if !confirmed || len(cfg.Servers) > 1 {
+		plan := out
+		if confirmed {
+			plan = io.Discard // each server prints its own as its turn comes
+		}
+		for _, s := range cfg.Servers {
+			fmt.Fprintf(plan, "== %s\n", s)
+			if err := deploy.CheckRemove(ctx, connect(s), plan, cfg.App); err != nil {
+				return fmt.Errorf("%s: %w\nno server was changed", s, err)
+			}
+		}
+	}
+	if !confirmed {
+		return fmt.Errorf("nothing was removed: this cannot be undone; to remove what is listed, run `%s`", deploy.RemoveCommand(cfg))
+	}
+	return each(ctx, cfg, out, func(ctx context.Context, r remote.Runner) error {
+		return deploy.Remove(ctx, r, out, cfg, deploy.Options{Now: now})
+	})
 }
 
 // connect, now and lookupEnv are what a command reaches the servers, the clock and its environment
