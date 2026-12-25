@@ -47,6 +47,10 @@ const usage = `usage: boks [-f boks.yml] <command>
                    policy of this server; deploy, apply and proxy upgrade ask it for that config;
                    with check, the config of a policy not applied yet, sent with its secrets
                    and routes on stdin, which apply and the checks before any change ask for
+  cert-metrics <file.prom>
+                   (the server's own boks, from the server's cron) ask this server's proxy for the
+                   certificate of every TLS host it routes and write when each ends to the file, for
+                   node-exporter's textfile collector
   proxy boot       make sure the proxy (Caddy) is running (idempotent)
   proxy list       routes the proxy serves, for every app on each server
   proxy migrate    replace the kamal-proxy an earlier boks ran with Caddy, keeping every route of
@@ -121,6 +125,14 @@ func run(args []string, out, errw io.Writer) int {
 	// there (#154): no boks.yml, no ssh — the server is the machine it runs on.
 	if fs.Arg(0) == proxy.AssembleCommand && (fs.NArg() == 1 || fs.NArg() == 2 && fs.Arg(1) == proxy.CheckArg) {
 		if err := assembleHere(context.Background(), out, fs.NArg() == 2); err != nil {
+			fmt.Fprintln(errw, "error:", err)
+			return 1
+		}
+		return 0
+	}
+	// The server's cron asking its own proxy when the certificates end (#31): no boks.yml and no ssh.
+	if fs.Arg(0) == "cert-metrics" {
+		if err := certMetrics(context.Background(), fs.Args()[1:], errw); err != nil {
 			fmt.Fprintln(errw, "error:", err)
 			return 1
 		}
@@ -345,6 +357,26 @@ func deployHook(ctx context.Context, app string, out io.Writer) error {
 	}
 	return hookDeploy(ctx, local(home), out, cfg, tag, deploy.Options{Env: env, Login: login, Stamp: now()})
 }
+
+// certMetrics writes when the certificates of this machine's proxy end (cert.WriteExpiry) to the file
+// args name.
+func certMetrics(ctx context.Context, args []string, log io.Writer) error {
+	if len(args) != 1 {
+		return errors.New("cert-metrics needs exactly one <file.prom>")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	fs, err := routesOnFile(ctx, local(home))
+	if err != nil {
+		return err
+	}
+	return cert.WriteExpiry(ctx, log, fs, proxyTLS, args[0], now())
+}
+
+// proxyTLS is where this machine's proxy takes TLS: the port its container publishes on every address.
+var proxyTLS = "127.0.0.1:443"
 
 // assembleHere prints the config of the routes on stdin and the policy of this machine, the server
 // whose boks this is, read from the home as ssh would reach it. With check, stdin is a policy not

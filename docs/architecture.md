@@ -1311,6 +1311,14 @@ checkpointer/autovacuum, шумный сосед виден всем; лимит
 может бежать на другом инстансе). Метрики: существующий Prometheus-стек (node-exporter,
 cadvisor уже стоят) — boks ничего не рисует и не хранит.
 
+Срок сертификатов (#31): cron сервера запускает `~/.boks/bin/boks cert-metrics <файл.prom>`, и собственный
+boks сервера спрашивает у прокси на `127.0.0.1:443` сертификат каждого хоста с TLS из маршрутов и пишет для
+textfile node-exporter'а `boks_cert_expiry_timestamp_seconds{host}` (0 — сертификата нет) и
+`boks_cert_check_timestamp_seconds`. Рукопожатием, а не чтением файлов: своей метрики срока у Caddy 2.11.7
+нет, а продлённый, но не загруженный файл посетителю не достаётся. Прокси не принимает соединений — файл
+остаётся прежним, и отметка времени стареет. Строку cron boks не ставит; серверу без `boks:` в `server.yml`
+запускать нечего.
+
 ## Секреты
 
 Источник правды — bws. `boks deploy` берёт env приложения из bws → env-file на сервере (0600)
@@ -1716,7 +1724,7 @@ Shchr — 12. Docker на всех четырёх в режиме Swarm: это 
 | Превью по PR | `dkauto-preview`, `dbauto-preview`, `hanexport:pr-151`, `autohubkorea-convex-preview`, `translationspreview` | замысел |
 | Авторизация перед приложением | logto + oauth2-proxy на Shchr | не описано; Caddy умеет `forward_auth` штатно — в boks не выведено |
 | Расписания | Dokploy Schedules, cron-пробы, recycler | сделано (G6, `schedules:` — cron хоста + boks-job, снимок v8, приложение на одном сервере); cron-пробы и recycler — не покрыты |
-| Метрики | Prometheus, cadvisor, node-exporter уже стоят | эндпоинта `/metrics` нет |
+| Метрики | Prometheus, cadvisor, node-exporter уже стоят | эндпоинта `/metrics` нет; срок сертификатов — `boks cert-metrics` (#31) |
 | Логи приложений | смотрят в UI Dokploy | команды `boks logs` нет |
 | Фронты, боты, статика, 15 Convex-бэкендов | основная масса | **покрыто** |
 
