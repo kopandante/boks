@@ -172,6 +172,9 @@ func (s *simServer) Pipe(ctx context.Context, content []byte, args ...string) (s
 }
 
 func (s *simServer) Run(ctx context.Context, args ...string) (string, error) {
+	if len(args) > 5 && args[3] == StartName {
+		args = args[5:]
+	}
 	cmd := strings.Join(args, " ")
 	return s.step(ctx, cmd, func() (string, error) { return s.do(ctx, cmd, args) })
 }
@@ -186,6 +189,10 @@ var (
 func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, error) {
 	last := args[len(args)-1]
 	has := func(p string) bool { return strings.HasPrefix(cmd, p) }
+	// What a guard does, a real shell shows (cmd/boks/guard_test.go).
+	if len(args) > 3 && (args[3] == GuardName || args[3] == DisarmName) {
+		return "", nil
+	}
 	if c, names, ok := rejoined(args); ok {
 		if s.single {
 			s.broken = append(s.broken, c+" is taken off its network, with no other copy to serve")

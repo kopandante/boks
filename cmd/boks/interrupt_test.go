@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kopandante/boks/internal/deploy"
 	"github.com/kopandante/boks/internal/remote"
 )
 
@@ -236,6 +237,7 @@ func TestInterruptedBoks(t *testing.T) {
 		t.Skip("run by the tests of signals")
 	}
 	socketRoot = dir
+	deploy.GuardBeat, deploy.GuardGone = 200*time.Millisecond, 6
 	if os.Getenv("BOKS_TEST_LOCAL") == "true" {
 		connect = func(string) remote.Runner { return onServer{dir} }
 	}
@@ -389,11 +391,19 @@ func TestASecondSignalMidCleanupKeepsTheAppUp(t *testing.T) {
 func (s *signalled) let(step string)  { s.touch("go-" + step) }
 func (s *signalled) hold(step string) { s.touch("hold-" + step) }
 
-func (s *signalled) touch(name string) {
+func (s *signalled) touch(name string) { s.t.Helper(); s.write(name, "") }
+
+func (s *signalled) write(name, body string) {
 	s.t.Helper()
-	if err := os.WriteFile(filepath.Join(s.dir, name), nil, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.dir, name), []byte(body), 0o600); err != nil {
 		s.t.Fatal(err)
 	}
+}
+
+// guarded says whether a guard of a stop-first run is still on the server.
+func (s *signalled) guarded() bool {
+	g, _ := filepath.Glob(filepath.Join(s.dir, "tmp/boks.guard.*"))
+	return len(g) > 0
 }
 
 // until waits for cond, for as long as a run that hangs is told from a slow one.

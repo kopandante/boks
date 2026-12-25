@@ -105,8 +105,8 @@ func Run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	}
 	return put(ctx, r, log, cfg, launch{
 		action: "deploy", again: "boks deploy " + tag, tag: tag, ref: cfg.Image + ":" + tag, pull: true, seen: seen,
-		start: func(ctx context.Context, name, image string, named bool) error {
-			return start(ctx, r, log, cfg, name, tag, image, named, o.Env, o.Files)
+		start: func(ctx context.Context, name, image string, named bool, g *guard) error {
+			return start(ctx, r, log, cfg, name, tag, image, named, g, o.Env, o.Files)
 		},
 		record: func(ctx context.Context, name, image string, op operation) error {
 			return record(ctx, r, log, cfg, name, tag, digestOf(image), op, o.Env, fileRecords(o.Files), o.Now())
@@ -130,9 +130,10 @@ type launch struct {
 	// stopFirst is a vote for stop-first from outside the release being put in place: today's
 	// config, for a rollback to a release that recorded overlap.
 	stopFirst bool
-	// start runs the container from image, named with the app's aliases from its start or without them. record writes down that it is now the release serving and closes
+	// start runs the container from image, named with the app's aliases from its start or without them, under the guard
+	// of a stop-first run. record writes down that it is now the release serving and closes
 	// the journal entry; the previous containers are retired only once it succeeds.
-	start  func(ctx context.Context, name, image string, named bool) error
+	start  func(ctx context.Context, name, image string, named bool, g *guard) error
 	record func(ctx context.Context, name, image string, op operation) error
 	// id is the release that serves once recorded, whose rollback chain keep counts back from: the
 	// release being restored for a rollback; empty for a deploy, whose release is the new copy's name.
@@ -463,7 +464,7 @@ func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 	// over one that crashed, it has the name at once: there is no other for the name to lead to, and its
 	// health check may ask it by that name.
 	alone := !slices.ContainsFunc(previous, container.up)
-	err := l.start(ctx, name, image, alone)
+	err := l.start(ctx, name, image, alone, nil)
 	if err == nil {
 		// The proxy joins before it is asked to probe the new copy, under the admission lock, like
 		// every change to the proxy's networks.
@@ -480,7 +481,7 @@ func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 	}
 	touched := false
 	if err == nil {
-		if touched, err = switchRoutes(ctx, r, log, cfg, name, o, nil); err == nil {
+		if touched, err = switchRoutes(ctx, r, log, cfg, name, o, nil, nil); err == nil {
 			drain(ctx, r, log, cfg, names(previous), o.Poll)
 			return nil
 		}
@@ -516,6 +517,17 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	// Cleanup runs to the end even when the run is cancelled: a half-done revival is how two copies,
 	// or none, end up running.
 	cleanup := context.WithoutCancel(ctx)
+	var g *guard
+	if len(live) > 0 {
+		var err error
+		if g, err = armGuard(ctx, r, cfg.App, name, live, adm.token); err != nil {
+			finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
+			return fmt.Errorf("%w\nnothing of the app was changed", err)
+		}
+		// Not before the end of a cleanup, which a boks killed in the middle of it leaves to the guard. One that
+		// cannot be disarmed has acted, or will: this run is over either way.
+		defer func() { _ = g.disarm(cleanup); g.stop() }()
+	}
 	stopped, err := stopAll(ctx, r, log, live)
 	if err == nil && len(stopped) > 0 {
 		// Measured again, now that the old copies are down: what they gave back is a fact, not the
@@ -533,16 +545,16 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 	touched := false
 	// With the app's name at once: no other copy has it, and taking the copy off its network later would
 	// cut the clients of its published ports and keep the name away for longer (boks#89).
-	err = l.start(ctx, name, image, true)
+	err = l.start(ctx, name, image, true, g)
 	if err == nil && routed {
 		// Before the probe: the proxy reaches the new copy only over the app's network.
 		err = joinProxy(ctx, r, log, cfg)
 	}
 	if err == nil {
 		if routed {
-			touched, err = switchRoutes(ctx, r, log, cfg, name, o, adm)
-		} else {
-			err = waitHealthy(ctx, r, log, cfg, name, o.Poll)
+			touched, err = switchRoutes(ctx, r, log, cfg, name, o, adm, g)
+		} else if err = waitHealthy(ctx, r, log, cfg, name, o.Poll); err == nil {
+			err = g.disarm(ctx)
 		}
 	}
 	if err == nil {
@@ -642,7 +654,7 @@ func swapBack(ctx context.Context, r remote.Runner, log io.Writer, app, name str
 // bringBack starts again the copies a stop-first run stopped, once it has removed the run's own copy, if
 // name gives one, and says which of them are not running afterwards: a `docker start` that returned is
 // not a copy that is back. live are the copies that ran before this run, stopped by it or not. It is the only
-// way boks starts an earlier copy, by the rule of bringBackRule.
+// way a boks starts an earlier copy, by the rule of bringBackRule; without a boks the guard does, by the same rule.
 func bringBack(ctx context.Context, r remote.Runner, log io.Writer, app, name string, stopped, live []string, token string) (err error) {
 	if name != "" {
 		fmt.Fprintf(log, "remove %s\n", name)
@@ -683,6 +695,10 @@ var bringBackWait = 30 * time.Minute
 
 // bringBackScript is bringBack's command: what it is about, then bringBackRule.
 func bringBackScript(app, name string, stopped, live []string, token string) string {
+	return remote.Unstoppable + bringBackSet(app, name, stopped, live, token) + bringBackRule
+}
+
+func bringBackSet(app, name string, stopped, live []string, token string) string {
 	var set strings.Builder
 	for _, v := range [][2]string{
 		{"app", app}, {"new", name}, {"exact", "name=^" + regexp.QuoteMeta(name) + "$"},
@@ -696,7 +712,7 @@ func bringBackScript(app, name string, stopped, live []string, token string) str
 	if len(stopped) > 0 {
 		set.WriteString(" " + remote.Shell(stopped...))
 	}
-	return remote.Unstoppable + set.String() + "\n" + bringBackRule
+	return set.String() + "\n"
 }
 
 // bringBackRule decides, on the server and in one command, whether the copies a stop-first run stopped ($@)
@@ -1510,7 +1526,7 @@ func portLabel(ports []config.Port) string {
 	return string(b)
 }
 
-func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag, image string, named bool, env []byte, files []config.FileContent) error {
+func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag, image string, named bool, g *guard, env []byte, files []config.FileContent) error {
 	envPath := envFile(cfg.App, name, env)
 	if envPath != "" {
 		if err := remote.Upload(ctx, r, env, envPath); err != nil {
@@ -1524,7 +1540,7 @@ func start(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Conf
 	if err != nil {
 		return err
 	}
-	return run(ctx, r, log, cfg, name, tag, image, named, envPath, binds)
+	return run(ctx, r, log, cfg, name, tag, image, named, g, envPath, binds)
 }
 
 // fileRecords is what a release records of the files it mounts.
@@ -1584,11 +1600,11 @@ func mounts(ctx context.Context, r remote.Runner, app, id string, files []releas
 
 // run starts container name from image ref, labelled as version tag of the app cfg describes, and named
 // with the app's aliases or not.
-func run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag, ref string, named bool, envPath string, binds []string) error {
+func run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name, tag, ref string, named bool, g *guard, envPath string, binds []string) error {
 	fmt.Fprintf(log, "run %s\n", name)
 	nets := cfg.Networks()
 	if len(nets) == 1 {
-		_, err := r.Run(ctx, runArgs(cfg, name, tag, ref, named, envPath, binds)...)
+		_, err := r.Run(ctx, g.start(runArgs(cfg, name, tag, ref, named, envPath, binds)...)...)
 		return err
 	}
 	// `docker run` attaches one network; the others are joined before the container starts, or the
@@ -1596,7 +1612,7 @@ func run(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	_, err := r.Run(ctx, append([]string{"docker", "create"}, runOptions(cfg, name, tag, ref, named, envPath, binds)...)...)
 	if err == nil {
 		if err = joinAll(ctx, r, name, nets[1:]); err == nil {
-			_, err = r.Run(ctx, "docker", "start", name)
+			_, err = r.Run(ctx, g.start("docker", "start", name)...)
 		}
 	}
 	if err != nil {
@@ -1802,7 +1818,7 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 // An interrupt before it stops the run; one during it does not: the new copy has passed its checks, and
 // in stop-first it is the only one running, so taking the routes back from it half-way would send them
 // to a stopped copy until the rest of the cleanup is done.
-func switchRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, o Options, adm *admission) (bool, error) {
+func switchRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, o Options, adm *admission, g *guard) (bool, error) {
 	touched := false
 	err := underAdmission(ctx, r, log, cfg.App, o, adm, func() error {
 		if err := awaitReady(ctx, r, log, cfg, name, o.Poll); err != nil {
@@ -1810,6 +1826,10 @@ func switchRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *conf
 		}
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
+		}
+		// Before the routes: the guard would remove the copy they lead to.
+		if err := g.disarm(ctx); err != nil {
+			return err
 		}
 		ctx := context.WithoutCancel(ctx)
 		fmt.Fprintf(log, "proxy: routes of %s → %s\n", cfg.App, name)

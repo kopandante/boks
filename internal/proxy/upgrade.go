@@ -120,8 +120,8 @@ func checkAside(ctx context.Context, r remote.Runner) error {
 		asideName, Container, asideName, Container, asideName, Container, Container)
 }
 
-// checkIdle refuses while a deploy is in progress: a deploy holds its app's lock from start to end,
-// and the admission lock only in part — its reload, between two admissions, would find no proxy.
+// checkIdle refuses while a deploy is in progress: a deploy holds its app's lock from the pull of its image to its
+// end, and the admission lock only in part — its reload, between two admissions, would find no proxy.
 func checkIdle(ctx context.Context, r remote.Runner) error {
 	busy, err := r.Run(ctx, "sh", "-c", "for d in /tmp/boks-*.lock; do [ -e \"$d\" ] && echo \"$d\"; done; true")
 	if err != nil {
