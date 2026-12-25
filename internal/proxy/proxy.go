@@ -346,6 +346,17 @@ func awaitAnswer(ctx context.Context, r remote.Runner) error {
 	}
 }
 
+// Answers asks the running Caddy once, on its admin endpoint, whether it answers. wget has its own bound:
+// a cancelled docker exec leaves it running in the container.
+func Answers(ctx context.Context, r remote.Runner) error {
+	ctx, cancel := context.WithTimeout(ctx, answerWait)
+	defer cancel()
+	if _, err := r.Run(ctx, "docker", "exec", Container, "wget", "-q", "-T", "5", "-O", "/dev/null", adminURL+"/config/"); err != nil {
+		return fmt.Errorf("the proxy does not answer: %w", err)
+	}
+	return nil
+}
+
 var answerWait, answerPoll = 10 * time.Second, 250 * time.Millisecond
 
 // Probe asks, from inside the proxy, whether a container answers on port at path: over the network

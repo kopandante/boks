@@ -368,11 +368,12 @@ func certMetrics(ctx context.Context, args []string, log io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fs, err := routesOnFile(ctx, local(home))
+	r := local(home)
+	fs, err := routesOnFile(ctx, r)
 	if err != nil {
 		return err
 	}
-	return cert.WriteExpiry(ctx, log, fs, proxyTLS, args[0], now())
+	return cert.WriteExpiry(ctx, r, log, fs, proxyTLS, args[0], now())
 }
 
 // proxyTLS is where this machine's proxy takes TLS: the port its container publishes on every address.
