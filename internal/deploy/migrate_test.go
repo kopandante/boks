@@ -416,7 +416,7 @@ func TestBootProxyRunsTheCertificateStepUnderTheLock(t *testing.T) {
 	f := newFake()
 	f.out[proxyState] = caddyUp
 	ran := -1
-	err := BootProxy(context.Background(), f, io.Discard, "img", func() error {
+	err := BootProxy(context.Background(), f, io.Discard, "img", true, func() error {
 		ran = len(f.calls)
 		return errors.New("reload refused")
 	})
@@ -431,7 +431,7 @@ func TestBootProxyRunsTheCertificateStepUnderTheLock(t *testing.T) {
 	g := newFake()
 	g.out[proxyState] = "running\t" // kamal-proxy: the boot refuses
 	called := false
-	if err := BootProxy(context.Background(), g, io.Discard, "img", func() error { called = true; return nil }); err == nil || called {
+	if err := BootProxy(context.Background(), g, io.Discard, "img", true, func() error { called = true; return nil }); err == nil || called {
 		t.Errorf("want the boot's refusal and no step: %v %v", err, called)
 	}
 }

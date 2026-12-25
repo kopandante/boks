@@ -178,7 +178,7 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 		return noHealthcheck(cfg)
 	}
 	if routed {
-		if err := bootProxy(ctx, r, log, cfg.App, cfg.ProxyImage, o); err != nil {
+		if err := bootProxy(ctx, r, log, cfg.App, cfg.ProxyImage, cfg.ProxyImageNamed, o); err != nil {
 			return err
 		}
 		// Caddy refuses a config that names a certificate file the server lacks — the switch would

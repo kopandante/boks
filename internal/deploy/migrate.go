@@ -56,7 +56,7 @@ func MigrateProxy(ctx context.Context, r remote.Runner, log io.Writer, image str
 		case kind == proxy.Kind:
 			// Caddy is in place, and may have served for days: kamal-proxy's routes are stale by now, so a
 			// failure here does not put it back on its own.
-			if err := proxy.Boot(ctx, r, log, image); err != nil {
+			if err := proxy.Boot(ctx, r, log, image, false); err != nil {
 				return fmt.Errorf("Caddy did not come up: %w\nCaddy may still be serving: run `boks proxy migrate` again once the cause is fixed. "+
 					"kamal-proxy waits stopped as %s with routes that may be stale by now — put it back (`docker rm -f %s; docker rename %s %s; docker start %s`) "+
 					"only if Caddy cannot serve", err, asideName, proxy.Container, asideName, proxy.Container, proxy.Container)
@@ -86,7 +86,7 @@ func MigrateProxy(ctx context.Context, r remote.Runner, log io.Writer, image str
 		return nil
 	case kind == proxy.Kind:
 		fmt.Fprintln(log, "the proxy is Caddy already")
-		return proxy.Boot(ctx, r, log, image)
+		return proxy.Boot(ctx, r, log, image, false)
 	case state != "running":
 		// kamal-proxy stopped under its own name: a migration cut after stopping it and before moving it
 		// aside, or a stop by hand. Its routes are read from it, and it is what serves until Caddy
@@ -170,7 +170,7 @@ func MigrateProxy(ctx context.Context, r remote.Runner, log io.Writer, image str
 		// The rename may have gone through with its answer lost: kamal-proxy is looked for under both names.
 		return errors.Join(fmt.Errorf("moving kamal-proxy aside: %w", err), restoreKamal(context.WithoutCancel(ctx), r, log))
 	}
-	if err := proxy.Boot(ctx, r, log, image); err != nil {
+	if err := proxy.Boot(ctx, r, log, image, false); err != nil {
 		return errors.Join(fmt.Errorf("Caddy did not come up: %w", err), restoreKamal(context.WithoutCancel(ctx), r, log))
 	}
 	best(ctx, r, log, "docker", "rm", asideName)

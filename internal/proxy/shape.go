@@ -223,7 +223,7 @@ func probeOf(match, rules, deny string) []byte {
 }
 
 // checkModule refuses a running proxy whose Caddy lacks module. A proxy that is not running is left to
-// the boot or the upgrade that creates it from the image the config names.
+// the boot or the upgrade that creates it.
 func checkModule(ctx context.Context, r remote.Runner, module, lacks string) error {
 	state, kind, err := State(ctx, r)
 	if err != nil || state != "running" || kind != Kind {
