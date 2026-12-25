@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -455,7 +457,7 @@ func TestStopFirstStopsTheOldCopyBeforeTheNewOneStarts(t *testing.T) {
 	opened := f.writeAt(journal, `"action":"deploy"`)
 	stop, confirmed := f.callAt("docker stop demo-v1-1"), f.callAt(isRunningQuery+"demo-v1-1")
 	run, probed := f.callAt("docker run"), f.callAt(probe+"http://"+newCopy+":3000/up")
-	route, given := f.callAt(reloadVia), f.lastAt(admitGive("demo"))
+	route, given := f.callAt(reloadVia), f.lastAt(admitGive("demo", "150"))
 	if opened < 0 || opened > stop || stop > confirmed || confirmed > run || run > probed || probed > route || route > given {
 		t.Errorf("want journal < stop < confirmed < run < probe < route < admission given back: %d %d %d %d %d %d %d\n%v",
 			opened, stop, confirmed, run, probed, route, given, f.calls)
@@ -746,7 +748,11 @@ func TestARouteGoesBackToTheCopyThatServedIt(t *testing.T) {
 func TestAdmissionRecognizesItsOwnLock(t *testing.T) {
 	f := routedFake(t)
 	f.fail["ln -sn"] = errors.New("connection reset")
-	f.out["sh -c readlink /tmp/boks.admit.lock"] = "demo.1700000000000000000"
+	f.onRun = func(cmd string) {
+		if token, ok := strings.CutPrefix(cmd, "ln -sn "); ok {
+			f.out["sh -c readlink /tmp/boks.admit.lock"] = strings.TrimSuffix(token, " /tmp/boks.admit.lock")
+		}
+	}
 	o := fixed
 	o.Poll, o.AdmitWait = time.Millisecond, 5*time.Millisecond
 	if err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", o); err != nil {
@@ -1182,5 +1188,110 @@ func TestRollbackSaysWhenItDropsTheCommand(t *testing.T) {
 		if !strings.Contains(out.String(), c.want) || strings.Contains(out.String(), c.not) {
 			t.Errorf("config %q, recorded %q: want %q and not %q: %s", c.config, c.recorded, c.want, c.not, out.String())
 		}
+	}
+}
+
+// A deploy says in its lock how long its own settings let it wait under it, and a neighbour waits that long
+// beside its own bound: a stop-first deploy of two ports and a deploy_timeout of 3m is alive after five
+// minutes, and "clear its lock" would be the wrong advice (boks#53).
+func TestTheAdmissionLockSaysHowLongItMayBeHeld(t *testing.T) {
+	twoPorts := "ports:\n  - {name: web, port: 80, host: a.example.com}\n  - {name: api, port: 81, host: b.example.com}\n"
+	base := "app: demo\nimage: ghcr.io/x/demo\nservers: [h]\ndeploy_timeout: 3m\n"
+	for name, c := range map[string]struct {
+		yaml string
+		want []string
+	}{
+		// The proxy's boot says nothing. Then the copy that stops and the new one that may have to, 45s
+		// each, and 3m for each port.
+		"stop-first": {base + "replace: stop-first\n" + twoPorts, []string{admitToken("demo", nil), admitToken("demo", []string{"450"})}},
+		// The start of the copy waits for nothing; the switch asks its health once more.
+		"overlap": {base + twoPorts, []string{admitToken("demo", nil), admitToken("demo", nil), admitToken("demo", []string{"360"})}},
+	} {
+		f := routedFake(t)
+		if name == "stop-first" {
+			f = stopFirstFake(t)
+		}
+		if err := Run(context.Background(), f, io.Discard, parse(t, c.yaml), "v2", fixed); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var got []string
+		for _, call := range f.calls {
+			if token, ok := strings.CutPrefix(call, "ln -sn demo."); ok {
+				got = append(got, "demo."+strings.TrimSuffix(token, " "+admitLock))
+			}
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: locks %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+func TestANeighbourWaitsAsLongAsTheHolderSays(t *testing.T) {
+	for _, c := range []struct {
+		token string
+		least time.Duration
+	}{
+		{"convex.1699999999000000000.1", time.Second},
+		{"convex.1699999999000000000", 0},     // an earlier boks's
+		{"convex.1699999999000000000.x", 0},   // no boks's
+		{"convex.1699999999000000000.1.1", 0}, // nor this
+	} {
+		f := routedFake(t)
+		f.fail["ln -sn"] = errors.New("File exists")
+		f.out["sh -c readlink "+admitLock] = c.token
+		o := fixed
+		o.Poll, o.AdmitWait = time.Millisecond, 5*time.Millisecond
+		start := time.Now()
+		err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", o)
+		took := time.Since(start)
+		if want := "for over " + (c.least + o.AdmitWait).String(); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v, want %q", c.token, err, want)
+		}
+		if took < c.least+o.AdmitWait {
+			t.Errorf("%s: gave up after %s", c.token, took)
+		}
+	}
+}
+
+// The wait is for one holder: a queue of deploys, each within its time, is not one that hangs.
+func TestTheAdmissionWaitStartsAnewWithEachHolder(t *testing.T) {
+	f := routedFake(t)
+	f.fail["ln -sn"] = errors.New("File exists")
+	start := time.Now()
+	f.onRun = func(cmd string) {
+		switch n := time.Since(start) / (100 * time.Millisecond); {
+		case n >= 4:
+			delete(f.fail, "ln -sn")
+		default:
+			f.out["sh -c readlink "+admitLock] = fmt.Sprintf("convex.%d", 1699999999000000000+int64(n))
+		}
+	}
+	o := fixed
+	o.Poll, o.AdmitWait = time.Millisecond, 250*time.Millisecond
+	if err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", o); err != nil {
+		t.Fatalf("four holders of 100ms each, none past the wait: %v", err)
+	}
+}
+
+// A connection dropped while the failed copy stops leaves docker stopping it: it is asked again, and not
+// removed by force in the middle of its last work (a mail worker's send, boks#225).
+func TestACutStopOfTheFailedCopyIsAskedAgainBeforeItIsRemoved(t *testing.T) {
+	f := newFake()
+	f.out["docker ps -a --filter name=^"+newCopy+"$"] = newCopy + "\tdemo"
+	stops, stoppedAt := 0, -1
+	f.onRun = func(cmd string) {
+		if cmd != "docker stop "+newCopy {
+			return
+		}
+		if stops++; stops == 1 {
+			f.fail["docker stop"] = errors.New("connection reset")
+		} else {
+			delete(f.fail, "docker stop")
+			stoppedAt = len(f.calls)
+		}
+	}
+	discard(context.Background(), f, io.Discard, "demo", newCopy)
+	if removed := f.at("docker rm -f -v " + newCopy); stops != 2 || removed < stoppedAt {
+		t.Errorf("want the stop asked twice, then the removal: %v", f.calls)
 	}
 }

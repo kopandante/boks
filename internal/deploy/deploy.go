@@ -37,7 +37,7 @@ type Options struct {
 	// drained, and the server's admission lock tried again; zero means once a second.
 	Poll time.Duration
 	// AdmitWait is how long to wait for another deploy on the server to finish admitting its
-	// container; zero means five minutes.
+	// container, beside the time its lock says it may take; zero means five minutes.
 	AdmitWait time.Duration
 	// Force lifts, for `boks server apply` and `rollback`, the refusal to leave a site whose own token
 	// check is gone without the proxy's (CheckGateTransition) — an emergency's override; and, for
@@ -293,7 +293,11 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if slices.Contains(names(old), name) {
 		return fmt.Errorf("a container named %s already exists (the same tag was deployed less than a second ago); retry in a second", name)
 	}
-	adm, err := admit(ctx, r, log, cfg.App, o)
+	var hold time.Duration
+	if stopFirst {
+		hold = stopFirstHold(cfg, len(live))
+	}
+	adm, err := admitFor(ctx, r, log, cfg.App, hold, o)
 	if err != nil {
 		return err
 	}
@@ -334,7 +338,7 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	// can wait. Left unrecorded, the serving copy would be one the server's memory does not know.
 	commit := context.WithoutCancel(ctx)
 	if dropRoutes {
-		err := underAdmission(commit, r, log, cfg.App, o, nil, func() error {
+		err := underAdmission(commit, r, log, cfg.App, 0, o, nil, func() error {
 			_, err := proxy.SetRoutes(commit, r, log, cfg.App, nil)
 			return err
 		})
@@ -630,7 +634,9 @@ func discard(ctx context.Context, r remote.Runner, log io.Writer, app, name stri
 	fmt.Fprintf(log, "remove %s\n", name)
 	// No -t: the copy stops with its own stop_timeout even when no route reached it. A worker takes jobs
 	// from its queue as soon as it starts, and one killed mid-send sends the mail twice (boks#91).
-	best(ctx, r, log, "docker", "stop", name)
+	if err := stopCopy(ctx, r, name); err != nil {
+		fmt.Fprintf(log, "warning: %v\n", err)
+	}
 	// -v takes the copy's anonymous volumes (an image's VOLUME with no named volume over it) along:
 	// nothing reuses them — a rollback starts a new container from the snapshot — and left behind
 	// they pile up with every deploy. Named volumes stay.
@@ -857,14 +863,8 @@ func stopAll(ctx context.Context, r remote.Runner, log io.Writer, live []string)
 	for _, c := range live {
 		fmt.Fprintf(log, "stop %s\n", c)
 		stopped = append(stopped, c)
-		if _, err := r.Run(ctx, "docker", "stop", c); err != nil {
-			// A failed call does not say the stop failed: the connection can drop after docker took it,
-			// and the container goes on shutting down. Bringing it back then would be a `docker start`
-			// that does nothing while it still runs, and it would die right after. Asked again, `docker
-			// stop` waits for that shutdown to end — and if it says so, the stop happened after all.
-			if _, again := r.Run(ctx, "docker", "stop", c); again != nil && !noContainer(again) {
-				return stopped, fmt.Errorf("could not stop %s, so the new version was not started: %w", c, err)
-			}
+		if err := stopCopy(ctx, r, c); err != nil {
+			return stopped, fmt.Errorf("could not stop %s, so the new version was not started: %w", c, err)
 		}
 		if up, err := isRunning(ctx, r, c); noContainer(err) {
 			fmt.Fprintf(log, "%s is gone: another run removed it\n", c)
@@ -874,6 +874,22 @@ func stopAll(ctx context.Context, r remote.Runner, log io.Writer, live []string)
 		}
 	}
 	return stopped, nil
+}
+
+// stopCopy stops container c; one that is gone is stopped. A failed call does not say the stop failed: the
+// connection can drop after docker took it, and the container goes on shutting down. Brought back then, it
+// would get a `docker start` that does nothing while it still runs, and die right after; removed by force, it
+// would be killed in the middle of its last work. Asked again, `docker stop` waits for that shutdown to end —
+// and if it says so, the stop happened after all.
+func stopCopy(ctx context.Context, r remote.Runner, c string) error {
+	_, err := r.Run(ctx, "docker", "stop", c)
+	if err == nil || noContainer(err) {
+		return nil
+	}
+	if _, again := r.Run(ctx, "docker", "stop", c); again == nil || noContainer(again) {
+		return nil
+	}
+	return err
 }
 
 // noContainer says whether err is docker's answer that there is no such container.
@@ -1836,7 +1852,7 @@ func awaitPort(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 // to a stopped copy until the rest of the cleanup is done.
 func switchRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, name string, o Options, adm *admission, g *guard) (bool, error) {
 	touched := false
-	err := underAdmission(ctx, r, log, cfg.App, o, adm, func() error {
+	err := underAdmission(ctx, r, log, cfg.App, healthWait(cfg), o, adm, func() error {
 		if err := awaitReady(ctx, r, log, cfg, name, o.Poll); err != nil {
 			return err
 		}
@@ -1865,18 +1881,18 @@ func switchRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *conf
 // even when the files say nothing changed: the failed reload may have gone through.
 func restoreRoutes(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, o Options, adm *admission, was []proxy.Route) error {
 	fmt.Fprintf(log, "proxy: putting the routes of %s back\n", cfg.App)
-	return underAdmission(ctx, r, log, cfg.App, o, adm, func() error {
+	return underAdmission(ctx, r, log, cfg.App, 0, o, adm, func() error {
 		return proxy.RestoreRoutes(ctx, r, log, cfg.App, was)
 	})
 }
 
 // underAdmission runs fn under the server's admission lock: adm when the caller holds it, otherwise
-// taken for fn alone.
-func underAdmission(ctx context.Context, r remote.Runner, log io.Writer, app string, o Options, adm *admission, fn func() error) error {
+// taken for fn alone, which waits for the app no longer than hold (admitFor).
+func underAdmission(ctx context.Context, r remote.Runner, log io.Writer, app string, hold time.Duration, o Options, adm *admission, fn func() error) error {
 	if adm != nil && adm.held {
 		return fn()
 	}
-	a, err := admit(ctx, r, log, app, o)
+	a, err := admitFor(ctx, r, log, app, hold, o)
 	if err != nil {
 		return err
 	}

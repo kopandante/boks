@@ -337,11 +337,16 @@ const isRunningQuery = "docker container inspect --format {{.State.Running}} "
 
 // admitTake and admitGive are the commands that take and give back the server's admission lock for
 // a run of app at the fixed time.
-func admitTake(app string) string {
-	return "ln -sn " + app + ".1700000000000000000 /tmp/boks.admit.lock"
+func admitTake(app string, seconds ...string) string {
+	return "ln -sn " + admitToken(app, seconds) + " /tmp/boks.admit.lock"
 }
-func admitGive(app string) string {
-	return `sh -c [ "$(readlink /tmp/boks.admit.lock)" = '` + app + `.1700000000000000000' ] && rm -f /tmp/boks.admit.lock || true`
+func admitGive(app string, seconds ...string) string {
+	return `sh -c [ "$(readlink /tmp/boks.admit.lock)" = '` + admitToken(app, seconds) + `' ] && rm -f /tmp/boks.admit.lock || true`
+}
+
+// admitToken is the lock's token at the fixed time; seconds is how long the run says it may hold it, if it does.
+func admitToken(app string, seconds []string) string {
+	return strings.Join(append([]string{app, "1700000000000000000"}, seconds...), ".")
 }
 
 // Pipe records what an upload would have written: the deploy's env-file goes through
@@ -503,7 +508,7 @@ func TestRunHappyPath(t *testing.T) {
 		rejoinCall("demo-v2-1700000000", "demo"),
 		// One reload moves every route, under the lock again: the config is every app's. The copy is asked
 		// once more right before it, whatever was done to it since.
-		admitTake("demo"),
+		admitTake("demo", "60"),
 		probe + "http://demo-v2-1700000000:3000/up" + probeEnd,
 		fragsRead,
 		// The gate's host rule asked again under the lock, then the policy the config is assembled with.
@@ -514,7 +519,7 @@ func TestRunHappyPath(t *testing.T) {
 		proxyProbe,
 		reloadVia,
 		"mv .boks/_proxy/caddy.next.json .boks/_proxy/caddy.json",
-		admitGive("demo"),
+		admitGive("demo", "60"),
 		// The old copy finishes what the proxy still holds for it before it goes.
 		upstreams,
 		// Recorded, the image needs no claim any more.
@@ -633,7 +638,7 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
 		applied + "; then echo present; cat '.boks/_proxy/caddy.json'; else echo absent; fi",
 		"docker ps --filter label=boks.app=bot --format {{.Names}}",
-		admitTake("bot"),
+		admitTake("bot", "92"),
 		netOwnerQuery("boks-bot"),
 		boxesQuery,
 		"docker network create --label boks.app=bot boks-bot",
@@ -652,7 +657,7 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"docker inspect --format {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} bot-v2-1700000000",
 		"unguard bot-v2-1700000000",
 		// In stop-first the admission lasts until the new copy is up.
-		admitGive("bot"),
+		admitGive("bot", "92"),
 		"rm -f .boks/_pulling/claim",
 		cronClear("bot"),
 		// Recorded: no proxy routes to the app, so the proxy is not left on its network — asked under

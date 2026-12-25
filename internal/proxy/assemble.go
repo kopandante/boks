@@ -191,6 +191,14 @@ func ServerConfig(ctx context.Context, r remote.Runner, in []byte) ([]byte, erro
 func CandidateConfig(ctx context.Context, r remote.Runner, in []byte) ([]byte, error) {
 	var c candidate
 	if err := strict(in, &c); err != nil {
+		// Every boks that asks with a candidate names the policy in it. Without one it is the bare policy the
+		// first boks with `check` sent (boks#164): the asker is the older, and no pin of the server helps it.
+		var named struct {
+			Policy json.RawMessage `json:"policy"`
+		}
+		if json.Unmarshal(in, &named) == nil && named.Policy == nil {
+			return nil, fmt.Errorf("reading the policy to check: %w; the boks that asks is older than this one, so run the command with a newer boks", err)
+		}
 		return nil, fmt.Errorf("reading the policy to check: %w; this boks is older than the one that asks", err)
 	}
 	p, err := strictPolicy(c.Policy, "the policy")

@@ -23,8 +23,8 @@ import (
 // cannot be some app's deploy lock.
 const admitLock = "/tmp/boks.admit.lock"
 
-// defaultAdmitWait is how long a deploy waits for another one to finish admitting its container. A
-// stop-first admission lasts until the new copy is healthy, so it is minutes, not seconds.
+// defaultAdmitWait is how long a run waits for one holder of the lock beside what the holder's token says
+// its own settings let it wait (heldFor): for what no setting bounds, and for a token that says nothing.
 const defaultAdmitWait = 5 * time.Minute
 
 // memoryReserve is what the check keeps free for what is not an app container: the proxy, dockerd,
@@ -101,11 +101,22 @@ func bootProxy(ctx context.Context, r remote.Runner, log io.Writer, holder, imag
 	return proxy.Boot(ctx, r, log, image, named)
 }
 
-// admit takes the server's admission lock, waiting for another deploy to finish with it. The token
-// is this run's alone, so a run whose lock was cleared by hand and taken by another cannot later
-// remove the lock that is no longer its own.
+// admit takes the server's admission lock for a run that waits for nothing of the app's under it.
 func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Options) (*admission, error) {
+	return admitFor(ctx, r, log, app, 0, o)
+}
+
+// admitFor takes the server's admission lock, waiting for another deploy to finish with it. The token
+// is this run's alone, so a run whose lock was cleared by hand and taken by another cannot later
+// remove the lock that is no longer its own. hold is how long the app's own settings let this run wait under
+// the lock; the token says it, `app.nanos.seconds`, since only the holder knows, and a neighbour that gave up
+// earlier would advise to clear the lock of a live deploy (boks#53). A boks that does not know the third part
+// reads the app before the first dot, as every boks does.
+func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, hold time.Duration, o Options) (*admission, error) {
 	token := app + "." + strconv.FormatInt(o.Now().UnixNano(), 10)
+	if hold > 0 {
+		token += "." + strconv.FormatInt(int64((hold+time.Second-1)/time.Second), 10)
+	}
 	wait := o.AdmitWait
 	if wait <= 0 {
 		wait = defaultAdmitWait
@@ -114,7 +125,9 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 	if poll <= 0 {
 		poll = time.Second
 	}
-	deadline := time.Now().Add(wait)
+	// The wait is for one holder: when another takes the lock over, it starts anew, or that one would be
+	// said to have held it all along.
+	deadline, limit, seen := time.Now().Add(wait), wait, ""
 	waiting, vanished, tookBack := "", 0, false
 	for {
 		_, err := r.Run(ctx, "ln", "-sn", token, admitLock)
@@ -127,11 +140,16 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 			return nil, context.Cause(ctx)
 		}
 		held, _ := r.Run(ctx, "sh", "-c", "readlink "+admitLock+" 2>/dev/null || true")
+		held = strings.TrimSpace(held)
 		// The link may be this run's own: `ln` succeeded and only its answer was lost on the way back.
-		if strings.TrimSpace(held) == token {
+		if held == token {
 			return &admission{r: r, log: log, token: token, held: true}, nil
 		}
-		owner := ownerApp(strings.TrimSpace(held))
+		if held != "" && held != seen {
+			seen, limit = held, wait+heldFor(held)
+			deadline = time.Now().Add(limit)
+		}
+		owner := ownerApp(held)
 		// The caller holds this app's deploy lock, so a lock this app holds under another token is
 		// a leftover of an earlier run whose release did not get through: it is taken back.
 		// Once: a leftover that cannot be removed is waited for and named like any other lock. A proxy
@@ -139,7 +157,7 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 		// lock is never taken back, only waited for.
 		if owner == app && app != proxyHolder && !tookBack {
 			fmt.Fprintf(log, "taking back the admission lock an earlier run of %s left behind\n", app)
-			removeAdmitLock(ctx, r, log, strings.TrimSpace(held))
+			removeAdmitLock(ctx, r, log, held)
 			tookBack = true
 			continue
 		}
@@ -168,10 +186,10 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 			// Not having let go in this long does not prove the owner died, so the lock is not taken over.
 			if owner == proxyHolder {
 				return nil, fmt.Errorf("a `boks proxy` (boot, upgrade, migrate, unban), `boks cert` or `boks server` run has held the admission lock %s for over %s; "+
-					"if none is running, `boks unlock` clears it", admitLock, wait)
+					"if none is running, `boks unlock` clears it", admitLock, limit)
 			}
 			return nil, fmt.Errorf("the deploy of %s has held the admission lock %s for over %s; "+
-				"if no deploy of %s is running, `boks unlock` in that app clears it", owner, admitLock, wait, owner)
+				"if no deploy of %s is running, `boks unlock` in that app clears it", owner, admitLock, limit, owner)
 		}
 		select {
 		case <-ctx.Done():
@@ -185,6 +203,37 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 func ownerApp(token string) string {
 	app, _, _ := strings.Cut(token, ".")
 	return app
+}
+
+// heldFor is how long the holder of a lock token may wait under it by its own settings; 0 when the token does
+// not say, as an earlier boks's or that of a run with nothing to wait for.
+func heldFor(token string) time.Duration {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return 0
+	}
+	n, err := strconv.ParseInt(parts[2], 10, 32)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
+// healthWait is the longest a deploy of cfg waits for its new copy: deploy_timeout for each port in turn
+// (awaitReady), or once for an app without any (waitHealthy).
+func healthWait(cfg *config.Config) time.Duration {
+	d, err := time.ParseDuration(cfg.DeployTimeout)
+	if err != nil {
+		return 0
+	}
+	return d * time.Duration(max(len(cfg.Ports), 1))
+}
+
+// stopFirstHold is the longest a stop-first deploy of cfg over n running copies waits under the admission
+// lock: for each of them to stop, for the new copy, and, when that one fails, for it to stop too. A running
+// copy has the stop_timeout it was started with, not cfg's, so the longest one there may be is counted.
+func stopFirstHold(cfg *config.Config, n int) time.Duration {
+	return time.Duration(n+1)*config.MaxStopTimeout + healthWait(cfg)
 }
 
 // release gives the lock back if this run still holds it. It is safe to call more than once.
