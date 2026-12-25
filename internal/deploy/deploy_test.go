@@ -7,6 +7,7 @@ import (
 	"github.com/kopandante/boks/internal/proxy/attachsim"
 	"io"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -232,6 +233,8 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 
 func isSwapBack(cmd string) bool { return strings.HasPrefix(cmd, "sh -c "+remote.Unstoppable) }
 
+var quotedArg = regexp.MustCompile(`'([^']*)'`)
+
 // swappedBack is bringBackRule on a server where nothing fails for longer than a moment and the lock is
 // free: its docker commands go through run. The rule itself is run by a shell in bringback_test.go.
 func swappedBack(script string, run func(...string) (string, error)) (string, error) {
@@ -250,8 +253,8 @@ func swappedBack(script string, run func(...string) (string, error)) (string, er
 	}
 	_, line, _ := strings.Cut(script, "\nset --")
 	line, _, _ = strings.Cut(line, "\n")
-	for _, c := range strings.Fields(line) {
-		back = append(back, strings.Trim(c, "'"))
+	for _, c := range quotedArg.FindAllStringSubmatch(line, -1) {
+		back = append(back, c[1])
 	}
 	if name := set("new"); name != "" {
 		ask("docker", "stop", name)
