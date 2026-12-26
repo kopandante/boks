@@ -125,9 +125,17 @@ func tokenMark(tok string) string {
 	return `cars-token;desc="` + refusedNonce(tok) + `"`
 }
 
+// maxMarked is the longest token whose nonce goes into the mark. The proxy's longest, with a fingerprint and an
+// IPv6 address, is under 300 bytes; a header may bring a megabyte that nobody signed, and decoding that JSON
+// costs forty times its size in memory (review of boks#268).
+const maxMarked = 1 << 10
+
 // refusedNonce is the nonce of a token not verified; "" for one the sites do not write.
 func refusedNonce(tok string) string {
-	enc, _, _ := strings.Cut(tok, ".")
+	enc, _, ok := strings.Cut(tok, ".")
+	if !ok || len(tok) > maxMarked {
+		return ""
+	}
 	raw, err := decodePayload(enc)
 	if err != nil {
 		return ""

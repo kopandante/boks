@@ -80,6 +80,38 @@ func TestTokenMarkOfForgedToken(t *testing.T) {
 	}
 }
 
+// A token longer than any the sites write is not read for its nonce, on the refusal's path that nobody has to
+// sign for; the longest the proxy issues is well within the bound.
+func TestTokenMarkBound(t *testing.T) {
+	h := enforcing(t, &Handler{}, time.Now())
+	of := func(size int) string {
+		enc := base64.RawURLEncoding.EncodeToString([]byte(`{"iat":1,"nonce":"0123456789abcdef"}`))
+		return enc + "." + strings.Repeat("x", size-len(enc)-1)
+	}
+	for _, c := range []struct {
+		size  int
+		nonce string
+	}{{maxMarked, "0123456789abcdef"}, {maxMarked + 1, ""}, {900 << 10, ""}} {
+		w := serve(t, h, withCookie(request("GET", picture, visitor), of(c.size)))
+		if got := w.Header().Get("Server-Timing"); w.Code != 401 || got != `cars-token;desc="`+c.nonce+`"` {
+			t.Errorf("%d bytes: %d %q", c.size, w.Code, got)
+		}
+	}
+	if n := len(h.sign(fp, "2001:0db8:85a3:0000:0000:8a2e:0370:7334")); n > 300 {
+		t.Errorf("the longest token issued is %d bytes", n)
+	}
+	// Without a dot it is no token of the sites, and their own mark is empty too.
+	whole, _, _ := strings.Cut(of(100), ".")
+	if w := serve(t, h, withCookie(request("GET", picture, visitor), whole)); w.Header().Get("Server-Timing") != `cars-token;desc=""` {
+		t.Errorf("no dot: %q", w.Header().Get("Server-Timing"))
+	}
+	// Refusing a long one costs no more than its signature did: its decoding alone took forty times its size.
+	tok := base64.RawURLEncoding.EncodeToString([]byte(`{"iat":1,"nonce":"0123456789abcdef","a":[`+strings.Repeat("1,", 100<<10)+`1]}`)) + ".x"
+	if n := testing.AllocsPerRun(5, func() { tokenMark(tok) }); n > 5 {
+		t.Errorf("%v allocations for the mark of a %d-byte token", n, len(tok))
+	}
+}
+
 // A refusal the token is not the reason of carries no mark: by it the browser would ask again for what will
 // not pass.
 func TestOtherRefusalsUnmarked(t *testing.T) {
