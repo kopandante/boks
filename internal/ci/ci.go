@@ -40,6 +40,9 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	g := &gate{slots: c.Slots}
 	if m := c.Memory; m != nil {
 		m.meminfo = "/proc/meminfo"
+		if err := m.fits(c.Roles); err != nil {
+			return err
+		}
 		g.room = func(weight, fresh int) bool {
 			ok, err := m.room(weight, fresh)
 			if err != nil {

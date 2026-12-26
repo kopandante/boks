@@ -12,30 +12,44 @@ import (
 )
 
 func TestGateOrder(t *testing.T) {
-	g := &gate{slots: 3}
-	a := g.enter(2, false)
-	heavy := g.enter(3, false)
-	light := g.enter(1, false)
-	main := g.enter(1, true)
-	free := g.enter(0, false)
-	if !a.granted || heavy.granted || light.granted || !main.granted == (g.used == 3) || !free.granted {
-		t.Fatalf("a %v heavy %v light %v main %v free %v used %d", a.granted, heavy.granted, light.granted, main.granted, free.granted, g.used)
-	}
-	g.leave(a)
-	g.leave(main)
-	if !heavy.granted || light.granted {
-		t.Error("the light one slipped past the heavy one")
-	}
-	g.leave(heavy)
-	g.leave(heavy) // twice is once
-	if !light.granted || g.used != 1 {
-		t.Errorf("light %v used %d", light.granted, g.used)
-	}
-	huge := g.enter(9, false)
-	g.leave(light)
-	if !huge.granted {
-		t.Error("a job heavier than the machine waits for ever")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		g := &gate{slots: 3}
+		a := g.enter(2, false)
+		heavy := g.enter(3, false)
+		light := g.enter(1, false)
+		free := g.enter(0, false)
+		if !a.granted || heavy.granted || !light.granted || !free.granted {
+			t.Fatalf("a %v heavy %v light %v free %v: a light one takes the place the heavy one cannot use", a.granted, heavy.granted, light.granted, free.granted)
+		}
+		time.Sleep(patience)
+		late := g.enter(1, false)
+		g.leave(light)
+		if late.granted {
+			t.Error("light ones pass the heavy one for ever")
+		}
+		first := g.enter(1, true)
+		if !first.granted {
+			t.Error("one that is first waits behind one that is not")
+		}
+		g.leave(a)
+		if heavy.granted || late.granted {
+			t.Error("over the limit, or the place kept for the heavy one is taken")
+		}
+		g.leave(first)
+		if !heavy.granted || late.granted {
+			t.Errorf("heavy %v late %v", heavy.granted, late.granted)
+		}
+		g.leave(heavy)
+		g.leave(heavy) // twice is once
+		if !late.granted || g.used != 1 {
+			t.Errorf("late %v used %d", late.granted, g.used)
+		}
+		huge := g.enter(9, false)
+		g.leave(late)
+		if !huge.granted {
+			t.Error("a job heavier than the machine waits for ever")
+		}
+	})
 }
 
 func TestGateGivesUpAndHoldsOver(t *testing.T) {

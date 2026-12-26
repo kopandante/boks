@@ -23,7 +23,7 @@ type ticket struct {
 	weight  int
 	first   bool
 	granted bool
-	since   time.Time     // when it was granted
+	since   time.Time     // when it entered the queue, then when it was granted
 	ready   chan struct{} // closed once granted
 	gone    chan struct{} // closed once it left the queue without a place
 }
@@ -32,7 +32,7 @@ type ticket struct {
 func (g *gate) enter(weight int, first bool) *ticket {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	t := &ticket{weight: weight, first: first, ready: make(chan struct{}), gone: make(chan struct{})}
+	t := &ticket{weight: weight, first: first, since: time.Now(), ready: make(chan struct{}), gone: make(chan struct{})}
 	if g.slots > 0 {
 		t.weight = min(weight, g.slots) // a job heavier than the machine runs alone, it does not wait for ever
 	}
@@ -57,14 +57,25 @@ func (g *gate) hold(weight int) *ticket {
 }
 
 func (g *gate) grant(t *ticket) {
-	t.granted, t.since = true, time.Now()
-	g.fresh = append(g.fresh, t)
+	t.granted = true
+	g.renew(t)
 	g.used += t.weight
 	close(t.ready)
 }
 
-// pump lets in from the head only: a light job that slipped past a heavy one would keep it waiting for ever.
-// What takes no place does not wait for one.
+// renew starts the time a job is given to take its memory.
+func (g *gate) renew(t *ticket) {
+	t.since = time.Now()
+	if g.room != nil && !slices.Contains(g.fresh, t) {
+		g.fresh = append(g.fresh, t)
+	}
+}
+
+// patience is how long the jobs behind may pass one that has no room yet. Then they stop, and what is freed is kept
+// for it: without the first a heavy job idles the machine, without the second light ones keep it waiting for ever.
+const patience = 5 * time.Minute
+
+// pump lets in what has room, in the order of the queue. What takes no place does not wait for one.
 func (g *gate) pump() {
 	g.queue = slices.DeleteFunc(g.queue, func(t *ticket) bool {
 		if t.weight == 0 {
@@ -72,9 +83,17 @@ func (g *gate) pump() {
 		}
 		return t.granted
 	})
-	for len(g.queue) > 0 && (g.slots == 0 || g.used+g.queue[0].weight <= g.slots) && (g.room == nil || g.room(g.queue[0].weight, g.unsettled())) {
-		g.grant(g.queue[0])
-		g.queue = g.queue[1:]
+	for i := 0; i < len(g.queue); {
+		t := g.queue[i]
+		switch {
+		case (g.slots == 0 || g.used+t.weight <= g.slots) && (g.room == nil || g.room(t.weight, g.unsettled())):
+			g.grant(t)
+			g.queue = slices.Delete(g.queue, i, i+1)
+		case time.Since(t.since) >= patience:
+			return
+		default:
+			i++
+		}
 	}
 }
 
@@ -128,6 +147,7 @@ func (g *gate) weigh(t *ticket, weight int) {
 	defer g.mu.Unlock()
 	if t.granted {
 		g.used += weight - t.weight
+		g.renew(t) // the job starts now, its runner may have been up for long
 	}
 	t.weight = weight
 	g.pump()

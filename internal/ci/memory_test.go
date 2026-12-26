@@ -53,6 +53,35 @@ func TestNextJobKeepsTheReserve(t *testing.T) {
 	})
 }
 
+func TestJobCountsFromItsStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := &gate{room: func(_, fresh int) bool { return fresh < 5 }}
+		runner := g.enter(5, false)
+		time.Sleep(settles)
+		if n := g.unsettled(); n != 0 {
+			t.Fatalf("%d after it settled", n)
+		}
+		g.weigh(runner, 5)
+		if next := g.enter(1, false); next.granted {
+			t.Error("the job of a runner that waited long has taken nothing yet, and does not count")
+		}
+	})
+}
+
+func TestMemoryRefusesARoleThatNeverFits(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "meminfo")
+	if err := os.WriteFile(file, fmt.Appendf(nil, "MemTotal: %d kB\n", 24<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := &Memory{Reserve: 3, meminfo: file}
+	if err := m.fits(map[string]Role{"r": {Weight: 21}}); err != nil {
+		t.Error(err)
+	}
+	if m.fits(map[string]Role{"r": {Weight: 22}}) == nil {
+		t.Error("22 and the reserve of 3 pass on 24 GiB")
+	}
+}
+
 func TestMemoryFailsLoudly(t *testing.T) {
 	if _, err := (&Memory{meminfo: "/nonexistent"}).room(1, 0); err == nil {
 		t.Error("no error without meminfo")
