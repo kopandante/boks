@@ -48,6 +48,10 @@ const (
 	// once it has loaded the firewall.
 	hairpinScript = "/usr/local/lib/boks/hairpin.sh"
 	hairpinDropIn = "/etc/systemd/system/nftables.service.d/boks-hairpin.conf"
+	// hairpinRetry is how long CheckHairpin goes on asking the hosts that did not answer at first, the
+	// pauses included. A firewall that drops costs a request its 5 s of silence: time for two more.
+	hairpinRetry = 15 * time.Second
+	hairpinPause = 2 * time.Second
 )
 
 // hairpinFacts reads, without changing anything, what EnsureHairpin decides on: key=value lines, the
@@ -306,6 +310,10 @@ func ensureHairpin(ctx context.Context, r remote.Runner, log io.Writer) error {
 // Any answer of the proxy passes: a status, or a TLS alert from a Caddy that has no certificate for
 // the host yet. No answer — a timeout, a refusal — is an error naming what the container got.
 //
+// One request is not enough to say so: a proxy that reloads, for this deploy or a neighbour's, breaks
+// the connections of that moment (hb-sites, 2026-12-26, #263). The hosts without an answer are asked
+// again, hairpinPause apart, for no longer than hairpinRetry.
+//
 // One container asks for every host, from the image of the server's proxy, which is there and has
 // wget. wget's -T bounds a silence, not the download, so timeout bounds each request: a host that
 // streams at / has printed its status by then.
@@ -314,7 +322,7 @@ func CheckHairpin(ctx context.Context, r remote.Runner, log io.Writer, cfg *conf
 	if len(hosts) == 0 {
 		return nil
 	}
-	img, err := r.Run(ctx, "docker", "inspect", "-f", "{{.Image}}", proxy.Container)
+	image, err := r.Run(ctx, "docker", "inspect", "-f", "{{.Image}}", proxy.Container)
 	if err != nil {
 		return fmt.Errorf("reading the proxy's image for the hairpin check: %w", err)
 	}
@@ -322,18 +330,75 @@ func CheckHairpin(ctx context.Context, r remote.Runner, log io.Writer, cfg *conf
 	if err != nil {
 		return err
 	}
-	network := config.AppNetwork(cfg.App)
+	img, network := strings.TrimSpace(image), config.AppNetwork(cfg.App)
+	// got is what the container got for each host still without an answer, the first time it asked.
+	got, err := askHairpin(ctx, r, img, network, addr, hosts, 0)
+	if err != nil {
+		return err
+	}
+	left := hosts
+	for end := time.Now().Add(hairpinRetry); ; {
+		var silent []string
+		for _, h := range left {
+			if proxyAnswered(got[hairpinURL(h)]) {
+				fmt.Fprintf(log, "hairpin: %s answers a container on %s at %s\n", hairpinURL(h), network, addr)
+				continue
+			}
+			silent = append(silent, h)
+		}
+		left = silent
+		limit := (time.Until(end) - hairpinPause).Truncate(time.Second)
+		if len(left) == 0 || limit <= 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(hairpinPause):
+		}
+		again, err := askHairpin(ctx, r, img, network, addr, left, limit)
+		if err != nil {
+			return err
+		}
+		for url, out := range again {
+			if proxyAnswered(out) {
+				got[url] = out
+			}
+		}
+	}
+	var failed []string
+	for _, h := range left {
+		failed = append(failed, fmt.Sprintf("%s: %s", hairpinURL(h), strings.Join(strings.Fields(got[hairpinURL(h)]), " ")))
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("the release serves, but a container on %s gets no answer from this server's proxy at %s for:\n  %s\n"+
+			"once a host's name points at this server, an app that calls it (Convex Auth, server-side rendering) fails the same way. "+
+			"The server's firewall drops containers' connections to its own addresses: `boks server apply` puts the rule back",
+			network, addr, strings.Join(failed, "\n  "))
+	}
+	return nil
+}
+
+// askHairpin has one container on network ask each of hosts once, at addr, and returns what it printed
+// for each. A limit, whole seconds, bounds all the requests together; without one each has its own only.
+func askHairpin(ctx context.Context, r remote.Runner, img, network, addr string, hosts []string, limit time.Duration) (map[string]string, error) {
 	args := []string{"docker", "run", "--rm", "--pull", "never", "--network", network}
 	var script strings.Builder
 	for _, h := range hosts {
-		url := "https://" + h + "/"
+		url := hairpinURL(h)
 		args = append(args, "--add-host", h+":"+addr)
 		fmt.Fprintf(&script, "echo %s; timeout 20 wget --no-check-certificate -S -O /dev/null -T 5 %s 2>&1; ", remote.Quote(hairpinMark+url), remote.Quote(url))
 	}
 	script.WriteString("true")
-	out, err := r.Run(ctx, append(args, "--entrypoint", "sh", strings.TrimSpace(img), "-c", script.String())...)
+	run := script.String()
+	if limit > 0 {
+		// The shell outside is the container's first process: once timeout has ended the one inside, it
+		// exits, and the container ends with the request that was still running.
+		run = fmt.Sprintf("timeout %d sh -c %s; true", int(limit.Seconds()), remote.Quote(run))
+	}
+	out, err := r.Run(ctx, append(args, "--entrypoint", "sh", img, "-c", run)...)
 	if err != nil {
-		return fmt.Errorf("running the hairpin check: %w", err)
+		return nil, fmt.Errorf("running the hairpin check: %w", err)
 	}
 	got := map[string]string{}
 	url := ""
@@ -344,22 +409,7 @@ func CheckHairpin(ctx context.Context, r remote.Runner, log io.Writer, cfg *conf
 		}
 		got[url] += line + "\n"
 	}
-	var failed []string
-	for _, h := range hosts {
-		url := "https://" + h + "/"
-		if proxyAnswered(got[url]) {
-			fmt.Fprintf(log, "hairpin: %s answers a container on %s at %s\n", url, network, addr)
-			continue
-		}
-		failed = append(failed, fmt.Sprintf("%s: %s", url, strings.Join(strings.Fields(got[url]), " ")))
-	}
-	if len(failed) > 0 {
-		return fmt.Errorf("the release serves, but a container on %s gets no answer from this server's proxy at %s for:\n  %s\n"+
-			"once a host's name points at this server, an app that calls it (Convex Auth, server-side rendering) fails the same way. "+
-			"The server's firewall drops containers' connections to its own addresses: `boks server apply` puts the rule back",
-			network, addr, strings.Join(failed, "\n  "))
-	}
-	return nil
+	return got, nil
 }
 
 // CheckRolledBackHairpin is CheckHairpin after a rollback: the hosts asked for are the ones the restored
@@ -451,6 +501,8 @@ func HairpinStatus(ctx context.Context, r remote.Runner) []string {
 	}
 	return lines
 }
+
+func hairpinURL(host string) string { return "https://" + host + "/" }
 
 // hairpinMark starts the line the probe prints before each host's request.
 const hairpinMark = "boks-hairpin "
