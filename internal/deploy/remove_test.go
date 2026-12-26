@@ -34,6 +34,7 @@ type rmServer struct {
 	caddy string
 	lock  bool
 	admit string
+	stuck bool // the proxy's stand-in cannot be taken down
 
 	// The call number at goes wrong as fault says; dead is a connection that is gone from then on.
 	n, at  int
@@ -247,6 +248,16 @@ func (s *rmServer) act(ctx context.Context, in []byte, args []string) (string, e
 		return strings.Join(out, "\n"), nil
 	case has(proxyProbe):
 		return "running\t" + s.kind, nil
+	case len(args) > 4 && args[3] == "boks-left":
+		if s.boxes[args[4]] != nil {
+			return "container\nrules", nil
+		}
+	case has("docker exec boks-proxy wget -q -O /dev/null"):
+	case len(args) > 4 && args[3] == standDown:
+		if s.stuck {
+			return "", errors.New("a password is required")
+		}
+		delete(s.boxes, args[4])
 	case has("docker volume ls --quiet --filter name=^"):
 		re := regexp.MustCompile(strings.TrimPrefix(last, "name="))
 		return strings.Join(slices.DeleteFunc(slices.Clone(s.vols), func(v string) bool { return !re.MatchString(v) }), "\n"), nil
@@ -583,5 +594,32 @@ func TestCheckRemoveOnlyLooks(t *testing.T) {
 	}
 	if strings.Contains(strings.ReplaceAll(log.String(), "demo-web-1700000001,", ""), "demo-web") {
 		t.Errorf("another app's things are named:\n%s", log.String())
+	}
+}
+
+// The stand-in a cut swap of the proxy left is on the app's network, and its rules have the traffic: rm ends it
+// as boks does, never tells the operator to remove it, and removes nothing when it does not go.
+func TestRemoveSettlesACutSwapOfTheProxy(t *testing.T) {
+	left := func() *rmServer {
+		s := newRmServer(t)
+		s.boxes["boks-proxy.standin"] = &rmBox{nets: []string{"boks", "boks-demo"}, running: true}
+		return s
+	}
+	s := left()
+	before := s.state()
+	if err := CheckRemove(context.Background(), s, io.Discard, "demo"); err != nil || !maps.Equal(before, s.state()) {
+		t.Errorf("the look: %v", err)
+	}
+	if err := Remove(context.Background(), s, io.Discard, parse(t, rmYaml), rmOptions(1700000000)); err != nil {
+		t.Errorf("rm: %v", err)
+	}
+	if _, ok := s.nets["boks-demo"]; ok || s.boxes["boks-proxy.standin"] != nil {
+		t.Errorf("left: %v %v", s.nets, s.boxes)
+	}
+	s = left()
+	s.stuck = true
+	if err := Remove(context.Background(), s, io.Discard, parse(t, rmYaml), rmOptions(1700000000)); err == nil ||
+		!strings.Contains(err.Error(), "nothing of demo was removed") || !maps.Equal(before, s.state()) {
+		t.Errorf("the stand-in does not go: %v", err)
 	}
 }

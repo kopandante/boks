@@ -32,7 +32,10 @@ func Image(ctx context.Context, r remote.Runner) (string, error) {
 func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, force bool, begin func(from string) error) error {
 	// First: a cut swap leaves the old proxy aside and, under the proxy's name, nothing, or a new one
 	// that may never have started — whose image is the one asked for.
-	if err := checkCut(ctx, r); err != nil {
+	if err := Settle(ctx, r, log); err != nil {
+		return err
+	}
+	if err := checkAside(ctx, r); err != nil {
 		return err
 	}
 	state, kind, err := State(ctx, r)
@@ -102,7 +105,11 @@ func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, 
 		return fmt.Errorf("%w; the proxy was not touched", err)
 	}
 	fmt.Fprintf(log, "proxy: replacing %s with %s\n", current, image)
-	if err := swapProxy(ctx, r, log, current, image, abs, fs, have, want, upgradeStopWait); err != nil {
+	if err := swapProxy(ctx, r, log, state == "running", current, image, abs, fs, have, want, upgradeStopWait); err != nil {
+		return err
+	}
+	// Past the swap an interrupt has nothing to stop.
+	if err := Settle(context.WithoutCancel(ctx), r, log); err != nil {
 		return err
 	}
 	fmt.Fprintf(log, "proxy: runs %s\n", image)
@@ -118,18 +125,6 @@ func checkAside(ctx context.Context, r remote.Runner) error {
 	return fmt.Errorf("%s is left from an upgrade that was cut short: if %s serves, remove it (`docker rm %s`); "+
 		"otherwise put it back (`docker rm -f %s; docker rename %s %s; docker start %s`)",
 		asideName, Container, asideName, Container, asideName, Container, Container)
-}
-
-// checkCut refuses to begin a swap while an earlier one is left cut, at any of its steps.
-func checkCut(ctx context.Context, r remote.Runner) error {
-	if err := checkAside(ctx, r); err != nil {
-		return err
-	}
-	left, err := exists(ctx, r, standInName)
-	if err != nil || !left {
-		return err
-	}
-	return fmt.Errorf("%s is left from an upgrade that was cut short and may be serving; `boks proxy boot` ends it", standInName)
 }
 
 // checkIdle refuses while a deploy is in progress: a deploy holds its app's lock from the pull of its image to its
@@ -156,9 +151,18 @@ const upgradeStopWait = "3"
 // stand-in made from the same image takes the traffic first, so the old proxy's stop and the new one's
 // start, which last longer the more networks the proxy is on, refuse no one (standIn). Any failure before
 // the old proxy stops leaves it serving; any after puts it back, the stand-in serving meanwhile, and one
-// that cannot be put back either leaves the stand-in at it. stopWait, when set, is docker stop's -t for the
+// that cannot be put back either leaves the stand-in at it. A stand-in that does not go once the new proxy
+// serves is a warning here, for the policy the new one was made for is yet to be applied: the caller asks
+// Settle after that. A proxy that is not running has no traffic to hand over, and its ports may be another
+// container's by now: it is replaced without a stand-in. stopWait, when set, is docker stop's -t for the
 // old one; empty leaves docker's own.
-func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, have, s Shape, stopWait string) error {
+func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, running bool, current, image, abs string, fs []Fragment, have, s Shape, stopWait string) error {
+	if !running {
+		if ctx.Err() != nil {
+			return fmt.Errorf("%w; the proxy was not touched", context.Cause(ctx))
+		}
+		return replace(context.WithoutCancel(ctx), r, log, current, image, abs, fs, s, stopWait)
+	}
 	// Asked first: without the rules there is no stand-in, and without root none could be taken down.
 	if _, err := r.Run(ctx, "sh", "-c", firewallScript, firewallCall); err != nil {
 		return fmt.Errorf("the server's iptables, which hand the traffic over, cannot be used (root or `sudo -n` is needed, and docker's "+
@@ -177,13 +181,13 @@ func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, ima
 		}
 		return fmt.Errorf("%w; the proxy was not touched", err)
 	}
-	fmt.Fprintf(log, "proxy: %s serves while %s is replaced\n", standInName, Container)
+	fmt.Fprintf(log, "proxy: %s serves while %s is replaced\n", StandIn, Container)
 	err = replace(ctx, r, log, current, image, abs, fs, s, stopWait)
 	if errors.Is(err, errNotBack) {
-		return fmt.Errorf("%w; %s serves in its place until `boks proxy boot` brings %s up", err, standInName, Container)
+		return fmt.Errorf("%w; %s serves in its place until `boks proxy boot` brings %s up", err, StandIn, Container)
 	}
 	if down := standDown(ctx, r); down != nil {
-		return errors.Join(err, down)
+		fmt.Fprintf(log, "warning: %v\n", down)
 	}
 	return err
 }

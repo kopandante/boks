@@ -10,7 +10,8 @@ import (
 
 // The firewall scripts on a real docker: the stand-in, which publishes nothing, gets the connections to the
 // port the proxy publishes — from the server and from a container of another network, which docker keeps
-// apart — and the proxy gets them back, with no rule left. A second taking down does nothing.
+// apart — and the proxy gets them back, with no rule left. A second taking down does nothing. The server's own
+// rules of DOCKER-USER hold for the stand-in as for the proxy: who is barred stays barred, who is let past is served.
 func TestStandInOnDocker(t *testing.T) {
 	// It creates and removes boks-proxy: only on a runner of CI, never with a docker that may be a server's.
 	if os.Getenv("BOKS_DOCKER") != "1" || os.Getenv("GITHUB_ACTIONS") != "true" {
@@ -29,10 +30,14 @@ func TestStandInOnDocker(t *testing.T) {
 		}
 		return out
 	}
+	var barring []string
 	quiet := func(args ...string) { exec.Command("docker", args...).Run() }
 	t.Cleanup(func() {
 		_ = standDown(context.Background(), h)
-		quiet("rm", "-f", Container, "it-visitor")
+		for _, rule := range barring {
+			_, _ = h.Run(context.Background(), "sh", "-c", asRoot+"ipt -D DOCKER-USER "+rule)
+		}
+		quiet("rm", "-f", Container, "it-visitor", "it-barred")
 		quiet("network", "rm", "it-stand", "it-app", "it-visitors")
 	})
 	for _, n := range []string{"it-stand", "it-app", "it-visitors"} {
@@ -46,8 +51,15 @@ func TestStandInOnDocker(t *testing.T) {
 		run("docker", "start", name)
 	}
 	proxy(Container, "-p", port+":"+port)
-	proxy(standInName)
+	proxy(StandIn)
 	run("docker", "run", "-d", "--name", "it-visitor", "--network", "it-visitors", image, "sleep", "600")
+	run("docker", "run", "-d", "--name", "it-barred", "--network", "it-visitors", image, "sleep", "600")
+	visitor := run("docker", "inspect", "-f", "{{(index .NetworkSettings.Networks \"it-visitors\").IPAddress}}", "it-visitor")
+	// An allowlist as servers keep one: the known let past by RETURN, the rest dropped.
+	for _, rule := range []string{"-p tcp --dport " + port + " -j DROP", "-s " + visitor + " -p tcp --dport " + port + " -j RETURN"} {
+		run("sh", "-c", asRoot+"ipt -I DOCKER-USER "+rule)
+		barring = append(barring, rule)
+	}
 	gw := run("docker", "network", "inspect", "-f", "{{(index .IPAM.Config 0).Gateway}}", "it-visitors")
 
 	serves := func(want string) {
@@ -60,13 +72,28 @@ func TestStandInOnDocker(t *testing.T) {
 		if got := run("docker", "exec", "it-visitor", "sh", "-c", get); got != want {
 			t.Errorf("from a container of another network: %s serves, want %s", got, want)
 		}
+		// To the proxy itself docker 26 takes a container's request past the forward chain, by its docker-proxy.
+		if want != StandIn {
+			return
+		}
+		if got, err := h.Run(context.Background(), "docker", "exec", "it-barred", "wget", "-q", "-T", "2", "-O", "-", url); err == nil {
+			t.Errorf("who DOCKER-USER bars is served by %s", got)
+		}
 	}
 	rules := func() string { return run("sh", "-c", asRoot+"$S iptables-save | grep -i standin || true") }
 
+	left := func(want string) {
+		t.Helper()
+		if got := run("sh", "-c", leftScript, leftCall, StandIn); got != want {
+			t.Errorf("left: %q, want %q", got, want)
+		}
+	}
+
 	run("sh", "-c", firewallScript, firewallCall)
 	serves(Container)
-	run("sh", "-c", standInScript, standInCall, standInName, port)
-	serves(standInName)
+	run("sh", "-c", standInScript, standInCall, StandIn, port)
+	serves(StandIn)
+	left("container\nrules")
 	for range 2 {
 		if err := standDown(context.Background(), h); err != nil {
 			t.Fatal(err)
@@ -76,7 +103,16 @@ func TestStandInOnDocker(t *testing.T) {
 			t.Errorf("rules left:\n%s", left)
 		}
 	}
-	if there, err := exists(context.Background(), h, standInName); err != nil || there {
-		t.Errorf("the stand-in is left: %v %v", there, err)
+	left("")
+	// Its container removed by hand, the rules are still found, and still go.
+	proxy(StandIn)
+	left("container")
+	run("sh", "-c", standInScript, standInCall, StandIn, port)
+	run("docker", "rm", "-f", StandIn)
+	left("rules")
+	if err := standDown(context.Background(), h); err != nil {
+		t.Fatal(err)
 	}
+	left("")
+	serves(Container)
 }

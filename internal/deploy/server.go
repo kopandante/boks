@@ -231,6 +231,10 @@ func withServer(ctx context.Context, r remote.Runner, log io.Writer, o Options, 
 	if err := proxy.CheckServerBoks(ctx, r, next); err != nil {
 		return err
 	}
+	// The policy goes to the proxy under the proxy's name, and the visitors must be its.
+	if err := proxy.Settle(ctx, r, log); err != nil {
+		return fmt.Errorf("%w; the policy was not changed", err)
+	}
 	op, err := beginServer(ctx, r, log, o, action, strconv.Itoa(cur.Revision), strconv.Itoa(next.Revision))
 	if err != nil {
 		return err
@@ -247,6 +251,11 @@ func withServer(ctx context.Context, r remote.Runner, log io.Writer, o Options, 
 	if err := proxy.SetPolicy(ctx, r, log, next); err != nil {
 		finish(ctx, r, log, serverJournal, op, "failed", o.Now())
 		return err
+	}
+	// The stand-in of Reshape's swap may not have gone, and it has the policy before next.
+	if err := proxy.Settle(ctx, r, log); err != nil {
+		finish(ctx, r, log, serverJournal, op, "failed", o.Now())
+		return fmt.Errorf("revision %d is written, but may not be what the visitors are served by: %w", next.Revision, err)
 	}
 	finish(ctx, r, log, serverJournal, op, "ok", o.Now())
 	fmt.Fprintf(log, "server policy: revision %d (%d blocks, %d allows)\n", next.Revision, len(next.Block), len(next.Allow))

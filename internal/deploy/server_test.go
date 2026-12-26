@@ -510,3 +510,61 @@ func TestUnbanProxyLeavesACutUpgradeNamed(t *testing.T) {
 		t.Errorf("want the cut upgrade still named: %+v %v (journal %s)", open, err, cut+f.appends[serverLog])
 	}
 }
+
+// A stand-in a cut swap left serves the policy before: apply and rollback first give the traffic back to the
+// proxy they change, and change nothing when it cannot take it.
+func TestApplyAndRollbackSettleACutSwapFirst(t *testing.T) {
+	old, _ := json.Marshal(proxy.Policy{Revision: 3, Block: crawlers})
+	for name, run := range map[string]func(*fake) error{
+		"apply": func(f *fake) error {
+			return ApplyServer(context.Background(), f, io.Discard, proxy.Policy{Revision: 6, Block: crawlers}, fixed)
+		},
+		"rollback": func(f *fake) error { return RollbackServer(context.Background(), f, io.Discard, 3, fixed) },
+	} {
+		for _, stuck := range []bool{false, true} {
+			f := serverFake(t, proxy.Policy{Revision: 5, Floor: 5})
+			f.out["sh -c if [ -f '.boks/_server/history/3.json' ]"] = "present\n" + string(old)
+			f.out[leftAsk] = "container\nrules"
+			if stuck {
+				f.fail[standDown] = errors.New("a password is required")
+			}
+			f.onRun = func(cmd string) {
+				if strings.HasPrefix(cmd, standDown) && !stuck {
+					f.out[leftAsk] = ""
+				}
+			}
+			err := run(f)
+			down, written := f.callAt(standDown), f.writeAt(policyFile, "revision")
+			if stuck && (err == nil || !strings.Contains(err.Error(), "the policy was not changed") || written >= 0 || len(f.appends) > 0) {
+				t.Errorf("%s, the stand-in does not go: %v, written %d, %v", name, err, written, f.appends)
+			}
+			if !stuck && (err != nil || down < 0 || written < down) {
+				t.Errorf("%s: %v, stand-in down at %d, policy written at %d", name, err, down, written)
+			}
+		}
+	}
+}
+
+// The stand-in of the apply's own swap that does not go keeps the policy from being written no more than an old
+// container does — the egress port moved, and its policy must follow — but the apply is no success: the visitors
+// may still be the stand-in's.
+func TestApplyServerWritesThePolicyWhenTheStandInStays(t *testing.T) {
+	f := serverFake(t, proxy.Policy{Revision: 1, Floor: 1})
+	f.out["docker inspect -f {{range"] = "443/tcp 80/tcp |"
+	f.out["docker exec boks-proxy caddy list-modules"] = "http.handlers.forward_proxy"
+	f.out[proxyImage] = config.DefaultProxyImage
+	f.onRun = func(cmd string) {
+		if strings.HasPrefix(cmd, "docker create --name boks-proxy.standin") {
+			f.out[leftAsk] = "container\nrules"
+		}
+	}
+	f.fail[standDown] = errors.New("connection lost")
+	next := proxy.Policy{Revision: 2, Egress: &proxy.Egress{Port: 3128, Allow: []string{"203.0.113.10/32"}, Ports: []int{443}}}
+	err := ApplyServer(context.Background(), f, io.Discard, next, fixed)
+	if f.writeAt(policyFile, `"egress"`) < 0 || !f.has(reloadVia) {
+		t.Errorf("the policy of the port the proxy publishes was not applied: %v", err)
+	}
+	if err == nil || !strings.Contains(err.Error(), "revision 2 is written") || !strings.Contains(f.appends[serverLog], `"result":"failed"`) {
+		t.Errorf("want no success while the stand-in is there: %v %s", err, f.appends[serverLog])
+	}
+}

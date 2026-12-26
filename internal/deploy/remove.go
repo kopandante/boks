@@ -140,6 +140,9 @@ func Remove(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 		return err
 	}
 	defer adm.release(ctx)
+	if err := proxy.Settle(ctx, r, log); err != nil {
+		return fmt.Errorf("%w; nothing of %s was removed", err, app)
+	}
 	p, err := findRemoval(ctx, r, app)
 	if err != nil {
 		return err
@@ -260,6 +263,8 @@ func findRemoval(ctx context.Context, r remote.Runner, app string) (removal, err
 		case !b.on(n):
 		case b.name == proxy.Container:
 			p.proxyOn = true
+		case b.name == proxy.StandIn:
+			// Seen by a look alone: Remove settles it first. Never the operator's to remove, with its rules there.
 		default:
 			// Stopped ones too: a copy that comes back needs the network it was made with.
 			users = append(users, b.owner+" ("+b.name+")")

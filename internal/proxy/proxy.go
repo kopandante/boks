@@ -62,22 +62,13 @@ func NotCaddy() error {
 // server without a proxy gets; one that has a proxy keeps the image it has unless the config named
 // another itself (named) and that is no older (imageFor).
 //
-// It also ends a swap that was cut while the stand-in served (swapProxy): every deploy boots first, and
+// It also ends a swap that was cut while the stand-in served (Settle): every deploy boots first, and
 // one that reloaded the proxy alone would leave the visitors with the stand-in's older routes.
 func Boot(ctx context.Context, r remote.Runner, log io.Writer, image string, named bool) error {
 	if err := bootProxy(ctx, r, log, image, named); err != nil {
 		return err
 	}
-	left, err := exists(ctx, r, standInName)
-	if err != nil || !left {
-		return err
-	}
-	// The boot leaves a running proxy without asking it for an answer, and here the traffic is not its yet.
-	if err := awaitAnswer(ctx, r, Container); err != nil {
-		return fmt.Errorf("%w; %s, left by a swap that was cut short, still serves in its place", err, standInName)
-	}
-	fmt.Fprintf(log, "proxy: %s is left from a swap that was cut short; %s takes the traffic back\n", standInName, Container)
-	return standDown(ctx, r)
+	return Settle(ctx, r, log)
 }
 
 // bootProxy is Boot of the proxy itself, whatever stands in for it.

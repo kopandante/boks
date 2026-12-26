@@ -91,7 +91,7 @@ func Reshape(ctx context.Context, r remote.Runner, log io.Writer, next Policy) e
 	if err != nil || have == want {
 		return err
 	}
-	if err := checkCut(ctx, r); err != nil {
+	if err := checkAside(ctx, r); err != nil {
 		return err
 	}
 	image, err := Image(ctx, r)
@@ -119,7 +119,7 @@ func Reshape(ctx context.Context, r remote.Runner, log io.Writer, next Policy) e
 		return err
 	}
 	fmt.Fprintf(log, "proxy: creating %s again for the egress port and hosts file\n", Container)
-	return swapProxy(ctx, r, log, image, image, abs, fs, have, want, "")
+	return swapProxy(ctx, r, log, true, image, image, abs, fs, have, want, "")
 }
 
 // CheckEgress refuses, before anything changes, an egress this server cannot run: a hosts file that is

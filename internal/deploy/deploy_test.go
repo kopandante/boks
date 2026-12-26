@@ -126,7 +126,10 @@ func newFake() *fake {
 }
 
 const (
-	netOwner  = "sh -c out=$(docker network inspect"
+	netOwner = "sh -c out=$(docker network inspect"
+	// leftAsk is the question what a cut swap of the proxy left of its stand-in.
+	leftAsk   = "boks-left boks-proxy.standin"
+	standDown = "boks-stand-down"
 	boxes     = "sh -c ids=$(docker ps -aq --no-trunc)"
 	proxyNets = "docker container ls -a --filter name=^boks-proxy$ --format {{.Networks}}"
 	tagID     = "docker image inspect --format {{.Id}} "
@@ -211,7 +214,9 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	} else if isSwapBack(cmd) {
 		return swappedBack(args[2], func(a ...string) (string, error) { return f.Run(ctx, a...) })
 	}
-	if len(args) > 3 && args[3] == release.RemoveName {
+	if len(args) > 3 && slices.Contains([]string{"boks-left", "boks-firewall", "boks-stand-in", standDown}, args[3]) {
+		cmd = strings.Join(args[3:], " ")
+	} else if len(args) > 3 && args[3] == release.RemoveName {
 		cmd = "docker rmi " + args[len(args)-1]
 	} else if len(args) > 3 && args[3] == release.PinName {
 		cmd = "docker tag " + args[4] + "@" + args[5] + " " + args[6]
@@ -482,7 +487,7 @@ func TestRunHappyPath(t *testing.T) {
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
 		"sh -c if [ -f '.boks/_proxy/caddy.json' ]; then echo present; cat '.boks/_proxy/caddy.json'; else echo absent; fi",
 		// No swap of the proxy was cut while its stand-in served.
-		`docker ps -a --filter name=^boks-proxy\.standin$ --format {{.Names}}`,
+		leftAsk,
 		// Nor did another run change what serves meanwhile.
 		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		// What the proxy serves for the app now: where a failed switch would send the routes back.
