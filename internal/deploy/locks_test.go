@@ -464,3 +464,146 @@ func TestAGuardWithoutALockSeesADeployThatGotOne(t *testing.T) {
 		t.Errorf("running %v, the log: %s", up, logged)
 	}
 }
+
+// A guard comes to an app one copy of which runs, not one of its own. Every answer to who serves, for both shapes of
+// app, with every way the hand-over can go wrong. Its own copy stays stopped by a known answer alone; not known
+// starts it; and whatever fails, the app is not left without a copy, nor waited for with none (the second review of
+// boks#256).
+func TestNotKnownWhoServesNeverLeavesTheAppDown(t *testing.T) {
+	type state struct {
+		shape  string // routes, or record: an app without routes
+		answer string // which copy serves: ours, theirs, neither, unknown
+		theirs string // the running copy is another cleanup's, or another run's; or two of a cleanup
+		stop   string // of it: ok, fails, or a person clears the locks meanwhile and a run takes the app's
+		starts bool   // ours can be started
+	}
+	var states []state
+	for _, shape := range []string{"routes", "record"} {
+		for _, answer := range []string{"ours", "theirs", "neither", "unknown"} {
+			for _, theirs := range []string{"cleanup", "two of a cleanup", "run"} {
+				for _, stop := range []string{"ok", "fails", "unlocked"} {
+					for _, starts := range []bool{true, false} {
+						states = append(states, state{shape, answer, theirs, stop, starts})
+					}
+				}
+			}
+		}
+	}
+	for _, c := range states {
+		t.Run(fmt.Sprintf("%+v", c), func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			put := func(p, body string) {
+				if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, p), []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put("box/demo-v3-3", "exited\n")
+			put("box/demo-old-1", "running\n")
+			list := "demo-old-1\n"
+			last := "demo-old-1"
+			if c.theirs == "two of a cleanup" {
+				put("box/demo-old-2", "running\n")
+				last = "demo-old-2"
+				list += last + "\n"
+			}
+			put("tmp/x", "")
+			if c.theirs != "run" {
+				put("tmp/boks.starts.demo", list)
+			}
+			serving := map[string]string{"ours": "demo-v3-3", "theirs": "demo-old-1", "neither": "demo-v9-9", "unknown": "demo-v3-3"}[c.answer]
+			record := "x " + serving + "\n"
+			if c.shape == "routes" {
+				put(".boks/_proxy/routes/demo.json", "7\n{}\n")
+				put("caddy", `{"dial":"`+serving+`:3000"}`+"\n")
+				if c.answer == "unknown" {
+					put("caddy-fails", "99\n")
+				}
+			} else if c.answer == "unknown" {
+				record = ""
+			}
+			put(".boks/demo/serving", record)
+			switch c.stop {
+			case "fails":
+				put("stop-"+last+"-fails", "99\n")
+			case "unlocked":
+				put("on-stop", "rm -rf tmp/boks-demo.lock tmp/boks.admit.lock; mkdir tmp/boks-demo.lock\n")
+			}
+			if !c.starts {
+				put("start-fails", "5\n")
+			}
+			script := bringBackDocker + "sleep() { echo >> slept; }\n" + strings.ReplaceAll(
+				bringBackScript("demo", "", []string{"demo-v3-3"}, []string{"demo-v3-3"}, "demo.3"), "/tmp/boks", dir+"/tmp/boks")
+			cmd := exec.Command("timeout", "30", "sh", "-c", script)
+			cmd.Dir, cmd.Env = dir, []string{"PATH=/usr/bin:/bin"}
+			out, _ := cmd.CombinedOutput()
+			up := map[string]bool{}
+			for _, n := range []string{"demo-old-1", "demo-old-2", "demo-v3-3"} {
+				body, _ := os.ReadFile(filepath.Join(dir, "box", n))
+				if strings.TrimSpace(string(body)) == "running" {
+					up[n] = true
+				}
+			}
+			logged, _ := os.ReadFile(filepath.Join(dir, "logged"))
+			if len(up) == 0 {
+				t.Errorf("no copy runs: %s", out)
+			}
+			// Left stopped by a known answer alone.
+			stays := c.answer == "theirs" || c.answer == "neither" && c.theirs != "run"
+			if want := !stays && c.starts; up["demo-v3-3"] != want {
+				t.Errorf("our copy runs %v, want %v: %s", up["demo-v3-3"], want, out)
+			}
+			// A second kind of copy beside ours is there only when it could not be known or helped, and is said.
+			if handed := c.answer == "ours" && c.theirs != "run" && c.stop != "fails"; up["demo-v3-3"] && (up["demo-old-1"] || up["demo-old-2"]) {
+				if handed || !strings.Contains(string(logged), "see that one copy runs") {
+					t.Errorf("running %v, the log: %s", up, logged)
+				}
+			} else if handed && c.starts && len(up) != 1 {
+				t.Errorf("running %v", up)
+			}
+			// Those stopped for ours come back when it does not start.
+			if !c.starts && (!up["demo-old-1"] || c.theirs == "two of a cleanup" && !up["demo-old-2"]) {
+				t.Errorf("not brought back: %v", up)
+			}
+			if c.answer == "unknown" && !strings.Contains(string(logged), "not say") {
+				t.Errorf("the silence is not told: %s", logged)
+			}
+			if slept, _ := os.ReadFile(filepath.Join(dir, "slept")); len(slept) > 40 {
+				t.Errorf("waited %d s with the app as it is", len(slept))
+			}
+		})
+	}
+}
+
+// The first guard has started its copy and gone; the requests go to the copy of the second, and the proxy is silent
+// as that one looks. The copy the requests go to is not left stopped (the test of the second review of boks#256).
+func TestASilentProxyDoesNotLeaveTheRoutedCopyDown(t *testing.T) {
+	dir := t.TempDir()
+	for p, body := range map[string]string{
+		"box/demo-old-1": "exited\n", "box/demo-v3-3": "exited\n", ".boks/_proxy/routes/demo.json": "x", "tmp/x": "",
+		"caddy": `{"dial":"demo-v3-3:3000"}` + "\n", ".boks/demo/serving": "x demo-v3-3\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []string{"demo-old-1", "demo-v3-3"} {
+		cmd := exec.Command("sh", "-c", bringBackDocker+strings.ReplaceAll(bringBackScript("demo", "", []string{c}, []string{c}, "demo.1"), "/tmp/boks", dir+"/tmp/boks"))
+		cmd.Dir, cmd.Env = dir, []string{"PATH=/usr/bin:/bin"}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%s: %v %s", c, err, out)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "caddy-fails"), []byte("99\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if is, _ := os.ReadFile(filepath.Join(dir, "box/demo-v3-3")); strings.TrimSpace(string(is)) != "running" {
+		t.Error("the requests go to demo-v3-3, and it is stopped")
+	}
+}

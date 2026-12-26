@@ -58,7 +58,8 @@ docker() {
 	"ps -a "*) ! fails psa || return 1; [ ! -e box/demo-v2-2 ] || echo demo-v2-2;;
 	"ps "*) ! fails ps || return 1; for f in box/*; do read -r is < "$f"; [ "$is" != running ] || echo "${f#box/}"; done;;
 	"exec "*) ! fails caddy || return 1; read -r is < caddy; echo "$is";;
-	"stop "*) [ -e "box/$last" ] && echo exited > "box/$last";;
+	"stop "*) ! fails "stop-$last" || return 1; [ ! -e on-stop ] || . ./on-stop
+		[ -e "box/$last" ] && echo exited > "box/$last";;
 	"rm "*) ! fails rm || return 1; rm -f "box/$last";;
 	"start "*) ! fails start || return 1
 		case "$(readlink tmp/boks.admit.lock)" in demo.1|_guard.demo.*) ;; *) [ -f tmp/boks-demo.lock ] || echo "started under no lock" >> logged;; esac

@@ -819,9 +819,15 @@ func bringBackSet(app, name string, stopped, live []string, token string) string
 // that has just got the admission lock waits for that start too, before it looks (awaitStart); and a script without
 // a lock looks, once it has the flock, whether the admission changed hands, so one of the two sees the other.
 //
-// The one that comes second finds the copy of the first by its name in that file. Two copies are not left: if its
-// own copy is the one that serves, it stops the other and starts that; if not, it starts nothing. Where the server
-// has no flock, and beside the script of an earlier boks, two copies are still possible.
+// The one that comes second finds the copy of the first by its name in that file. If its own copy is the one that
+// serves, it stops the other and starts that; if it is known that its own does not serve, it starts nothing. Where
+// the server has no flock, and beside the script of an earlier boks, two copies are still possible.
+//
+// Which copy serves has three answers (serves): it does, it does not, and not known. The old copies stay stopped by
+// a known answer alone: a copy of another run serves, or one of another cleanup runs and none of these serves. Not
+// known is a start, with a second copy said, for the copy left stopped may be the one the requests go to. And once
+// the loop is left there is no way back to a wait, and none out but through the start: a copy of another cleanup is
+// stopped only there. A lock lost from then on changes nothing, as a run that takes it waits for the flock.
 //
 // The app's lock taken here is a file that names its taker, where a run's is a directory: cleared by hand and
 // taken by another meanwhile, it is not this script's to remove, and rm removes no directory, however close the
@@ -844,7 +850,7 @@ if [ -n "$new" ]; then
 fi
 [ $# -gt 0 ] || exit 0
 
-took= n=0 since=0 holder= doubt= away= back= me="$token $$" ticket="` + guardHolder + `.$token.$$"
+took= n=0 since=0 holder= doubt= back= me="$token $$" ticket="` + guardHolder + `.$token.$$"
 mine() {
 	case $took in
 	run) [ "$(readlink "$admit")" = "$token" ];;
@@ -877,14 +883,18 @@ trap 'giveBack 2>/dev/null' EXIT
 alone() { command exec 9>>"$starts" || return 0; flock -n 9; [ $? -ne 1 ]; } 2>/dev/null
 
 running() { up=$(docker ps --filter "label=boks.app=$app" --format '{{.Names}}'); }
-dialled() { dials=$(docker exec "$proxy" wget -q -T 5 -O - "$config"); }
+dialled() { dials=$(docker exec "$proxy" wget -q -T 5 -O - "$config") && [ -n "$dials" ]; }
 serves() {
+	[ -z "$mute" ] || return 2
 	if [ -e "$routes" ]; then
-		[ -n "$dials" ] || try dialled || { doubt="${doubt}the proxy did not say where it sends requests; "; return 1; }
+		[ -n "$dials" ] || try dialled || { mute=1; doubt="${doubt}the proxy did not say where it sends requests; "; return 2; }
 		case "$(printf %s "$dials" | tr -d '[:space:]')" in *"\"dial\":\"$1:"*) return 0;; esac
 		return 1
 	fi
-	read -r _ by 2>/dev/null < "$serving" && [ "$by" = "$1" ]
+	[ -e "$serving" ] || return 1
+	by=; read -r _ by 2>/dev/null < "$serving"
+	[ -n "$by" ] || { mute=1; doubt="${doubt}$serving does not say which copy serves; "; return 2; }
+	[ "$by" = "$1" ]
 }
 while :; do
 	doubt= bare= swap=
@@ -895,7 +905,7 @@ while :; do
 	alone && { [ -z "$bare" ] || [ "$(readlink "$admit")" = "$holder" ]; } || { giveBack; exec 9>&-; n=$((n+1)); sleep 1; continue; }
 	[ "$took" != server ] || doubt="$lock was not given back in $n s; "
 	[ -z "$bare" ] || doubt="neither $lock nor $admit was given back in $n s; "
-	dials=
+	dials= mute=
 	try running || { up=; doubt="${doubt}docker did not say what runs; "; }
 	for c in $up; do
 		case "$known" in *" $c "*) continue;; esac
@@ -904,17 +914,23 @@ while :; do
 		doubt="$doubt$c of another run may run beside; "
 	done
 	if [ -n "$swap" ]; then
-		ours=; for c; do ! serves "$c" || ours=1; done
-		[ -n "$ours" ] || { say "$swap, started again by another cleanup, runs, so $* stay stopped: $look"; exit 0; }
-		for c in $swap; do
-			try docker stop "$c" >/dev/null 2>&1 || { say "$c, started again by another cleanup, could not be stopped, so $* stay stopped: $look; 'docker stop $c', then 'docker start $*'"; exit 0; }
-			away="$away $c"
+		ours=no
+		for c; do
+			serves "$c"
+			case $? in 0) ours=yes; break;; 2) ours=unknown;; esac
 		done
+		case $ours in
+		no) say "$swap, started again by another cleanup, runs, so $* stay stopped: $look"; exit 0;;
+		unknown) doubt="$doubt$swap, started again by another cleanup, may run beside; "; swap=;;
+		esac
 	fi
 	[ -z "$bare" ] || break
 	! mine || break
 	exec 9>&-
 	n=$((n+1))
+done
+for c in $swap; do
+	try docker stop "$c" >/dev/null 2>&1 || doubt="$doubt$c, started again by another cleanup, could not be stopped; "
 done
 { printf '%s\n' "$@" > "$starts"; } 2>/dev/null
 
@@ -922,7 +938,7 @@ start() { why=$(docker start "$1" 2>&1 >/dev/null); }
 down=
 [ -z "$guard" ] || logger -t boks "$app: the boks deploying ${guard##*/boks.guard.} is gone; starting $* again; 'boks unlock' before the next deploy"
 for c; do if try start "$c"; then back=1; else down="$down $c ($why)"; fi; done
-[ -n "$back" ] || for c in $away; do ! try start "$c" || { echo "$c" >> "$starts"; } 2>/dev/null; done
+[ -n "$back" ] || for c in $swap; do ! try start "$c" || { echo "$c" >> "$starts"; } 2>/dev/null; done
 [ -z "$down" ] || say "not started:$down; the app may be down: $look, then 'docker start $*'"
 [ -z "$doubt" ] || say "${doubt}so $* were started: $look, and see that one copy runs; 'docker stop' one too many, 'docker start $*' if none does; 'boks unlock' if no deploy is running"
 exit 0`
