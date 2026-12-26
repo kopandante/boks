@@ -175,11 +175,17 @@ const TrapFormat = 13
 // 8 to 13, it is written only in the marker, by `boks server apply` of a policy that has it.
 const RedactFormat = 14
 
-// KeysFormat is the format of a server whose policy has keys of its own (server.yml `keys:`, boks#188), and
-// the newest this boks reads. A boks of format 14 would assemble the config without them, and the next
+// KeysFormat is the format of a server whose policy has keys of its own (server.yml `keys:`, boks#188).
+// A boks of format 14 would assemble the config without them, and the next
 // deploy from it would ban a client with a valid key again without a word. Like 8 to 14, it is written
 // only in the marker, by `boks server apply` of a policy that has them.
 const KeysFormat = 15
+
+// BodyFormat is the format of a server whose policy limits request bodies (server.yml `body:`, boks#269), and
+// the newest this boks reads. A boks of format 15 would assemble the config without the limit, and the next
+// deploy from it would let unfinished bodies fill the apps' memory again without a word. Like 8 to 15, it is
+// written only in the marker, by `boks server apply` of a policy that has it.
+const BodyFormat = 16
 
 // RoutesPath is the file of app's routes on the server, there while the app has any.
 func RoutesPath(app string) string { return fragmentPath(app) }
@@ -307,7 +313,7 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 				m.Not = []match{{Host: covered}}
 			}
 		}
-		s.Routes = append(s.Routes, caddyRoute{Match: []match{m}, Handle: routeHandle(e.r), Terminal: true})
+		s.Routes = append(s.Routes, caddyRoute{Match: []match{m}, Handle: p.Body.limit(e.app, routeHandle(e.r)), Terminal: true})
 		if e.r.TLS && e.r.Cert != nil && !hasHost(skip, e.r.Host) {
 			// Left out of ACME by name rather than by Caddy noticing the loaded certificate covers it:
 			// what Caddy counts as covered is its rule, and an attempt at HTTP-01 for a host behind a
@@ -361,6 +367,9 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 	for name, s := range servers {
 		if err := policyRoutes(p, hs, fragments, s, name == "https"); err != nil {
 			return nil, err
+		}
+		if p.Body != nil {
+			s.ReadIdleTimeout, s.ReadMinRate = bodyIdle, bodyMinRate
 		}
 		s.Routes = append([]caddyRoute{oddHostRoute()}, s.Routes...)
 		// Before the odd Host's 400, which is logged: an odd Host with /%61uth/<secret> must not be.
@@ -660,6 +669,9 @@ type (
 		Protocols []string     `json:"protocols,omitempty"`
 		AutoHTTPS *autoHTTPS   `json:"automatic_https,omitempty"`
 		Logs      *struct{}    `json:"logs,omitempty"`
+		// ReadIdleTimeout and ReadMinRate bound the time a request's body takes (Body).
+		ReadIdleTimeout string `json:"read_idle_timeout,omitempty"`
+		ReadMinRate     int    `json:"read_min_rate,omitempty"`
 		// Errors are the routes for an error a handler returned rather than a response it wrote.
 		Errors *serverErrors `json:"errors,omitempty"`
 		// TrustedProxies are the connections whose forwarded headers Caddy keeps; ClientIPHeaders, read
@@ -750,6 +762,9 @@ type (
 		Upstreams        []upstream `json:"upstreams,omitempty"`
 		StreamCloseDelay string     `json:"stream_close_delay,omitempty"`
 		Transport        *transport `json:"transport,omitempty"`
+		RequestBuffers   int64      `json:"request_buffers,omitempty"`
+		// request_body
+		MaxSize int64 `json:"max_size,omitempty"`
 		// Headers is *proxyHeaders for reverse_proxy and the response's headers for static_response:
 		// Caddy names both "headers".
 		Headers any `json:"headers,omitempty"`
@@ -1043,9 +1058,9 @@ func Fragments(ctx context.Context, r remote.Runner) ([]Fragment, error) {
 		// The format a fragment opens with; one written before it was introduced has none.
 		var format int
 		if json.Unmarshal(v, &format) == nil {
-			if format > KeysFormat {
+			if format > BodyFormat {
 				return nil, fmt.Errorf("reading the proxy's routes: a route file has format %d, newer than this boks (%d) knows; "+
-					"update boks before changing this server", format, KeysFormat)
+					"update boks before changing this server", format, BodyFormat)
 			}
 			continue
 		}

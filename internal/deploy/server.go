@@ -121,6 +121,9 @@ func CheckApply(ctx context.Context, r remote.Runner, next proxy.Policy, force b
 	if err := proxy.CheckGate(ctx, r, next); err != nil {
 		return err
 	}
+	if err := proxy.CheckBody(ctx, r, next); err != nil {
+		return err
+	}
 	return proxy.CheckEgress(ctx, r, next)
 }
 
@@ -257,6 +260,9 @@ func withServer(ctx context.Context, r remote.Runner, log io.Writer, o Options, 
 		fmt.Fprintf(log, "  %s\n", line)
 	}
 	if b := next.Ban; b != nil {
+		fmt.Fprintf(log, "  %s\n", b)
+	}
+	if b := next.Body; b != nil {
 		fmt.Fprintf(log, "  %s\n", b)
 	}
 	if line := proxy.GateString(next); line != "" {

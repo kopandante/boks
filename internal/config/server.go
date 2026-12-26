@@ -65,6 +65,9 @@ type Server struct {
 	// Keys are the API keys of the apps behind the proxy: a request with a valid one passes by the ban, its
 	// deny_ranges and the bot filter (keys.go).
 	Keys []Key `yaml:"keys"`
+	// Body, when given, has the proxy read a request's body whole before the app gets the request, up to a
+	// size (boks#269).
+	Body *Body `yaml:"body"`
 	// RangeSets are named sets of addresses that a gate signature's `ranges` names (#140) — a country's, from
 	// its registry's delegations — or a group's `token_pools` — one operator's own, no country: a token is
 	// shared across the whole of it. A set is a list of addresses and CIDR ranges, or a
@@ -91,6 +94,14 @@ type Server struct {
 	// read, none checked.
 	setsUnread bool
 }
+
+// Body limits a request's body to MaxKB on every app but Except's.
+type Body struct {
+	MaxKB  int      `yaml:"max_kb"`
+	Except []string `yaml:"except"`
+}
+
+const maxBodyKB = 1024
 
 // ServerBoks is the boks a server runs: the linux build of Commit, by architecture (amd64, arm64) the
 // sha256 of its file.
@@ -677,7 +688,7 @@ func (s *Server) validate() error {
 	}
 	// A file of servers alone — what `boks server install` reads — has no policy to number. One with a
 	// policy needs its revision, and `boks server apply` asks for one either way.
-	if s.Revision < 1 && (s.Revision != 0 || len(s.Bots.Block) > 0 || len(s.Bots.Allow) > 0 || s.Egress != nil || len(s.TrustedProxies) > 0 || s.TrustedProxiesCA != "" || len(s.RangeSets) > 0 || s.Ban != nil || s.Gate != nil || len(s.LogRedact) > 0 || len(s.Keys) > 0) {
+	if s.Revision < 1 && (s.Revision != 0 || len(s.Bots.Block) > 0 || len(s.Bots.Allow) > 0 || s.Egress != nil || len(s.TrustedProxies) > 0 || s.TrustedProxiesCA != "" || len(s.RangeSets) > 0 || s.Ban != nil || s.Gate != nil || len(s.LogRedact) > 0 || len(s.Keys) > 0 || s.Body != nil) {
 		return errors.New("revision: required, a whole number from 1 that grows by one with every edit")
 	}
 	if s.Boks != nil {
@@ -721,6 +732,17 @@ func (s *Server) validate() error {
 	if s.Egress != nil {
 		if err := s.Egress.validate(); err != nil {
 			return fmt.Errorf("egress: %w", err)
+		}
+	}
+	if b := s.Body; b != nil {
+		// Above, the proxy that holds the bodies of every app would be what they fill.
+		if b.MaxKB < 1 || b.MaxKB > maxBodyKB {
+			return fmt.Errorf("body: max_kb: %d must be from 1 to %d; an app that takes more goes into except", b.MaxKB, maxBodyKB)
+		}
+		for _, app := range b.Except {
+			if !ValidAppName(app) {
+				return fmt.Errorf("body: except: %q is not an app's name", app)
+			}
 		}
 	}
 	if s.Ban != nil {

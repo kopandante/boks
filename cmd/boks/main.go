@@ -936,6 +936,9 @@ func serverCmd(ctx context.Context, args []string, out io.Writer) error {
 			if b := p.Ban; b != nil {
 				fmt.Fprintf(out, "  %s\n", b)
 			}
+			if b := p.Body; b != nil {
+				fmt.Fprintf(out, "  %s\n", b)
+			}
 			if line := proxy.GateString(p); line != "" {
 				fmt.Fprintf(out, "  %s\n", line)
 			}
@@ -1002,6 +1005,9 @@ func policyOf(sc *config.Server) proxy.Policy {
 	}
 	p.TrustedProxiesCA = sc.TrustedProxiesCerts()
 	p.LogRedact = sc.LogRedact
+	if b := sc.Body; b != nil {
+		p.Body = &proxy.Body{MaxKB: b.MaxKB, Except: b.Except}
+	}
 	if b := sc.Ban; b != nil {
 		p.Ban = &proxy.Ban{Duration: b.Duration, ExemptPaths: b.ExemptPaths}
 		for _, r := range b.Rules {

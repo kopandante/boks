@@ -1008,3 +1008,18 @@ func TestServerStatusComparesEachServersApps(t *testing.T) {
 		t.Errorf("want the app's error, and no comparison:\n%s", out.String())
 	}
 }
+
+// The policy carries server.yml's limit of a body, and none without it.
+func TestPolicyOfCarriesTheBodyLimit(t *testing.T) {
+	sc, err := config.ParseServer([]byte("servers: [a]\nrevision: 1\nbody: {max_kb: 256, except: [files]}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := policyOf(sc).Body; b == nil || b.MaxKB != 256 || strings.Join(b.Except, " ") != "files" {
+		t.Errorf("body: %+v", b)
+	}
+	sc.Body = nil
+	if policyOf(sc).Body != nil {
+		t.Error("a limit without the field")
+	}
+}
