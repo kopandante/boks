@@ -24,6 +24,8 @@ type recorder struct {
 	// the order the fleet made them.
 	seq  *[]string
 	name string
+	// admission is the token in the server's admission lock.
+	admission string
 }
 
 func (r *recorder) Run(ctx context.Context, args ...string) (string, error) {
@@ -31,7 +33,13 @@ func (r *recorder) Run(ctx context.Context, args ...string) (string, error) {
 	if r.seq != nil {
 		*r.seq = append(*r.seq, r.name+" "+strings.Join(args, " "))
 	}
-	return r.server.Run(ctx, args...)
+	out, err := r.server.Run(ctx, args...)
+	if cmd := strings.Join(args, " "); err == nil && strings.HasPrefix(cmd, "ln -sn ") {
+		r.admission = args[2]
+	} else if err == nil && out == "" && strings.HasPrefix(cmd, "sh -c readlink /tmp/boks.admit.lock") {
+		out = r.admission
+	}
+	return out, err
 }
 
 func (r *recorder) Pipe(ctx context.Context, stdin []byte, args ...string) (string, error) {

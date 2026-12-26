@@ -131,11 +131,24 @@ func Remove(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 		o.Now = time.Now
 	}
 	app := cfg.App
-	if err := lock(ctx, r, log, app); err != nil {
+	mine, err := lock(ctx, r, log, app)
+	if err != nil {
 		return err
 	}
-	defer unlock(context.WithoutCancel(ctx), r, log, app)
-	adm, err := admit(ctx, r, log, app, o)
+	defer unlock(context.WithoutCancel(ctx), r, log, app, mine)
+	o.appLock = mine
+	// Counted before the admission lock is taken, whose token says the term. Under the app's lock no run adds one.
+	boxes, err := inventory(ctx, r)
+	if err != nil {
+		return err
+	}
+	copies := 0
+	for _, b := range boxes {
+		if b.owner == app {
+			copies++
+		}
+	}
+	adm, err := admitFor(ctx, r, log, app, removeHold(cfg, copies), o)
 	if err != nil {
 		return err
 	}

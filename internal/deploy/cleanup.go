@@ -21,7 +21,7 @@ const bringBackAfter = 30 * time.Minute
 const lockWait = bringBackAfter / 2
 
 // bringBackWaits are the waits of bringBackRule: for the app's lock, for the admission lock after that, and for
-// one holder of it beyond what its token says. A variable for the tests, which wait less.
+// one holder of it beyond what its token says, or a twin. A variable for the tests, which wait less.
 var bringBackWaits = struct{ app, server, holder time.Duration }{bringBackAfter, lockWait, defaultAdmitWait}
 
 // CleanupLimit is how long an interrupted run may take to finish the command under way and clean up; then

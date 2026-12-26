@@ -43,6 +43,8 @@ type Options struct {
 	// check is gone without the proxy's (CheckGateTransition) — an emergency's override; and, for
 	// `boks proxy upgrade`, the refusal to take an image older than the running one (proxy.Older).
 	Force bool
+	// appLock is the app's lock as this run took it (lock).
+	appLock string
 }
 
 func (o Options) stamp() time.Time {
@@ -185,10 +187,11 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if image == "" {
 		return failed
 	}
-	locked := lock(ctx, r, log, cfg.App)
+	mine, locked := lock(ctx, r, log, cfg.App)
 	if locked == nil {
-		defer unlock(context.WithoutCancel(ctx), r, log, cfg.App)
+		defer unlock(context.WithoutCancel(ctx), r, log, cfg.App, mine)
 	}
+	o.appLock = mine
 	// A deploy brings its image to the server, and the image is this app's to remove once no release
 	// names it — also when the deploy goes no further than the pull, or its copy never comes up. The
 	// lock is for the list too: a prune under it rewrites the list, and would lose a line added meanwhile.
@@ -370,8 +373,12 @@ func (a *admission) look(ctx context.Context, cfg *config.Config, l launch, name
 		return nil, err
 	}
 	// A run may put its copy up and fail to record it: the record of what serves is then as it was, and only
-	// the copy tells (boks#243). One that does not run was left by a run that failed, and is retired as ever.
-	if i := slices.IndexFunc(s.old, func(c container) bool { return c.up() && !slices.Contains(l.copies, c.name) }); i >= 0 {
+	// the copy tells (boks#243). One docker keeps restarting is among them: it would be stopped with those that run,
+	// and the term in the lock does not count it. One that does not run was left by a run that failed, and is
+	// retired as ever.
+	if i := slices.IndexFunc(s.old, func(c container) bool {
+		return (c.up() || c.state == "restarting") && !slices.Contains(l.copies, c.name)
+	}); i >= 0 {
 		return nil, fmt.Errorf("another run started %s, a copy of %s, while this one was getting its image, and did not record it as serving; "+
 			"nothing of the app was changed: run `%s` if this version is still the one wanted", s.old[i].name, cfg.App, l.again)
 	}
@@ -570,6 +577,11 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 		// Not before the end of a cleanup, which a boks killed in the middle of it leaves to the guard. One that
 		// cannot be disarmed has acted, or will: this run is over either way.
 		defer func() { _ = g.disarm(cleanup); g.stop() }()
+	}
+	// The last moment at which a refusal costs nothing.
+	if err := adm.confirm(ctx); err != nil {
+		finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
+		return fmt.Errorf("%w\nnothing of the app was changed", err)
 	}
 	stopped, err := stopAll(ctx, r, log, live)
 	if err == nil && len(stopped) > 0 {
@@ -778,7 +790,15 @@ func bringBackSet(app, name string, stopped, live []string, token string) string
 // what runs and acts by it (admission.look). A lock lost before the start, to a person's `boks unlock`, is
 // taken again and the look with it. Only when neither is given back do the copies start without one: the
 // admission is not to be had for $turn seconds, and not while a run of this app may hold it by what its token
-// says and $each more. A run that waits for it then still looks after it has it.
+// says and $each more. A run that waits for it then still looks after it has it. A holder that is no run of this
+// app has the wait for the app's lock counted to it: past what its token says and $each more it is not waited
+// for again, or two abandoned locks would keep the app down for both waits in turn (boks#255). Its lock stays.
+//
+// Two of these scripts may be about one app, each with copies of its own, and one have the app's lock while the
+// other has the admission: each would look before the other's start (twin, boks#255). So whoever takes one lock
+// looks at the other after that. The one with the admission gives it back and waits; the one with the app's lock
+// keeps it and waits for that. In this order, since the app's lock is had by the one that came later, whose
+// copies served last. A twin that has not moved in $each seconds is dead, and waited for no more.
 //
 // The app's lock taken here is a file that names its taker, where a run's is a directory: cleared by hand and
 // taken by another meanwhile, it is not this script's to remove, and rm removes no directory, however close the
@@ -801,8 +821,8 @@ if [ -n "$new" ]; then
 fi
 [ $# -gt 0 ] || exit 0
 
-took= n=0 since=0 holder= doubt= me="$token $$" ticket="` + guardHolder + `.$token.$$"
-mine() {
+took= n=0 since=0 holder= doubt= file= met= from=0 me="$token $$" ticket="` + guardHolder + `.$token.$$"
+held() {
 	case $took in
 	run) [ "$(readlink "$admit")" = "$token" ];;
 	app) by=; read -r by < "$lock"; [ -f "$lock" ] && [ "${by:-$me}" = "$me" ];;
@@ -810,21 +830,43 @@ mine() {
 	*) return 1;;
 	esac
 } 2>/dev/null
+twin() {
+	case $took in
+	app) at=$(readlink "$admit"); case $at in "` + guardHolder + `.$app."*) ;; *) return 1;; esac;;
+	server) [ -f "$lock" ] || return 1; at=; read -r at < "$lock"; at="file $at";;
+	*) return 1;;
+	esac
+	[ "$at" = "$met" ] || { met=$at; from=$n; }
+	[ $((n-from)) -lt "$each" ]
+} 2>/dev/null
+mine() { held && ! twin; }
 take() {
-	took=run; ! mine || return 0
-	took=app; ! (set -C; : > "$lock") 2>/dev/null || { { echo "$me" > "$lock"; :; } 2>/dev/null; return 0; }
-	took=server; [ "$n" -lt "$wait" ] || ! ln -sn "$ticket" "$admit" 2>/dev/null || return 0
-	took=; return 1
+	took=run; ! held || return 0
+	took=app
+	[ -n "$file" ] && held || { file=; ! (set -C; : > "$lock") 2>/dev/null || { file=1; { echo "$me" > "$lock"; :; } 2>/dev/null; }; }
+	[ -z "$file" ] || { twin || return 0; took=; return 1; }
+	took=server; if twin || [ "$n" -lt "$wait" ] || ! ln -sn "$ticket" "$admit" 2>/dev/null; then took=; return 1; fi
+	twin || return 0
+	giveBack; return 1
 }
 over() {
-	[ "$n" -ge "$wait" ] || return 1
 	now=$(readlink "$admit"); [ "$now" = "$holder" ] || { holder=$now; since=$n; }
-	[ "$n" -ge $((wait+turn)) ] || return 1
-	case $holder in "$app".*.*) s=${holder##*.};; "$app".*) s=0;; *) return 0;; esac
+	[ "$n" -ge "$wait" ] && [ -z "$file" ] || return 1
+	case $holder in "` + guardHolder + `".*) s=0;; *.*.*) s=${holder##*.};; *) s=0;; esac
 	case $s in ''|*[!0-9]*) s=0;; esac
+	last=; [ "$n" -lt $((wait+turn)) ] || last=1
+	case $holder in
+	"$app".*) [ -n "$last" ] || return 1; [ "$since" -ge "$wait" ] || since=$wait;;
+	?*) [ -z "$last" ] || return 0;;
+	*) [ -n "$last" ]; return;;
+	esac
 	[ $((n-since)) -ge $((s+each)) ]
 }
-giveBack() { mine || return 0; case $took in app) rm -f "$lock";; server) rm -f "$admit";; esac; took=; }
+giveBack() {
+	[ -n "$took" ] || [ -z "$file" ] || took=app
+	held || return 0
+	case $took in app) rm -f "$lock"; file=;; server) rm -f "$admit";; esac; took=
+}
 trap 'giveBack 2>/dev/null' EXIT
 
 running() { up=$(docker ps --filter "label=boks.app=$app" --format '{{.Names}}'); }
@@ -844,6 +886,7 @@ while :; do
 		n=$((n+1)); sleep 1
 	done
 	[ "$took" != server ] || doubt="$lock was not given back in $n s; "
+	case $took:$(readlink "$admit") in "app:` + guardHolder + `.$app."*) doubt="$admit was not given back in $each s; ";; esac
 	[ -z "$bare" ] || doubt="neither $lock nor $admit was given back in $n s; "
 	dials=
 	try running || { up=; doubt="${doubt}docker did not say what runs; "; }
@@ -854,6 +897,7 @@ while :; do
 	done
 	[ -z "$bare" ] || break
 	! mine || break
+	[ "$took" != server ] || giveBack
 	n=$((n+1))
 done
 
@@ -1244,19 +1288,25 @@ func envFile(app, name string, env []byte) string {
 }
 
 // lock takes the app's lock, a directory. A file in its place is the cleanup of a cut run starting the old
-// copy again (bringBackRule), which is waited for: it holds the lock for moments, half a minute at most. One
+// copy again (bringBackRule), which is waited for: it holds the lock for moments, half a minute at most,
+// and longer only beside another cleanup of the app (twin), when the run gives up and says so. One
 // gone by the time it is asked about is free, and is tried for again.
-func lock(ctx context.Context, r remote.Runner, log io.Writer, app string) error {
+//
+// mine tells this directory from one made after it at the same path, "" when the server does not say. A person's
+// `boks unlock` may clear the lock of a live run, and the lock there from then on is another run's (boks#255).
+// It is asked of the directory, and nothing is written into it: an earlier boks clears it with rmdir.
+func lock(ctx context.Context, r remote.Runner, log io.Writer, app string) (mine string, err error) {
 	waited, free := 0, 0
 	for {
 		_, err := r.Run(ctx, "mkdir", lockPath(app))
 		if err == nil {
-			return nil
+			id, _ := r.Run(context.WithoutCancel(ctx), "stat", "-c", lockID, lockPath(app))
+			return strings.TrimSpace(id), nil
 		}
 		p := lockPath(app)
 		out, asked := r.Run(ctx, "sh", "-c", "if [ -f "+p+" ]; then echo cleanup; elif [ -e "+p+" ]; then echo held; else echo free; fi")
 		if ctx.Err() != nil {
-			return fmt.Errorf("the deploy lock of %s was not taken: %w", app, context.Cause(ctx))
+			return "", fmt.Errorf("the deploy lock of %s was not taken: %w", app, context.Cause(ctx))
 		}
 		switch holder := strings.TrimSpace(out); {
 		case asked == nil && holder == "cleanup" && waited < cleanupTries:
@@ -1270,12 +1320,20 @@ func lock(ctx context.Context, r remote.Runner, log io.Writer, app string) error
 		case asked == nil && holder == "free":
 			// Given back between the two calls; or never held, and it is the server that refuses the lock.
 			if free++; free == 5 {
-				return fmt.Errorf("could not take the deploy lock %s: %w", p, err)
+				return "", fmt.Errorf("could not take the deploy lock %s: %w", p, err)
 			}
 		default:
-			return inProgress(app)
+			return "", inProgress(app)
 		}
 	}
+}
+
+// lockID is what stat says of a lock's directory: its inode, and the time it was made, as an inode is used again.
+const lockID = "%i %w"
+
+// isLock is the shell's test that the app's lock is still the one lock returned as mine.
+func isLock(app, mine string) string {
+	return "[ \"$(stat -c " + remote.Quote(lockID) + " " + lockPath(app) + " 2>/dev/null)\" = " + remote.Quote(mine) + " ]"
 }
 
 // cleanupTries is how many times, a second apart, lock waits for a cleanup.
@@ -1314,10 +1372,17 @@ func servingNow(ctx context.Context, r remote.Runner, app string) (string, error
 	return strings.TrimSpace(out), nil
 }
 
-// unlock ends a run's hold on the app. The run has already given the admission lock back.
-func unlock(ctx context.Context, r remote.Runner, log io.Writer, app string) {
-	if _, err := r.Run(ctx, "rmdir", lockPath(app)); err != nil {
-		fmt.Fprintf(log, "warning: could not release %s: %v\n", lockPath(app), err)
+// unlock ends a run's hold on the app; mine is what lock returned. The run has already given the admission lock back.
+func unlock(ctx context.Context, r remote.Runner, log io.Writer, app, mine string) {
+	p := lockPath(app)
+	args := []string{"rmdir", p}
+	if mine != "" {
+		args = []string{"sh", "-c", "if " + isLock(app, mine) + "; then rmdir " + p + "; else echo lost; fi"}
+	}
+	if out, err := r.Run(ctx, args...); err != nil {
+		fmt.Fprintf(log, "warning: could not release %s: %v\n", p, err)
+	} else if strings.TrimSpace(out) == "lost" {
+		fmt.Fprintf(log, "warning: %s was cleared while this run held it; what is there now is not this run's, and stays\n", p)
 	}
 }
 

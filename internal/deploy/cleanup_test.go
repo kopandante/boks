@@ -25,6 +25,9 @@ type besideNeighbour struct {
 }
 
 func (s *besideNeighbour) Run(ctx context.Context, args ...string) (string, error) {
+	if args[0] == "touch" { // beside the run, as in simServer
+		return "", nil
+	}
 	cmd := strings.Join(args, " ")
 	if s.waiting && strings.HasPrefix(cmd, "sh -c readlink "+admitLock) {
 		s.admit = s.token()
@@ -105,7 +108,11 @@ func TestAWaitWithoutAnInterruptHasNoBoundOfTheCleanup(t *testing.T) {
 		s := newSim(t, "demo", true)
 		s.at, s.admit = -1, "convex.1699999999000000000.600"
 		start := time.Now()
-		time.AfterFunc(12*time.Minute, func() { s.admit = "" })
+		s.tick = func() {
+			if strings.HasPrefix(s.admit, "convex.") && time.Since(start) >= 12*time.Minute {
+				s.admit = ""
+			}
+		}
 		if err := Run(context.Background(), s, io.Discard, parse(t, onePort), "v2", Options{Now: time.Now}); err != nil || time.Since(start) < 12*time.Minute {
 			t.Errorf("after %s: %v", time.Since(start), err)
 		}
@@ -135,30 +142,26 @@ func TestACopyStartedDuringTheWaitForTheLockIsNotJoined(t *testing.T) {
 					old := s.boxes[oldCopy]
 					s.at, s.single, old.replace, old.running, old.addr = -1, true, "stop-first", false, 0
 					start := time.Now()
-					freed := make(chan struct{})
-					s.admit = "convex.1699999999000000000.120"
-					go func() {
-						defer close(freed)
+					guarded := false
+					s.tick = func() {
+						gone := time.Since(start)
 						// Neighbours in turn, each within its own time.
-						for n := 0; time.Since(start) < c.busy; n++ {
-							s.admit = fmt.Sprintf("convex.%d.120", 1699999999000000000+n)
-							time.Sleep(time.Minute)
+						if gone < c.busy {
+							s.admit = fmt.Sprintf("convex.%d.120", 1699999999000000000+int64(gone/time.Minute))
+						} else if strings.HasPrefix(s.admit, "convex.") {
+							s.admit = ""
 						}
-						s.admit = ""
-					}()
-					guarded := make(chan struct{})
-					go func() {
-						defer close(guarded)
-						for time.Sleep(time.Minute); s.locks["/tmp/boks-demo.lock"] && time.Since(start) < c.guard; time.Sleep(time.Second) {
+						if !guarded && gone >= time.Minute && (!s.locks["/tmp/boks-demo.lock"] || gone >= c.guard) {
+							guarded = true
+							if len(s.runningCopies()) == 0 || !c.deployed {
+								old.running, old.addr = true, old.born
+							}
 						}
-						if len(s.runningCopies()) == 0 || !c.deployed {
-							old.running, old.addr = true, old.born
-						}
-					}()
+					}
 					err := Run(context.Background(), s, io.Discard, parse(t, yaml), "v2", Options{Now: time.Now})
 					took := time.Since(start)
-					<-guarded
-					<-freed
+					time.Sleep(time.Minute)
+					s.tick()
 					if c.deployed != (err == nil) || !c.deployed && !strings.Contains(err.Error(), "nothing of the app was changed") {
 						t.Errorf("deployed %v wanted, got %v", c.deployed, err)
 					}
@@ -201,16 +204,23 @@ func TestARunDoesNotLetTheLockGoBetweenTheLookAndTheStart(t *testing.T) {
 			if !strings.HasPrefix(cmd, "sh -c [ \"$(readlink "+admitLock) {
 				return false
 			}
-			time.AfterFunc(5*time.Minute, func() {
-				if len(sim.runningCopies()) == 0 {
-					old.running, old.addr = true, old.born
+			since, started := time.Now(), false
+			sim.tick = func() {
+				if !started && time.Since(since) >= 5*time.Minute {
+					if started = true; len(sim.runningCopies()) == 0 {
+						old.running, old.addr = true, old.born
+					}
 				}
-			})
-			time.AfterFunc(10*time.Minute, func() { s.waiting, sim.admit = false, ""; s.taken = func(string) bool { return false } })
+				if s.waiting && time.Since(since) >= 10*time.Minute {
+					s.waiting, sim.admit = false, ""
+				}
+			}
+			s.taken = func(string) bool { return false }
 			return true
 		}
 		err := Run(context.Background(), s, io.Discard, parse(t, onePort+"replace: stop-first\n"), "v2", Options{Now: time.Now})
 		time.Sleep(11 * time.Minute)
+		sim.tick()
 		if up := sim.runningCopies(); err != nil || len(up) != 1 || up[0] == oldCopy || len(sim.broken) > 0 {
 			t.Errorf("%v: running %v, wrong on the way: %q", err, up, sim.broken)
 		}

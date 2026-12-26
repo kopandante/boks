@@ -36,6 +36,8 @@ type fake struct {
 	// onRun, when set, sees every command as it runs, before its answer is looked up: a test can
 	// change what the server says from then on.
 	onRun func(cmd string)
+	// admission is the token in the server's admission lock.
+	admission string
 	// stdin is what each command that is not a file write was given on its standard input.
 	stdin map[string]string
 	// files is what the writes left in each file, appends added to what was there: a read of the
@@ -248,6 +250,10 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 		return "", nil
 	}
 	switch c := args[len(args)-1]; {
+	case strings.HasPrefix(cmd, "ln -sn "):
+		f.admission = args[2]
+	case strings.HasPrefix(cmd, "sh -c readlink "+admitLock):
+		return f.admission, nil
 	case strings.HasPrefix(cmd, "docker run -d --name "):
 		delete(f.stopped, args[4])
 	case strings.HasPrefix(cmd, "docker stop "):
@@ -461,6 +467,7 @@ func TestRunHappyPath(t *testing.T) {
 		"docker pull ghcr.io/x/y:v2",
 		"docker tag ghcr.io/x/y:v2@sha256:pulled ghcr.io/x/y:boks-pulled",
 		"mkdir /tmp/boks-demo.lock",
+		"stat -c " + lockID + " /tmp/boks-demo.lock",
 		// The proxy and its networks are every app's, so booting it takes the server's admission lock; and what
 		// the run goes by is read under it.
 		admitTake("demo", "150"),
@@ -624,6 +631,7 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"docker pull ghcr.io/x/bot:v2",
 		"docker tag ghcr.io/x/bot:v2@sha256:pulled ghcr.io/x/bot:boks-pulled",
 		"mkdir /tmp/boks-bot.lock",
+		"stat -c " + lockID + " /tmp/boks-bot.lock",
 		"docker image inspect --format {{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{end}} ghcr.io/x/bot:v2@sha256:pulled",
 		// What the run goes by is read under the lock.
 		admitTake("bot", "92"),
@@ -651,6 +659,8 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"sh -c cat '.boks/bot/current' 2>/dev/null || true",
 		// From the first stop until the new copy is ready, the server itself brings the old one back.
 		"guard bot-v2-1700000000",
+		// And the last word before it: the admission lock is still this run's.
+		"sh -c readlink " + admitLock + " 2>/dev/null || true",
 		"docker stop bot-v1-1",
 		// The stop is confirmed by the container's state, not by the command having returned.
 		isRunningQuery + "bot-v1-1",

@@ -1243,7 +1243,11 @@ func TestANeighbourWaitsAsLongAsTheHolderSays(t *testing.T) {
 		start := time.Now()
 		err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", o)
 		took := time.Since(start)
-		if want := "may need it for " + c.least.String(); err == nil || !strings.Contains(err.Error(), want) {
+		want := "may need it for " + c.least.String()
+		if c.least == 0 {
+			want = "does not say for how long"
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", c.token, err, want)
 		}
 		if took < c.least+o.AdmitWait {

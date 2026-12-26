@@ -122,13 +122,13 @@ func TestALockGivenBackBetweenTheChecksIsTaken(t *testing.T) {
 			delete(f.fail, "mkdir")
 		}
 	}
-	if err := lock(context.Background(), f, io.Discard, "demo"); err != nil {
+	if _, err := lock(context.Background(), f, io.Discard, "demo"); err != nil {
 		t.Errorf("want the lock taken: %v", err)
 	}
 	g := newFake()
 	g.fail["mkdir"] = errors.New("Read-only file system")
 	g.out["sh -c if [ -f /tmp/boks-demo.lock ]"] = "free"
-	if err := lock(context.Background(), g, io.Discard, "demo"); err == nil || !strings.Contains(err.Error(), "Read-only") {
+	if _, err := lock(context.Background(), g, io.Discard, "demo"); err == nil || !strings.Contains(err.Error(), "Read-only") {
 		t.Errorf("want the server's words: %v", err)
 	}
 }

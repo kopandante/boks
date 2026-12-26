@@ -100,17 +100,18 @@ func MigrateProxy(ctx context.Context, r remote.Runner, log io.Writer, image str
 	if err != nil {
 		return err
 	}
-	var locked []string
+	var locked, mine []string
 	defer func() {
-		for _, app := range locked {
-			unlock(context.WithoutCancel(ctx), r, log, app)
+		for i, app := range locked {
+			unlock(context.WithoutCancel(ctx), r, log, app, mine[i])
 		}
 	}()
 	for _, app := range apps {
-		if err := lock(ctx, r, log, app); err != nil {
+		id, err := lock(ctx, r, log, app)
+		if err != nil {
 			return fmt.Errorf("%w; nothing was changed", err)
 		}
-		locked = append(locked, app)
+		locked, mine = append(locked, app), append(mine, id)
 	}
 	// A deploy holding a lock this run did not take is an app without a current release yet — its first
 	// deploy — which can still add a route to kamal-proxy after it is read.

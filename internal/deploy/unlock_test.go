@@ -91,13 +91,13 @@ func TestACleanupsLockIsWaitedForAndCleared(t *testing.T) {
 	hold()
 	time.AfterFunc(500*time.Millisecond, func() { _ = os.Remove(path) })
 	var log strings.Builder
-	if err := lock(context.Background(), tmpShell{dir: dir}, &log, "demo"); err != nil || !strings.Contains(log.String(), "waiting for the cleanup") {
+	if _, err := lock(context.Background(), tmpShell{dir: dir}, &log, "demo"); err != nil || !strings.Contains(log.String(), "waiting for the cleanup") {
 		t.Errorf("want the cleanup waited for: %v %q", err, log.String())
 	}
 	if st, err := os.Lstat(path); err != nil || !st.IsDir() {
 		t.Errorf("want the lock taken: %v", err)
 	}
-	if err := lock(context.Background(), tmpShell{dir: dir}, &log, "demo"); err == nil {
+	if _, err := lock(context.Background(), tmpShell{dir: dir}, &log, "demo"); err == nil {
 		t.Error("a deploy's lock is not waited for")
 	}
 }

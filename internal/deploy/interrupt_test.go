@@ -46,6 +46,9 @@ type simServer struct {
 	// docker starts it again.
 	fragile bool
 	broken  []string // what was wrong at some moment of the run
+	// tick is what others did on the server by the time of a call. It runs in the goroutine of the run, which is
+	// what keeps a test that waits free of races.
+	tick func()
 }
 
 type simBox struct {
@@ -135,6 +138,9 @@ func (s *simServer) step(ctx context.Context, cmd string, act func() (string, er
 	if s.dead {
 		return "", errors.New("boks is gone")
 	}
+	if s.tick != nil {
+		s.tick()
+	}
 	if s.n == s.kill {
 		_, _ = act()
 		s.dead = true
@@ -172,6 +178,10 @@ func (s *simServer) Pipe(ctx context.Context, content []byte, args ...string) (s
 }
 
 func (s *simServer) Run(ctx context.Context, args ...string) (string, error) {
+	// The beats of the guard and of the claim on the image, sent beside the run: they change nothing here.
+	if args[0] == "touch" {
+		return "", nil
+	}
 	if len(args) > 5 && args[3] == StartName {
 		args = args[5:]
 	}
