@@ -13,10 +13,8 @@ package ban
 // deny_ranges stays stronger than a key.
 
 import (
-	"fmt"
+	"errors"
 	"net/http"
-	"path"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -24,63 +22,36 @@ import (
 )
 
 // Bearer is one gate group's partner access as boks writes it for the ban: the hosts of the group's
-// app — exact, or a wildcard of one label — the paths and methods of its bearer, and the hex SHA-256 of
-// its tokens.
+// app — exact, or a wildcard of one label — and the group's read, judged as its gate judges it (key.Read).
 type Bearer struct {
-	Hosts   []string `json:"hosts"`
-	Paths   []string `json:"paths"`
-	Methods []string `json:"methods,omitempty"`
-	Digests []string `json:"digests"`
+	Hosts []string `json:"hosts"`
+	key.Read
 }
 
 type bearer struct {
-	hosts   []string
-	paths   []*regexp.Regexp
-	methods []string
-	digests key.Digests
+	hosts []string
+	read  *key.Reader
 }
 
-// compile is b with its hosts lowercase, its patterns compiled and its digests decoded.
+// compile is b with its hosts lowercase and its read ready to judge requests.
 func (b *Bearer) compile() (*bearer, error) {
-	if len(b.Hosts) == 0 || len(b.Paths) == 0 || len(b.Digests) == 0 {
-		return nil, fmt.Errorf("hosts, paths and digests: at least one each")
+	if len(b.Hosts) == 0 {
+		return nil, errors.New("hosts: at least one")
 	}
-	out := &bearer{methods: b.Methods}
-	if len(out.methods) == 0 {
-		out.methods = []string{http.MethodGet, http.MethodHead}
-	}
-	for _, h := range b.Hosts {
-		out.hosts = append(out.hosts, strings.ToLower(h))
-	}
-	var err error
-	if out.paths, err = compilePaths(b.Paths); err != nil {
+	read, err := b.Read.Compile()
+	if err != nil {
 		return nil, err
 	}
-	out.digests, err = key.Decode(b.Digests)
-	return out, err
-}
-
-func compilePaths(paths []string) ([]*regexp.Regexp, error) {
-	var out []*regexp.Regexp
-	for _, p := range paths {
-		re, err := regexp.Compile(p)
-		if err != nil {
-			return nil, fmt.Errorf("paths: %w", err)
-		}
-		out = append(out, re)
+	out := &bearer{read: read}
+	for _, h := range b.Hosts {
+		out.hosts = append(out.hosts, strings.ToLower(h))
 	}
 	return out, nil
 }
 
-// admits says whether r is a read the group's key lets in: its host, method and cleaned path, then the
-// token, compared with every digest in constant time.
+// admits says whether r is a read the group's key lets in, on one of its hosts.
 func (b *bearer) admits(r *http.Request) bool {
-	p := path.Clean(r.URL.Path)
-	if !slices.ContainsFunc(b.hosts, hostIs(r.Host)) || !slices.Contains(b.methods, r.Method) ||
-		!slices.ContainsFunc(b.paths, func(re *regexp.Regexp) bool { return re.MatchString(p) }) {
-		return false
-	}
-	return b.digests.Hold(r, "Authorization")
+	return slices.ContainsFunc(b.hosts, hostIs(r.Host)) && b.read.Admits(r)
 }
 
 // hostIs matches a host of the policy against the request's Host, without its port and the root's dot,

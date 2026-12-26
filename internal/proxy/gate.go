@@ -99,6 +99,8 @@ type gateHandler struct {
 	app, group string
 	raw        json.RawMessage
 	bearer     *banBearer
+	// bearerRaw is the bearer as raw has it, digests in place.
+	bearerRaw json.RawMessage
 	// enforce says the group's gate refuses: a request whose key does not pass needs the site's token there.
 	enforce bool
 }
@@ -135,6 +137,7 @@ func gateHandlers(p Policy) ([]gateHandler, error) {
 		}
 		h["secrets"] = secrets
 		var key *banBearer
+		var keyRaw json.RawMessage
 		if g.Bearer != nil {
 			var b map[string]json.RawMessage
 			if err := json.Unmarshal(g.raw["bearer"], &b); err != nil {
@@ -154,7 +157,10 @@ func gateHandlers(p Policy) ([]gateHandler, error) {
 			}
 			delete(bearer, "digests_env")
 			bearer["digests"] = digests
-			h["bearer"] = bearer
+			if keyRaw, err = json.Marshal(bearer); err != nil {
+				return nil, err
+			}
+			h["bearer"] = keyRaw
 			key.Hosts, key.Digests = nil, digests
 		}
 		h["handler"] = "boks_gate"
@@ -162,7 +168,7 @@ func gateHandlers(p Policy) ([]gateHandler, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, gateHandler{app: g.App, group: g.Name, raw: raw, bearer: key, enforce: g.Mode == "enforce"})
+		out = append(out, gateHandler{app: g.App, group: g.Name, raw: raw, bearer: key, bearerRaw: keyRaw, enforce: g.Mode == "enforce"})
 	}
 	return out, nil
 }
@@ -261,13 +267,18 @@ func gateMatches(hs []gateHandler, fragments []Fragment, tls bool) ([]gatedMatch
 	return out, nil
 }
 
-// keyMatches are the matcher sets of the requests with a valid key: each of p's keys on its domains, and each
-// gate group's bearer on its app's hosts, methods and paths. The key's digest is checked (proxy/key), so the
-// set matches no request without a key or with a wrong one, and every filter may leave it out: such a
-// request goes straight to what checks the key — the gate, or the app — while any other is judged as if it
-// brought none. The hosts are the app's on both servers: a key is as valid on 80, which redirects. A group
-// in log is no exception, as the header alone opens nothing here.
-func keyMatches(p Policy, hs []gateHandler, fragments []Fragment) ([]match, error) {
+// keyMatches are the matcher sets of the requests with a valid key on one server: each of p's keys on its
+// domains, and each gate group's bearer where the group's gate judges the request. The key's digest is checked
+// (proxy/key), so the set matches no request without a key or with a wrong one, and every filter may leave it
+// out: such a request goes straight to what checks the key — the gate, or the app — while any other is judged
+// as if it brought none.
+//
+// A group's set is its gate route's own matcher (gateMatches) with the `bearer` its handler gets, never worked
+// out again from the app's hosts: a wildcard's set of its own took in admin.w.test of another app, where the
+// partner's key opened what deny_ranges and the blocks close (boks#253). On 80 it is also what 443's gate
+// judges, since 80 redirects those requests there. A group in log is no exception, as the header alone opens
+// nothing here.
+func keyMatches(p Policy, hs []gateHandler, fragments []Fragment, tls bool) ([]match, error) {
 	var out []match
 	for _, k := range p.Keys {
 		digests := p.GateSecrets[k.DigestsEnv]
@@ -277,9 +288,22 @@ func keyMatches(p Policy, hs []gateHandler, fragments []Fragment) ([]match, erro
 		out = append(out, match{HeaderRegexp: map[string]regexpMatch{"Host": {Pattern: domainsPattern(k.Domains)}},
 			Key: &keyMatch{Header: k.Header, Digests: digests}})
 	}
-	for _, b := range banBearers(hs, fragments) {
-		out = append(out, match{Host: b.Hosts, Method: b.methods(), PathRegexp: &regexpMatch{Pattern: anyOf(b.Paths)},
-			Key: &keyMatch{Header: "Authorization", Digests: b.Digests}})
+	servers := []bool{tls}
+	if !tls {
+		servers = append(servers, true)
+	}
+	for _, s := range servers {
+		gm, err := gateMatches(hs, fragments, s)
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range gm {
+			if g.bearer == nil {
+				continue
+			}
+			g.m.Key = &keyMatch{Bearer: g.bearerRaw}
+			out = append(out, g.m)
+		}
 	}
 	return out, nil
 }

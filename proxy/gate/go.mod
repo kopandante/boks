@@ -64,6 +64,7 @@ require (
 	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
+	github.com/kopandante/boks/proxy/ban v0.0.0
 	github.com/kopandante/boks/proxy/key v0.0.0
 	github.com/libdns/libdns v1.1.1 // indirect
 	github.com/manifoldco/promptui v0.9.0 // indirect
@@ -155,3 +156,5 @@ require (
 )
 
 replace github.com/kopandante/boks/proxy/key => ../key
+
+replace github.com/kopandante/boks/proxy/ban => ../ban

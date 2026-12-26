@@ -226,11 +226,15 @@ func TestAValidKeyPassesByEveryFilter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sets := `{"boks_key":{"digests":["` + carsDigest + `"],"header":"X-Cars-Key"},"header_regexp":{"Host":{"pattern":"(?i)^([^.:/]+\\.)*(api\\.example\\.com)\\.?(:[0-9]+)?$"}}},` +
-		`{"boks_key":{"digests":["` + digest + `"],"header":"Authorization"},"host":["plain.shop.example.com","shop.example.com","www.shop.example.com"],` +
-		`"method":["GET","HEAD"],"path_regexp":{"pattern":"(?:^/api/encar(/|$))"}}`
+	cars := `{"boks_key":{"digests":["` + carsDigest + `"],"header":"X-Cars-Key"},"header_regexp":{"Host":{"pattern":"(?i)^([^.:/]+\\.)*(api\\.example\\.com)\\.?(:[0-9]+)?$"}}}`
+	partner := func(hosts string) string {
+		return `,{"boks_key":{"bearer":{"digests":["` + digest + `"],"paths":["^/api/encar(/|$)"]}},"host":[` + hosts + `]}`
+	}
+	// 443 has the group's TLS hosts, as its gate route there; 80 its plain one, and those it redirects.
+	https := partner(`"shop.example.com","www.shop.example.com"`)
+	servers := map[string]string{"https": cars + https, "http": cars + partner(`"plain.shop.example.com"`) + https}
 	allows := `{"path":["/.well-known/acme-challenge/*"]},{"header_regexp":{"User-Agent":{"pattern":"(?i)n8n"}}},`
-	for _, name := range []string{"https", "http"} {
+	for name, sets := range servers {
 		routes := dig(decoded(t, b), "apps", "http", "servers", name, "routes").([]any)
 		ban, _ := json.Marshal(routes[0].(map[string]any)["match"])
 		if want := `[{"not":[` + allows + sets + `]},{"client_ip":{"ranges":["89.167.100.21/32"]},"not":[` + sets + `]}]`; string(ban) != want {

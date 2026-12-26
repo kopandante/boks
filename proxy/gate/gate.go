@@ -25,6 +25,8 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
+
+	"github.com/kopandante/boks/proxy/key"
 )
 
 func init() { caddy.RegisterModule(Handler{}) }
@@ -101,7 +103,7 @@ type Handler struct {
 	checksExempt []netip.Prefix
 	checksNoBan  []netip.Prefix
 	tokenPools   [][]netip.Prefix // TokenPools' sets, one slice of prefixes each
-	bearer       *bearer
+	bearer       *key.Reader
 	bans         *banStore    // the tests' own; sharedBans when nil
 	pages        *pageStore   // the tests' own; sharedPages when nil
 	rhythms      *rhythmStore // the tests' own; sharedRhythms when nil
@@ -130,7 +132,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("exempt: %w", err)
 	}
 	if h.Bearer != nil {
-		if h.bearer, err = h.Bearer.compile(); err != nil {
+		if h.bearer, err = h.Bearer.Compile(); err != nil {
 			return fmt.Errorf("bearer: %w", err)
 		}
 	}
@@ -420,7 +422,7 @@ func (h *Handler) decide(r *http.Request, ip string) decision {
 	if h.fault != nil {
 		h.fault()
 	}
-	if unclean(r.URL) {
+	if key.Unclean(r.URL) {
 		return deny("unclean_path", badPath)
 	}
 	p := path.Clean(r.URL.Path)

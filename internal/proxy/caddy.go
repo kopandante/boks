@@ -565,7 +565,7 @@ func policyRoutes(p Policy, hs []gateHandler, fragments []Fragment, s *server, t
 	var bearers []banBearer
 	switch {
 	case p.CheckKeys:
-		if keyed, err = keyMatches(p, hs, fragments); err != nil {
+		if keyed, err = keyMatches(p, hs, fragments, tls); err != nil {
 			return err
 		}
 	case p.SpareBearer:
@@ -730,9 +730,11 @@ type (
 		// Expression is a CEL expression over the request and its placeholders.
 		Expression string `json:"expression,omitempty"`
 	}
+	// keyMatch is Header with Digests, or Bearer, a gate group's as its handler has it.
 	keyMatch struct {
-		Header  string   `json:"header"`
-		Digests []string `json:"digests"`
+		Header  string          `json:"header,omitempty"`
+		Digests []string        `json:"digests,omitempty"`
+		Bearer  json.RawMessage `json:"bearer,omitempty"`
 	}
 	remoteIP struct {
 		Ranges []string `json:"ranges"`

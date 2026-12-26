@@ -54,6 +54,8 @@ func TestAMatcherMustBeWhole(t *testing.T) {
 		"no header":  {Digests: []string{digestOf(secret)}},
 		"no digests": {Header: "X-Cars-Key"},
 		"a key":      {Header: "X-Cars-Key", Digests: []string{secret}},
+		"both":       {Header: "X-Cars-Key", Digests: []string{digestOf(secret)}, Bearer: &Read{Paths: []string{"^/api/"}, Digests: []string{digestOf(secret)}}},
+		"no paths":   {Bearer: &Read{Digests: []string{digestOf(secret)}}},
 	} {
 		if err := m.Provision(caddy.Context{}); err == nil {
 			t.Errorf("%s: want refused", name)

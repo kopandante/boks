@@ -192,7 +192,8 @@ func askImage(ctx context.Context, r remote.Runner, probe []byte, what string) e
 
 // keyProbe is a config of one route left out for a valid key, as every filter's is; the digest is that of nothing.
 const keyProbe = `{"admin":{"disabled":true},"apps":{"http":{"servers":{"probe":{"listen":[":80"],"routes":[{"match":[{"not":[` +
-	`{"boks_key":{"header":"X-Probe","digests":["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]}}]}],` +
+	`{"boks_key":{"header":"X-Probe","digests":["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]}},` +
+	`{"boks_key":{"bearer":{"paths":["^/api/"],"digests":["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]}}}]}],` +
 	`"handle":[{"handler":"static_response"}]}]}}}}}`
 
 // CheckKeys refuses, before anything changes, a policy with keys this server cannot run: digests neither

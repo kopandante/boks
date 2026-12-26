@@ -68,12 +68,15 @@ func (ds Digests) Hold(r *http.Request, header string) bool {
 	return match == 1
 }
 
-// Matcher is http.matchers.boks_key: a request that brings in Header a key whose digest is among Digests.
+// Matcher is http.matchers.boks_key, one of two: a request that brings in Header a key whose digest is among
+// Digests, whatever its path, or — Bearer, a gate group's own — a read that group's gate lets in by its key.
 type Matcher struct {
-	Header  string   `json:"header"`
-	Digests []string `json:"digests"`
+	Header  string   `json:"header,omitempty"`
+	Digests []string `json:"digests,omitempty"`
+	Bearer  *Read    `json:"bearer,omitempty"`
 
 	digests Digests
+	bearer  *Reader
 }
 
 // CaddyModule returns the Caddy module information.
@@ -83,16 +86,26 @@ func (Matcher) CaddyModule() caddy.ModuleInfo {
 
 // Provision decodes the digests.
 func (m *Matcher) Provision(caddy.Context) error {
+	var err error
+	if m.Bearer != nil {
+		if m.Header != "" || len(m.Digests) > 0 {
+			return errors.New("bearer goes without header and digests")
+		}
+		m.bearer, err = m.Bearer.Compile()
+		return err
+	}
 	if m.Header == "" {
 		return errors.New("header: required")
 	}
-	var err error
 	m.digests, err = Decode(m.Digests)
 	return err
 }
 
 // MatchWithError says whether r brings a valid key.
 func (m *Matcher) MatchWithError(r *http.Request) (bool, error) {
+	if m.bearer != nil {
+		return m.bearer.Admits(r), nil
+	}
 	return m.digests.Hold(r, m.Header), nil
 }
 
