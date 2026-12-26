@@ -239,6 +239,12 @@ func (s *simServer) do(ctx context.Context, cmd string, args []string) (string, 
 		if quoted.FindStringSubmatch(cmd)[1] == s.admit {
 			s.admit = ""
 		}
+	case has("sh -c case \"$(readlink " + admitLock):
+		tokens := quoted.FindAllStringSubmatch(cmd, 2) // the one said, the one held (declare)
+		if s.admit != tokens[0][1] && s.admit != tokens[1][1] {
+			return "lost", nil
+		}
+		s.admit = tokens[0][1]
 	case has("docker ps -a --filter name=^boks-proxy$"):
 		return caddyUp, nil
 	case has("docker ps -a --filter name="):

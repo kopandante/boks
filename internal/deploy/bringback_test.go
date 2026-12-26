@@ -19,7 +19,7 @@ type brought struct {
 	other   string // v3: no, serves, runs (without serving)
 	ps      string // docker's answer about what runs: ok, once (fails once), fails
 	asked   string // who says which copy serves: proxy, silent (the proxy does not answer), record (no routes)
-	lock    string // the app's: ours, free, stuck
+	lock    string // the app's: ours, free, stuck; or stuck with the admission lock held, by "a neighbour" or "a run" of the app
 }
 
 // table is the decision, the first row that fits. "" fits anything. It is the one in docs/architecture.md.
@@ -60,7 +60,9 @@ docker() {
 	"exec "*) ! fails caddy || return 1; read -r is < caddy; echo "$is";;
 	"stop "*) [ -e "box/$last" ] && echo exited > "box/$last";;
 	"rm "*) ! fails rm || return 1; rm -f "box/$last";;
-	"start "*) ! fails start || return 1; [ -e "box/$last" ] && echo running > "box/$last";;
+	"start "*) ! fails start || return 1
+		case "$(readlink tmp/boks.admit.lock)" in demo.1|_guard.demo.*) ;; *) [ -f tmp/boks-demo.lock ] || echo "started under no lock" >> logged;; esac
+		[ -e "box/$last" ] && echo running > "box/$last";;
 	esac
 }
 sleep() { :; }
@@ -126,8 +128,9 @@ func (b brought) run(t *testing.T, script string) (up []string, logged string) {
 			t.Fatal(err)
 		}
 	}
-	if b.lock == "ours" {
-		if err := os.Symlink("demo.1", filepath.Join(dir, "tmp/boks.admit.lock")); err != nil {
+	admission := filepath.Join(dir, "tmp/boks.admit.lock")
+	if holder := map[string]string{"ours": "demo.1", "a neighbour": "convex.1.600", "a run": "demo.9.4"}[b.lock]; holder != "" {
+		if err := os.Symlink(holder, admission); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -136,6 +139,9 @@ func (b brought) run(t *testing.T, script string) (up []string, logged string) {
 	_ = cmd.Run()
 	if _, err := os.Stat(filepath.Join(dir, "tmp/boks-demo.lock")); (err == nil) != (b.lock != "free") {
 		t.Errorf("%+v: the app's lock was changed", b)
+	}
+	if left, _ := os.Readlink(admission); strings.HasPrefix(left, guardHolder) {
+		t.Errorf("%+v: the admission lock was not given back: %s", b, left)
 	}
 	files, _ := filepath.Glob(filepath.Join(dir, "box/*"))
 	for _, f := range files {
@@ -150,9 +156,7 @@ func (b brought) run(t *testing.T, script string) (up []string, logged string) {
 // Every state there is, against the table; and in none of them is the app worse off than main left it: if the
 // copy that serves runs there, it runs here (the reviews of boks#238).
 func TestBringBackFollowsTheTable(t *testing.T) {
-	was := bringBackWait
-	bringBackWait = 3 * time.Second
-	t.Cleanup(func() { bringBackWait = was })
+	shortWaits(t)
 	var states []brought
 	for _, removal := range []string{"none", "ok", "unlisted", "stays"} {
 		for _, beside := range []string{"no", "yes"} {
@@ -213,6 +217,9 @@ func (b brought) check(t *testing.T, starts, loud bool) {
 	if b.other == "serves" {
 		serving = "demo-v3-3"
 	}
+	if bare := b.lock == "a neighbour" || b.lock == "a run"; starts && strings.Contains(logged, "under no lock") != bare {
+		t.Errorf("%+v: want a start without a lock %v: %q", b, bare, logged)
+	}
 	if onMain, _ := b.run(t, fmt.Sprintf(mainScript, rm)); slices.Contains(onMain, serving) && !slices.Contains(up, serving) {
 		t.Errorf("%+v: %s serves on main (%v) and not here (%v)", b, serving, onMain, up)
 	}
@@ -232,15 +239,82 @@ func TestBringBackStartsAgain(t *testing.T) {
 // The lock the cleanup took is cleared by hand while it starts the old copy, and another run takes it: it is
 // that run's, and stays (boks#243).
 func TestBringBackLeavesALockThatIsNotItsOwn(t *testing.T) {
+	shortWaits(t)
 	for holder, take := range map[string]string{
 		"a deploy":        "mkdir /tmp/boks-demo.lock",
 		"another cleanup": "echo another > /tmp/boks-demo.lock",
 	} {
 		b := brought{"none", "no", "no", "ok", "proxy", "taken over"}
 		script := strings.Replace(bringBackScript("demo", "", []string{"demo-old-1"}, []string{"demo-old-1"}, "demo.1"),
-			"\nstart() {", "\nrm -rf /tmp/boks-demo.lock; "+take+"\nstart() {", 1)
+			atStart, "\n[ -e lost ] || { : > lost; rm -rf /tmp/boks-demo.lock; "+take+"; }"+atStart, 1)
 		if up, _ := b.run(t, script); !slices.Contains(up, "demo-old-1") {
 			t.Errorf("%s: the old copy was not started: %v", holder, up)
+		}
+	}
+}
+
+func shortWaits(t *testing.T) {
+	was := bringBackWaits
+	bringBackWaits.app, bringBackWaits.server, bringBackWaits.holder = 3*time.Second, 3*time.Second, 3*time.Second
+	t.Cleanup(func() { bringBackWaits = was })
+}
+
+// atStart is where the rule has looked at what runs and is about to act.
+const atStart = "\n\t! mine || break\n"
+
+// Neither lock to be had: the app is not left down for good. The admission lock of a run of this app, which may be
+// between its look and its start, is waited for as long as its token says; one that serves by then is found.
+func TestBringBackWithoutALock(t *testing.T) {
+	shortWaits(t)
+	for _, lock := range []string{"a neighbour", "a run"} {
+		for _, other := range []string{"no", "serves", "runs"} {
+			for _, asked := range []string{"proxy", "record"} {
+				brought{"ok", "no", other, "ok", asked, lock}.check(t, other != "serves", other != "serves")
+			}
+		}
+	}
+}
+
+// The guard of a dead run beside a run of now that holds the app's lock. Each case is what that run does at a
+// second of the guard's wait, which is 3 for the app's lock, 3 for the admission one, and for a run of the app that
+// holds it the 4 its token says and 3 more. Never two copies at once, and never none.
+func TestBringBackBesideAnotherRun(t *testing.T) {
+	shortWaits(t)
+	serve := "echo running > box/demo-v3-3; echo 'demo-v3-3 demo-v3-3' > .boks/demo/serving\n"
+	give := "rm -f tmp/boks.admit.lock\n"
+	for name, c := range map[string]struct {
+		lock string
+		at   map[int]string
+		want string
+	}{
+		"it starts its copy under the admission lock": {"a run", map[int]string{8: serve + give}, "demo-v3-3"},
+		"it gets the admission after a neighbour": {"a neighbour", map[int]string{
+			5: give + "ln -s demo.9.4 tmp/boks.admit.lock\n", 11: serve + give}, "demo-v3-3"},
+		"it says its term late":             {"a run", map[int]string{9: give + "ln -s demo.9.4.4 tmp/boks.admit.lock\n", 14: serve + give}, "demo-v3-3"},
+		"it fails and starts none":          {"a run", map[int]string{8: give}, "demo-old-1"},
+		"it waits for the admission itself": {"stuck", nil, "demo-old-1"},
+	} {
+		hook := "t=0; sleep() { t=$((t+1)); case $t in\n"
+		for at, do := range c.at {
+			hook += fmt.Sprintf("%d) %s;;\n", at, do)
+		}
+		b := brought{"none", "no", "no", "ok", "record", c.lock}
+		up, logged := b.run(t, hook+"esac; }\n"+bringBackScript("demo", "", []string{"demo-old-1"}, []string{"demo-old-1"}, "demo.1"))
+		if !slices.Equal(up, []string{c.want}) || strings.Contains(logged, "under no lock") {
+			t.Errorf("%s: want %s alone, running %v, log %q", name, c.want, up, logged)
+		}
+	}
+}
+
+// The lock is cleared by hand between the look and the start, and a run puts its copy up: the guard looks again.
+func TestBringBackLooksAgainAfterALostLock(t *testing.T) {
+	shortWaits(t)
+	for _, lock := range []string{"ours", "free", "stuck"} {
+		b := brought{"none", "no", "no", "ok", "record", lock}
+		script := strings.Replace(bringBackScript("demo", "", []string{"demo-old-1"}, []string{"demo-old-1"}, "demo.1"), atStart,
+			"\n[ -e lost ] || { : > lost; rm -f tmp/boks.admit.lock tmp/boks-demo.lock 2>/dev/null; echo running > box/demo-v3-3; echo 'x demo-v3-3' > .boks/demo/serving; }"+atStart, 1)
+		if up, _ := b.run(t, script); !slices.Equal(up, []string{"demo-v3-3"}) {
+			t.Errorf("%s: running %v", lock, up)
 		}
 	}
 }

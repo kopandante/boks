@@ -215,6 +215,10 @@ func (f *fake) Run(ctx context.Context, args ...string) (string, error) {
 	} else if len(args) > 3 && args[3] == release.PinName {
 		cmd = "docker tag " + args[4] + "@" + args[5] + " " + args[6]
 	}
+	if said, ok := strings.CutPrefix(cmd, `sh -c case "$(readlink `+admitLock+`)" in '`); ok {
+		said, _, _ = strings.Cut(said, "'")
+		cmd = "declare " + said
+	}
 	f.calls = append(f.calls, cmd)
 	if f.onRun != nil {
 		f.onRun(cmd)
@@ -458,9 +462,8 @@ func TestRunHappyPath(t *testing.T) {
 		"docker pull ghcr.io/x/y:v2",
 		"docker tag ghcr.io/x/y:v2@sha256:pulled ghcr.io/x/y:boks-pulled",
 		"mkdir /tmp/boks-demo.lock",
-		// Nor did another run change what serves meanwhile.
-		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
-		// The proxy and its networks are every app's, so booting it takes the server's admission lock.
+		// The proxy and its networks are every app's, so booting it takes the server's admission lock; and what
+		// the run goes by is read under it.
 		admitTake("demo"),
 		"docker network inspect boks",
 		proxyProbe,
@@ -478,13 +481,13 @@ func TestRunHappyPath(t *testing.T) {
 		ownBoks,
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
 		"sh -c if [ -f '.boks/_proxy/caddy.json' ]; then echo present; cat '.boks/_proxy/caddy.json'; else echo absent; fi",
-		admitGive("demo"),
+		// Nor did another run change what serves meanwhile.
+		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		// What the proxy serves for the app now: where a failed switch would send the routes back.
 		fragsRead,
 		// With the server's policy: a host the gate's app would share is refused here too.
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
 		"docker ps -a --filter label=boks.app=demo --format {{.Names}}\t{{.Label \"boks.ports\"}}\t{{.Label \"boks.replace\"}}\t{{.State}}",
-		admitTake("demo"),
 		// Asked again under the admission lock, then the network is made.
 		netOwnerQuery("boks-demo"),
 		boxesQuery,
@@ -622,9 +625,11 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"docker pull ghcr.io/x/bot:v2",
 		"docker tag ghcr.io/x/bot:v2@sha256:pulled ghcr.io/x/bot:boks-pulled",
 		"mkdir /tmp/boks-bot.lock",
+		"docker image inspect --format {{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{end}} ghcr.io/x/bot:v2@sha256:pulled",
+		// What the run goes by is read under the lock.
+		admitTake("bot"),
 		// Nor did another run change what serves meanwhile.
 		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",
-		"docker image inspect --format {{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{end}} ghcr.io/x/bot:v2@sha256:pulled",
 		// Whether the app has routes to drop is its fragment's to say, not the proxy's.
 		frags + `; do [ -f "$f" ] && cat "$f"; done; true`,
 		// With the server's policy: a host the gate's app would share is refused here too.
@@ -638,7 +643,8 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
 		applied + "; then echo present; cat '.boks/_proxy/caddy.json'; else echo absent; fi",
 		"docker ps --filter label=boks.app=bot --format {{.Names}}",
-		admitTake("bot", "92"),
+		// How long it is held follows from how many copies run.
+		"declare bot.1700000000000000000.92",
 		netOwnerQuery("boks-bot"),
 		boxesQuery,
 		"docker network create --label boks.app=bot boks-bot",
@@ -656,15 +662,12 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 			"--env-file .boks/bot/bot-v2-1700000000.env ghcr.io/x/bot:v2@sha256:pulled",
 		"docker inspect --format {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} bot-v2-1700000000",
 		"unguard bot-v2-1700000000",
-		// In stop-first the admission lasts until the new copy is up.
-		admitGive("bot", "92"),
 		"rm -f .boks/_pulling/claim",
 		cronClear("bot"),
-		// Recorded: no proxy routes to the app, so the proxy is not left on its network — asked under
-		// the lock.
-		admitTake("bot"),
+		// Recorded: no proxy routes to the app, so the proxy is not left on its network. In
+		// stop-first the admission lasts until here.
 		proxyNets,
-		admitGive("bot"),
+		admitGive("bot", "92"),
 		"docker stop bot-v1-1",
 		"docker rm -v bot-v1-1",
 		"sh -c ls -1 '.boks/bot/releases' 2>/dev/null || true",
@@ -1298,8 +1301,8 @@ func TestARunOvertakenDuringItsPullChangesNothing(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "demo-v3-1700000005") || !strings.Contains(err.Error(), "boks deploy v2") {
 		t.Errorf("want the other release named, got %v", err)
 	}
-	if f.has("docker run") || f.has("docker stop") || f.has("ln -sn") || !f.has("rmdir /tmp/boks-demo.lock") {
-		t.Errorf("nothing changes, and the lock is given back: %v", f.calls)
+	if f.has("docker run") || f.has("docker stop") || f.appended() || !f.has(admitGive("demo")) || !f.has("rmdir /tmp/boks-demo.lock") {
+		t.Errorf("nothing changes, and the locks are given back: %v", f.calls)
 	}
 }
 

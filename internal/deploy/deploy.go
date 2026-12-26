@@ -206,22 +206,21 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if locked != nil {
 		return locked
 	}
-	// Two runs may pull at once, and the one whose image came last must not undo the other: it was started
-	// over the version that served then.
-	if now, err := servingNow(ctx, r, cfg.App); err != nil {
-		return err
-	} else if now != l.seen {
-		return fmt.Errorf("another run changed the serving release of %s while this one was getting its image (%q before, %q now); "+
-			"nothing of the app was changed: run `%s` if this version is still the one wanted", cfg.App, l.seen, now, l.again)
-	}
 	// Whether the container will have a health check is known before anything is touched: from the
 	// config, or else from the image. A deploy that is bound to be refused must not first take the
 	// running copy down.
 	if !routed && cfg.Healthcheck == nil && declaresNoHealthcheck(ctx, r, image) {
 		return noHealthcheck(cfg)
 	}
+	// One admission from here to the end of a stop-first run, and to the start of the new copy of an overlap: what
+	// the server is found to be, what is decided by it and what is done are one piece to every other run and guard.
+	adm, err := admit(ctx, r, log, cfg.App, o)
+	if err != nil {
+		return fmt.Errorf("%w\nnothing of the app was changed", err)
+	}
+	defer adm.release(ctx)
 	if routed {
-		if err := bootProxy(ctx, r, log, cfg.App, cfg.ProxyImage, cfg.ProxyImageNamed, o); err != nil {
+		if err := proxy.Boot(ctx, r, log, cfg.ProxyImage, cfg.ProxyImageNamed); err != nil {
 			return err
 		}
 		// Caddy refuses a config that names a certificate file the server lacks — the switch would
@@ -232,84 +231,21 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 			return fmt.Errorf("%s is missing on this server: run `boks cert issue` before deploying an app with a cert block", crt)
 		}
 	}
-	// What the proxy serves for the app now, from the fragments on the server: where a failed switch
-	// sends the routes back, and what an app that no longer publishes a port still has — routes that
-	// would keep answering, with a 502, from the container retire is about to delete.
-	fs, err := proxy.Fragments(ctx, r)
+	now, err := adm.look(ctx, cfg, l, name)
 	if err != nil {
 		return err
 	}
-	was := proxy.Of(fs, cfg.App)
-	// A host another app routes would make the config the switch reloads with invalid: refused now,
-	// while nothing of the app has changed.
-	pol, err := proxy.ReadPolicy(ctx, r)
-	if err != nil {
-		return err
-	}
-	if err := proxy.CheckHosts(pol, fs, cfg.App, routesTo(cfg, name)); err != nil {
-		return err
-	}
-	old, err := containers(ctx, r, cfg.App)
-	if err != nil {
-		return err
-	}
-	// A run may put its copy up and fail to record it: the record of what serves is then as it was, and only
-	// the copy tells (boks#243). One that does not run was left by a run that failed, and is retired as ever.
-	if i := slices.IndexFunc(old, func(c container) bool { return c.up() && !slices.Contains(l.copies, c.name) }); i >= 0 {
-		return fmt.Errorf("another run started %s, a copy of %s, while this one was getting its image, and did not record it as serving; "+
-			"nothing of the app was changed: run `%s` if this version is still the one wanted", old[i].name, cfg.App, l.again)
-	}
-	// An app that drops its routes on a server still on kamal-proxy: its routes there are kamal-proxy's,
-	// which this boks does not touch, and retiring the copies they dial would leave them answering 502
-	// — and leave hosts the migration could not place. Refused like a deploy with routes, before
-	// anything of the app changes.
-	if !routed && !allRouteless(old) {
-		state, kind, err := proxy.State(ctx, r)
-		if err != nil {
-			return err
-		}
-		if state != "" && kind != proxy.Kind {
-			return proxy.NotCaddy()
+	if now.stopFirst {
+		if err := adm.declare(ctx, stopFirstHold(cfg, len(now.live))); err != nil {
+			return fmt.Errorf("%w\nnothing of the app was changed", err)
 		}
 	}
-	// Routes to drop: the app's fragment, or a removal a cut run wrote to the fragments but never got
-	// into the config the proxy runs.
-	dropRoutes := false
-	if !routed {
-		if dropRoutes = len(was) > 0; !dropRoutes {
-			if dropRoutes, err = proxy.Lags(ctx, r, fs); err != nil {
-				return err
-			}
-		}
-	}
-	// The copies on the server have a say in how they are replaced, and it is read from them, not
-	// from what the journal believes is serving: a release that started and failed to be recorded
-	// still writes its volume. Either side asking for stop-first is enough.
-	stopFirst, live, err := replacing(ctx, r, cfg, l.stopFirst, old)
-	if err != nil {
-		return err
-	}
-	// The failure path of stop-first force-removes the new container by name, so that name must not
-	// already belong to an earlier copy: two deploys of one tag within a second would otherwise remove
-	// the very copy that was meant to come back.
-	if slices.Contains(names(old), name) {
-		return fmt.Errorf("a container named %s already exists (the same tag was deployed less than a second ago); retry in a second", name)
-	}
-	var hold time.Duration
-	if stopFirst {
-		hold = stopFirstHold(cfg, len(live))
-	}
-	adm, err := admitFor(ctx, r, log, cfg.App, hold, o)
-	if err != nil {
-		return err
-	}
-	defer adm.release(ctx)
 	// Asked again now that no other deploy is admitting a container: the first answer may be minutes old.
 	fresh, err := checkNetworks(ctx, r, cfg, name)
 	if err != nil {
 		return err
 	}
-	if err := checkMemory(ctx, r, log, cfg, live); err != nil {
+	if err := checkMemory(ctx, r, log, cfg, now.live); err != nil {
 		return fmt.Errorf("%w\nnothing of the app was changed", err)
 	}
 	if fresh {
@@ -319,7 +255,7 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	}
 	// Stop-first stops the old copies before the reload that moves the routes: a reload the proxy would
 	// refuse is found now, while they still run.
-	if stopFirst && routed {
+	if now.stopFirst && routed {
 		if err := proxy.Validate(ctx, r, cfg.App, routesTo(cfg, name)); err != nil {
 			return fmt.Errorf("%w\nnothing of the app was changed", err)
 		}
@@ -328,10 +264,10 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	if err != nil {
 		return err
 	}
-	if stopFirst {
-		err = replaceStopFirst(ctx, r, log, cfg, l, o, op, adm, name, image, live, was)
+	if now.stopFirst {
+		err = replaceStopFirst(ctx, r, log, cfg, l, o, op, now, name, image)
 	} else {
-		err = replaceOverlap(ctx, r, log, cfg, l, o, op, adm, name, image, was, old)
+		err = replaceOverlap(ctx, r, log, cfg, l, o, op, now, name, image)
 	}
 	if err != nil {
 		return err
@@ -339,17 +275,17 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	// The new copy serves: an interrupt from here on no longer undoes the run, it only leaves out what
 	// can wait. Left unrecorded, the serving copy would be one the server's memory does not know.
 	commit := context.WithoutCancel(ctx)
-	if dropRoutes {
-		err := underAdmission(commit, r, log, cfg.App, 0, o, nil, func() error {
+	if now.dropRoutes {
+		err := underAdmission(commit, r, log, cfg.App, 0, o, adm, func() error {
 			_, err := proxy.SetRoutes(commit, r, log, cfg.App, nil)
 			return err
 		})
 		if err != nil {
-			return keptOld(err, l.again, old)
+			return keptOld(err, l.again, now.old)
 		}
 	}
 	if err := l.record(commit, name, image, op); err != nil {
-		return unrecorded(err, l.again, name, old)
+		return unrecorded(err, l.again, name, now.old)
 	}
 	// The snapshot names the image from here on, and keeps it.
 	unclaim()
@@ -364,14 +300,16 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	// The old copies may still hold requests an interrupt stopped draining, so they are not stopped here.
 	if ctx.Err() != nil {
 		return fmt.Errorf("%w once %s served: it is recorded as the current release; the previous containers %v were not removed, "+
-			"and the next deploy retires them", context.Cause(ctx), name, names(old))
+			"and the next deploy retires them", context.Cause(ctx), name, names(now.old))
 	}
-	// Once the release is recorded: leaving waits for the server's admission lock, and a wait before
-	// the record would be one more window in which a cut run leaves the new version unrecorded.
+	// Once the release is recorded: a run cut here leaves the new version known to the server.
 	if !routed {
-		leaveProxy(ctx, r, log, cfg, o)
+		leaveProxy(ctx, r, log, cfg, o, adm)
 	}
-	retire(ctx, r, log, names(old))
+	// Only now, with the release recorded: a guard that got the lock before the record would find a copy that
+	// nothing says serves, and start the earlier one beside it.
+	adm.release(ctx)
+	retire(ctx, r, log, names(now.old))
 	// keep applies once the previous copies are gone: a release it drops may be the one they ran,
 	// and its image is not removable while they exist.
 	id := l.id
@@ -381,6 +319,99 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	pruneReleases(ctx, r, log, cfg, id, name)
 	prune(ctx, r, log, cfg, l.tag)
 	return unscheduled
+}
+
+// standing is the state of the server a run decides by: which copies run and are to be stopped, how they are
+// replaced, and what comes back if the new one fails. Only look makes one, under the admission lock, and the
+// replacements take nothing else: read before the lock, it could be as old as the wait for it, in which the
+// guard of a dead run may have started a copy (boks#53). What Run and CheckDeploy read before is for refusing
+// early and for telling what has changed since; nothing is done by it.
+type standing struct {
+	adm *admission
+	// was is what the proxy serves for the app: where a failed switch sends the routes back, and what an app
+	// that no longer publishes a port still has — routes that would keep answering, with a 502, from the
+	// container retire is about to delete.
+	was []proxy.Route
+	// old are all the copies there are; live, those that run and are stopped before the new one starts.
+	old       []container
+	stopFirst bool
+	live      []string
+	// dropRoutes: the app's fragment, or a removal a cut run wrote to the fragments but never got into the
+	// config the proxy runs, is to go.
+	dropRoutes bool
+}
+
+// look reads what l, whose new copy is to be name, finds on the server, and refuses, changing nothing, what
+// cannot go on from there.
+func (a *admission) look(ctx context.Context, cfg *config.Config, l launch, name string) (*standing, error) {
+	if !a.held {
+		return nil, errors.New("the server was to be read under the admission lock, which is not held")
+	}
+	r, routed := a.r, len(cfg.Ports) > 0
+	// Two runs may pull at once, and the one whose image came last must not undo the other: it was started
+	// over the version that served then.
+	if now, err := servingNow(ctx, r, cfg.App); err != nil {
+		return nil, err
+	} else if now != l.seen {
+		return nil, fmt.Errorf("another run changed the serving release of %s while this one was getting its image (%q before, %q now); "+
+			"nothing of the app was changed: run `%s` if this version is still the one wanted", cfg.App, l.seen, now, l.again)
+	}
+	fs, err := proxy.Fragments(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	s := &standing{adm: a, was: proxy.Of(fs, cfg.App)}
+	// A host another app routes would make the config the switch reloads with invalid: refused now,
+	// while nothing of the app has changed.
+	pol, err := proxy.ReadPolicy(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+	if err := proxy.CheckHosts(pol, fs, cfg.App, routesTo(cfg, name)); err != nil {
+		return nil, err
+	}
+	if s.old, err = containers(ctx, r, cfg.App); err != nil {
+		return nil, err
+	}
+	// A run may put its copy up and fail to record it: the record of what serves is then as it was, and only
+	// the copy tells (boks#243). One that does not run was left by a run that failed, and is retired as ever.
+	if i := slices.IndexFunc(s.old, func(c container) bool { return c.up() && !slices.Contains(l.copies, c.name) }); i >= 0 {
+		return nil, fmt.Errorf("another run started %s, a copy of %s, while this one was getting its image, and did not record it as serving; "+
+			"nothing of the app was changed: run `%s` if this version is still the one wanted", s.old[i].name, cfg.App, l.again)
+	}
+	// An app that drops its routes on a server still on kamal-proxy: its routes there are kamal-proxy's,
+	// which this boks does not touch, and retiring the copies they dial would leave them answering 502
+	// — and leave hosts the migration could not place. Refused like a deploy with routes, before
+	// anything of the app changes.
+	if !routed && !allRouteless(s.old) {
+		state, kind, err := proxy.State(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		if state != "" && kind != proxy.Kind {
+			return nil, proxy.NotCaddy()
+		}
+	}
+	if !routed {
+		if s.dropRoutes = len(s.was) > 0; !s.dropRoutes {
+			if s.dropRoutes, err = proxy.Lags(ctx, r, fs); err != nil {
+				return nil, err
+			}
+		}
+	}
+	// The copies on the server have a say in how they are replaced, and it is read from them, not
+	// from what the journal believes is serving: a release that started and failed to be recorded
+	// still writes its volume. Either side asking for stop-first is enough.
+	if s.stopFirst, s.live, err = replacing(ctx, r, cfg, l.stopFirst, s.old); err != nil {
+		return nil, err
+	}
+	// The failure path of stop-first force-removes the new container by name, so that name must not
+	// already belong to an earlier copy: two deploys of one tag within a second would otherwise remove
+	// the very copy that was meant to come back.
+	if slices.Contains(names(s.old), name) {
+		return nil, fmt.Errorf("a container named %s already exists (the same tag was deployed less than a second ago); retry in a second", name)
+	}
+	return s, nil
 }
 
 // checkFirst is what a server is asked before anything on it changes, the pull included.
@@ -473,7 +504,8 @@ func preflight(ctx context.Context, r remote.Runner, cfg *config.Config, name st
 // the copy is gone again): from then on the memory check of the next deploy counts its limit, and
 // the proxy's networks are settled. The switch takes it again, since the config is every app's.
 func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options,
-	op operation, adm *admission, name, image string, was []proxy.Route, previous []container) error {
+	op operation, now *standing, name, image string) error {
+	adm, was, previous := now.adm, now.was, now.old
 	// Beside a running copy the new one starts without the app's name. With none, as on the first deploy or
 	// over one that crashed, it has the name at once: there is no other for the name to lead to, and its
 	// health check may ask it by that name.
@@ -523,11 +555,12 @@ func replaceOverlap(ctx context.Context, r remote.Runner, log io.Writer, cfg *co
 // stopped copies are brought back — and only those: a container left stopped by an earlier deploy
 // must stay stopped, or a failed deploy would end with two copies where there was one. The routes
 // still dial the stopped copies (or are put back on them), so they serve again as they come back.
-// The server's admission is held until the app is settled one way or the other, because until then
-// its memory is in flux: the old copies' share is free, the new copy's is not yet taken.
+// The server's admission is held until the app is settled one way or the other, the record of the release
+// included (put), because until then its memory is in flux: the old copies' share is free, the new copy's is
+// not yet taken; and because the guard of an earlier run looks for a second copy under it.
 func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options,
-	op operation, adm *admission, name, image string, live []string, was []proxy.Route) error {
-	defer adm.release(ctx)
+	op operation, now *standing, name, image string) error {
+	adm, live, was := now.adm, now.live, now.was
 	// Cleanup runs to the end even when the run is cancelled: a half-done revival is how two copies,
 	// or none, end up running.
 	cleanup := context.WithoutCancel(ctx)
@@ -705,21 +738,19 @@ func bringBack(ctx context.Context, r remote.Runner, log io.Writer, app, name st
 // otherServes is what bringBackRule says when it leaves the old copies stopped.
 const otherServes = "boks: serving already: "
 
-// bringBackWait is how long an earlier copy waits, stopped, for the app's lock: longer than a deploy
-// holds it, whose copy may be waited for for minutes.
-var bringBackWait = 30 * time.Minute
-
 // bringBackScript is bringBack's command: what it is about, then bringBackRule.
 func bringBackScript(app, name string, stopped, live []string, token string) string {
 	return remote.Unstoppable + bringBackSet(app, name, stopped, live, token) + bringBackRule
 }
 
 func bringBackSet(app, name string, stopped, live []string, token string) string {
+	secs := func(d time.Duration) string { return strconv.Itoa(int(d / time.Second)) }
 	var set strings.Builder
 	for _, v := range [][2]string{
 		{"app", app}, {"new", name}, {"exact", "name=^" + regexp.QuoteMeta(name) + "$"},
 		{"known", " " + strings.Join(append(slices.Clone(live), stopped...), " ") + " "},
-		{"admit", admitLock}, {"token", token}, {"lock", lockPath(app)}, {"wait", strconv.Itoa(int(bringBackWait.Seconds()))},
+		{"admit", admitLock}, {"token", token}, {"lock", lockPath(app)}, {"wait", secs(bringBackWaits.app)},
+		{"turn", secs(bringBackWaits.server)}, {"each", secs(bringBackWaits.holder)},
 		{"routes", proxy.RoutesPath(app)}, {"serving", release.ServingPath(app)}, {"proxy", proxy.Container}, {"config", proxy.ConfigURL},
 	} {
 		set.WriteString(v[0] + "=" + remote.Quote(v[1]) + "\n")
@@ -743,12 +774,19 @@ func bringBackSet(app, name string, stopped, live []string, token string) string
 // (the reviews of boks#238), while a start too many is a second copy, which is said.
 //
 // Two things come before. The new copy is gone, by docker's list or, if it does not answer, by the removal's
-// own success; one still there is not joined by an old one. And the app's lock is waited for, for a run
-// deploying the app now is about to stop what runs or to be the proof: it is held by this run's admission
-// lock, or taken for the start. Taken here it is a file that names its taker, where a run's is a directory:
-// cleared by hand and taken by another meanwhile, it is not this script's to remove, and rm removes no
-// directory, however close the two come. That admission lock may be cleared between the look and the start, so a
-// deploy within that moment can still meet the old copy.
+// own success; one still there is not joined by an old one.
+//
+// And a lock is held from the look at what runs to the start, so that no run decides by the state in between:
+// this run's own admission lock, if it is still there; or the app's, which no run changes a copy without; or,
+// once that was not given back in $wait seconds, the server's admission lock, under which alone a run reads
+// what runs and acts by it (admission.look). A lock lost before the start, to a person's `boks unlock`, is
+// taken again and the look with it. Only when neither is given back do the copies start without one: the
+// admission is not to be had for $turn seconds, and not while a run of this app may hold it by what its token
+// says and $each more. A run that waits for it then still looks after it has it.
+//
+// The app's lock taken here is a file that names its taker, where a run's is a directory: cleared by hand and
+// taken by another meanwhile, it is not this script's to remove, and rm removes no directory, however close the
+// two come. The admission lock taken here is guardHolder's.
 //
 // What needs a person goes to the server's log too, since boks may be gone.
 const bringBackRule = `say() { echo "boks: $1"; logger -t boks "$app: $1" 2>/dev/null; }
@@ -767,14 +805,31 @@ if [ -n "$new" ]; then
 fi
 [ $# -gt 0 ] || exit 0
 
-took= n=0 doubt= me="$token $$"
-held() { [ "$(readlink "$admit")" = "$token" ] || { (set -C; : > "$lock") 2>/dev/null && took=1 && { echo "$me" > "$lock"; :; } 2>/dev/null; }; }
-giveBack() { [ -n "$took" ] || return 0; by=; read -r by < "$lock"; [ "${by:-$me}" != "$me" ] || rm -f "$lock"; }
+took= n=0 since=0 holder= doubt= me="$token $$" ticket="` + guardHolder + `.$token.$$"
+mine() {
+	case $took in
+	run) [ "$(readlink "$admit")" = "$token" ];;
+	app) by=; read -r by < "$lock"; [ -f "$lock" ] && [ "${by:-$me}" = "$me" ];;
+	server) [ "$(readlink "$admit")" = "$ticket" ];;
+	*) return 1;;
+	esac
+} 2>/dev/null
+take() {
+	took=run; ! mine || return 0
+	took=app; ! (set -C; : > "$lock") 2>/dev/null || { { echo "$me" > "$lock"; :; } 2>/dev/null; return 0; }
+	took=server; [ "$n" -lt "$wait" ] || ! ln -sn "$ticket" "$admit" 2>/dev/null || return 0
+	took=; return 1
+}
+over() {
+	[ "$n" -ge "$wait" ] || return 1
+	now=$(readlink "$admit"); [ "$now" = "$holder" ] || { holder=$now; since=$n; }
+	[ "$n" -ge $((wait+turn)) ] || return 1
+	case $holder in "$app".*.*) s=${holder##*.};; "$app".*) s=0;; *) return 0;; esac
+	case $s in ''|*[!0-9]*) s=0;; esac
+	[ $((n-since)) -ge $((s+each)) ]
+}
+giveBack() { mine || return 0; case $took in app) rm -f "$lock";; server) rm -f "$admit";; esac; took=; }
 trap 'giveBack 2>/dev/null' EXIT
-until held; do
-	[ "$n" -lt "$wait" ] || { doubt="$lock was not given back in $wait s; "; break; }
-	n=$((n+1)); sleep 1
-done
 
 running() { up=$(docker ps --filter "label=boks.app=$app" --format '{{.Names}}'); }
 dialled() { dials=$(docker exec "$proxy" wget -q -T 5 -O - "$config"); }
@@ -786,12 +841,24 @@ serves() {
 	fi
 	read -r _ by 2>/dev/null < "$serving" && [ "$by" = "$1" ]
 }
-dials=
-try running || { up=; doubt="${doubt}docker did not say what runs; "; }
-for c in $up; do
-	case "$known" in *" $c "*) continue;; esac
-	if serves "$c"; then echo "` + otherServes + `$c"; exit 0; fi
-	doubt="$doubt$c of another run may run beside; "
+while :; do
+	doubt= bare=
+	until take; do
+		! over || { bare=1; break; }
+		n=$((n+1)); sleep 1
+	done
+	[ "$took" != server ] || doubt="$lock was not given back in $n s; "
+	[ -z "$bare" ] || doubt="neither $lock nor $admit was given back in $n s; "
+	dials=
+	try running || { up=; doubt="${doubt}docker did not say what runs; "; }
+	for c in $up; do
+		case "$known" in *" $c "*) continue;; esac
+		if serves "$c"; then echo "` + otherServes + `$c"; exit 0; fi
+		doubt="$doubt$c of another run may run beside; "
+	done
+	[ -z "$bare" ] || break
+	! mine || break
+	n=$((n+1))
 done
 
 start() { why=$(docker start "$1" 2>&1 >/dev/null); }
@@ -1262,14 +1329,14 @@ func unlock(ctx context.Context, r remote.Runner, log io.Writer, app string) {
 // deploy that died while admitting its container leaves both behind — or a run outside any deploy
 // (proxyHolder) does. Admission held by another app is left alone.
 func Unlock(ctx context.Context, r remote.Runner, app string) error {
-	return unlockHeld(ctx, r, app, app, proxyHolder)
+	return unlockHeld(ctx, r, app, app, guardHolder+"."+app, proxyHolder)
 }
 
 // UnlockOwn is Unlock for automation: the admission lock goes only when this app holds it. No deploy
 // takes it as proxyHolder, so one held so is someone's work on the server, and a CI job clearing up
 // after its own deploy has not checked that the work is over (boks#90).
 func UnlockOwn(ctx context.Context, r remote.Runner, app string) error {
-	return unlockHeld(ctx, r, app, app)
+	return unlockHeld(ctx, r, app, app, guardHolder+"."+app)
 }
 
 func unlockHeld(ctx context.Context, r remote.Runner, app string, holders ...string) error {

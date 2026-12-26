@@ -400,9 +400,8 @@ func TestAdmissionWaitsForAnotherApp(t *testing.T) {
 	if err := Run(context.Background(), g, io.Discard, parse(t, onePort), "v2", o); err != nil {
 		t.Fatalf("a lock let go of is taken: %v", err)
 	}
-	// The proxy boot's admission waits out the three tries; the container's and the switch's are then
-	// taken at once.
-	if tries != 5 || g.at("ln -sn") > g.at("docker run") {
+	// The container's admission waits out the three tries; the switch's is then taken at once.
+	if tries != 4 || g.at("ln -sn") > g.at("docker run") {
 		t.Errorf("want the run to start after the third try: %d %v", tries, g.calls)
 	}
 }
@@ -417,7 +416,7 @@ func TestUnlockClearsTheAdmissionLockOfThisApp(t *testing.T) {
 	if err := Unlock(context.Background(), f, "demo"); err != nil {
 		t.Errorf("a freed admission lock is an unlock: %v", err)
 	}
-	if !strings.Contains(f.calls[0], " demo.*|_proxy.*) rm -f /tmp/boks.admit.lock") {
+	if !strings.Contains(f.calls[0], " demo.*|_guard.demo.*|_proxy.*) rm -f /tmp/boks.admit.lock") {
 		t.Errorf("only this app's admission lock is removed: %v", f.calls)
 	}
 	g := newFake()
@@ -1201,11 +1200,11 @@ func TestTheAdmissionLockSaysHowLongItMayBeHeld(t *testing.T) {
 		yaml string
 		want []string
 	}{
-		// The proxy's boot says nothing. Then the copy that stops and the new one that may have to, 45s
+		// Nothing is said until what runs is read. Then the copy that stops and the new one that may have to, 45s
 		// each, and 3m for each port.
 		"stop-first": {base + "replace: stop-first\n" + twoPorts, []string{admitToken("demo", nil), admitToken("demo", []string{"450"})}},
 		// The start of the copy waits for nothing; the switch asks its health once more.
-		"overlap": {base + twoPorts, []string{admitToken("demo", nil), admitToken("demo", nil), admitToken("demo", []string{"360"})}},
+		"overlap": {base + twoPorts, []string{admitToken("demo", nil), admitToken("demo", []string{"360"})}},
 	} {
 		f := routedFake(t)
 		if name == "stop-first" {
@@ -1218,6 +1217,8 @@ func TestTheAdmissionLockSaysHowLongItMayBeHeld(t *testing.T) {
 		for _, call := range f.calls {
 			if token, ok := strings.CutPrefix(call, "ln -sn demo."); ok {
 				got = append(got, "demo."+strings.TrimSuffix(token, " "+admitLock))
+			} else if token, ok := strings.CutPrefix(call, "declare "); ok {
+				got = append(got, token)
 			}
 		}
 		if !slices.Equal(got, c.want) {

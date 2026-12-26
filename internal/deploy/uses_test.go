@@ -123,13 +123,9 @@ func TestADependencyThatCannotBeReachedRefusesTheDeploy(t *testing.T) {
 // admission lock; a dependency gone by then still changes nothing of the app.
 func TestTheDependencyIsAskedAgainUnderTheAdmissionLock(t *testing.T) {
 	f := cacheFake(t)
-	took := 0
 	f.onRun = func(cmd string) {
-		// The first take is the proxy boot's, the second the container's.
 		if cmd == admitTake("demo") {
-			if took++; took == 2 {
-				f.out[boxes] = depLine("cache-v1-1", "cache", "boks-cache", `["cache"]`, false, "")
-			}
+			f.out[boxes] = depLine("cache-v1-1", "cache", "boks-cache", `["cache"]`, false, "")
 		}
 	}
 	err := Run(context.Background(), f, io.Discard, parse(t, usesCache), "v2", fixed)
