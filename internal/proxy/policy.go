@@ -59,6 +59,15 @@ type Policy struct {
 	// A policy an older boks applied has it unset, and its config stays what that boks assembled: the
 	// proxy's ban of that time refuses the keys' field. A policy with it needs KeyFormat.
 	SpareBearer bool `json:"spare_bearer,omitempty"`
+	// Keys are the API keys the apps check themselves, on the domains they open (server.yml `keys:`). A
+	// policy with them needs KeysFormat.
+	Keys []Key `json:"keys,omitempty"`
+	// CheckKeys, set by the apply of a boks that knows it whenever the policy has a key — of Keys or a
+	// gate group's bearer — has a request with a valid one pass by every filter: the ban with its
+	// deny_ranges, and the blocks (keyMatches). Without it the config stays what an older boks assembled: the
+	// proxy's image of that time has no http.matchers.boks_key. A boks older than the field drops it and
+	// assembles as with SpareBearer alone, so it raises no format of its own.
+	CheckKeys bool `json:"check_keys,omitempty"`
 	// GateSecrets are the gate's secrets by the variable they came from, never recorded in the policy:
 	// they sit in gateSecretPath, read when the config is assembled.
 	GateSecrets map[string][]string `json:"-"`
@@ -171,6 +180,15 @@ type BotBlock struct {
 	UserAgent string   `json:"user_agent"`
 }
 
+// Key is an API key's header on Domains, each and every host under it; DigestsEnv names the variable its
+// digests came from, kept as the gate's secrets are.
+type Key struct {
+	Name       string   `json:"name"`
+	Header     string   `json:"header"`
+	Domains    []string `json:"domains"`
+	DigestsEnv string   `json:"digests_env"`
+}
+
 // BotAllow is a request no block refuses: every field given must match. Domains are matched as a
 // block's are, each and every host under it. An allow without Header is an allow from the ban too; one
 // with Header — a request that brings that header, an API by key — is an allow from the blocks alone.
@@ -219,10 +237,13 @@ func CheckCATerm(p Policy, now time.Time) error {
 	return fmt.Errorf("trusted_proxies_ca: %s; the proxies in front would be refused at the handshake", strings.Join(out, ", "))
 }
 
-// policyFormat is the format a policy needs boks to know: the redaction's with log_redact, the trap's
+// policyFormat is the format a policy needs boks to know: that of keys with them, the redaction's with log_redact, the trap's
 // with a trap, the origin pull's with a CA of the trusted
 // proxies, the keys' with a key, the deny's with a deny, the gate's with a gate, the fragments' with none.
 func policyFormat(p Policy) int {
+	if len(p.Keys) > 0 {
+		return KeysFormat
+	}
 	if len(p.LogRedact) > 0 {
 		return RedactFormat
 	}
@@ -351,8 +372,9 @@ func readPolicy(ctx context.Context, r remote.Runner, p string) (Policy, error) 
 // first would serve the bot. The domains are matched by a pattern on Host rather than by Caddy's host
 // matcher: that one covers a single label under `*.`, and every host it names on 443 is a name Caddy
 // sets out to obtain a certificate for. The allows sit in `not`, which Caddy's certificate discovery
-// does not look into, so their host matcher stays a matcher. Beside the allows, keys are the gate's
-// partners on this server (bearerAllows), and so are the allows by a header — what the ban counts still.
+// does not look into, so their host matcher stays a matcher. Beside the allows, keys are the
+// requests with a valid key (keyMatches) or the gate's partners on this server (bearerAllows), and so are the
+// allows by a header — what the ban counts still.
 func botRoutes(p Policy, keys []match) []caddyRoute {
 	exempt := slices.Concat(allowed(p), headerAllows(p), keys)
 	var rs []caddyRoute
@@ -435,18 +457,20 @@ func allowHeaders(a BotAllow) map[string]regexpMatch {
 // handler leaves out the rest (private networks, /_next/, subresources, the exempt paths). A denied
 // range is a matcher set of its own beside them — Caddy runs a route when any one set matches — so
 // a denied address reaches the handler, which refuses it first, with what the allows let through too.
-// Keys are the gate's partners: the handler spares a read whose key it checks, after the deny.
-func banRoute(b Ban, p Policy, keys []banBearer) caddyRoute {
-	m := []match{{Not: allowed(p)}}
+// Keyed are the requests with a valid key (keyMatches), which neither set takes: the owner's rule is that a
+// ban of any kind is for a client without one (boks#188). Bearers are the gate's partners of a policy
+// without check_keys: the handler spares a read whose key it checks, after the deny.
+func banRoute(b Ban, p Policy, keyed []match, bearers []banBearer) caddyRoute {
+	m := []match{{Not: slices.Concat(allowed(p), keyed)}}
 	if len(b.DenyRanges) > 0 {
-		m = append(m, match{ClientIP: &remoteIP{Ranges: b.DenyRanges}})
+		m = append(m, match{ClientIP: &remoteIP{Ranges: b.DenyRanges}, Not: keyed})
 	}
 	// A ban of format 6 goes to the handler in its own form, which ban3 and every later handler take:
 	// as rules, it would be refused by the ban3 a server runs until its proxy is upgraded — every
 	// deploy's reload, and the upgrade's own.
 	return caddyRoute{Match: m, Handle: []handler{{Handler: "boks_ban", Limit: b.Limit, Window: b.Window, Rules: b.Rules,
 		Heuristics: b.Heuristics, Duration: b.Duration, ExemptPaths: b.ExemptPaths, ExemptRanges: b.ExemptRanges, DenyRanges: b.DenyRanges,
-		Bearer: keys}}}
+		Bearer: bearers}}}
 }
 
 // domainsPattern matches a Host that is one of domains or under one at any depth, with or without a

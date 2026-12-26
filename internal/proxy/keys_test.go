@@ -201,3 +201,135 @@ func routesOf(t *testing.T, b []byte) string {
 	s, _ := json.Marshal(dig(decoded(t, b), "apps"))
 	return string(s)
 }
+
+// keyed is the spared policy as this boks applies it — keys checked — with a deny, and the key of an API on
+// api.example.com beside the gate's partner.
+func keyed() Policy {
+	p := denied()
+	p.SpareBearer, p.CheckKeys = true, true
+	p.Keys = []Key{{Name: "cars", Header: "X-Cars-Key", Domains: []string{"api.example.com"}, DigestsEnv: "CARS_DIGESTS"}}
+	secrets := map[string][]string{"CARS_DIGESTS": {carsDigest}}
+	for k, v := range p.GateSecrets {
+		secrets[k] = v
+	}
+	p.GateSecrets = secrets
+	return p
+}
+
+var carsDigest = strings.Repeat("c", 64)
+
+// The owner's rule (boks#188): a request with a valid key passes by the bans, deny_ranges included, and the
+// bot filter — on both servers and whatever the group's mode — and one without a key, or with a wrong one, by
+// none of them: every exception names the key's digest, none a header alone.
+func TestAValidKeyPassesByEveryFilter(t *testing.T) {
+	b, err := Config(keyed(), shopAndBlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cars := `{"boks_key":{"digests":["` + carsDigest + `"],"header":"X-Cars-Key"},"header_regexp":{"Host":{"pattern":"(?i)^([^.:/]+\\.)*(api\\.example\\.com)\\.?(:[0-9]+)?$"}}}`
+	partner := func(hosts string) string {
+		return `,{"boks_key":{"bearer":{"digests":["` + digest + `"],"paths":["^/api/encar(/|$)"]}},"host":[` + hosts + `]}`
+	}
+	// 443 has the group's TLS hosts, as its gate route there; 80 its plain one, and those it redirects.
+	https := partner(`"shop.example.com","www.shop.example.com"`)
+	servers := map[string]string{"https": cars + https, "http": cars + partner(`"plain.shop.example.com"`) + https}
+	allows := `{"path":["/.well-known/acme-challenge/*"]},{"header_regexp":{"User-Agent":{"pattern":"(?i)n8n"}}},`
+	for name, sets := range servers {
+		routes := dig(decoded(t, b), "apps", "http", "servers", name, "routes").([]any)
+		ban, _ := json.Marshal(routes[0].(map[string]any)["match"])
+		if want := `[{"not":[` + allows + sets + `]},{"client_ip":{"ranges":["89.167.100.21/32"]},"not":[` + sets + `]}]`; string(ban) != want {
+			t.Errorf("%s: the ban's matchers\n got %s\nwant %s", name, ban, want)
+		}
+		if h := handlerOf(t, routes[0]); h["handler"] != "boks_ban" || h["bearer"] != nil {
+			t.Errorf("%s: want the ban's handler without keys of its own: %v", name, h)
+		}
+		if block, _ := json.Marshal(matchOf(t, routes[1])["not"]); string(block) != `[`+allows+sets+`]` {
+			t.Errorf("%s: the block's exceptions\n got %s\nwant %s", name, block, allows+sets)
+		}
+	}
+}
+
+// A key's header is deleted from the access log, whichever it is.
+func TestAKeysHeaderIsNotLogged(t *testing.T) {
+	p := keyed()
+	p.Keys[0].Header = "x-partner-key"
+	b, err := Config(p, shopAndBlog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, _ := json.Marshal(dig(decoded(t, b), "logging", "logs", "default", "encoder", "fields", "request>headers>X-Partner-Key")); string(f) != `{"filter":"delete"}` {
+		t.Errorf("X-Partner-Key in the access log: %s", f)
+	}
+}
+
+// Keys need format 15: a boks of 14 would drop them and ban their clients again. A gate's partners checked
+// this way need none of their own: a boks that drops check_keys assembles what spare_bearer says.
+func TestKeysMarkFormat15(t *testing.T) {
+	partners := spared()
+	partners.CheckKeys = true
+	redacted := keyed()
+	redacted.LogRedact = []string{"/auth"}
+	for name, c := range map[string]struct {
+		p    Policy
+		want int
+	}{"keys": {keyed(), KeysFormat}, "keys and a redaction": {redacted, KeysFormat}, "the partners alone": {partners, KeyFormat}} {
+		if got := policyFormat(c.p); got != c.want {
+			t.Errorf("%s: want format %d, got %d", name, c.want, got)
+		}
+	}
+}
+
+// The digests are kept as the gate's secrets are: out of the policy and its history, in the secrets' file,
+// taken from there by an apply that does not bring them; missing in both, they refuse the policy.
+func TestKeysDigestsAreKeptApart(t *testing.T) {
+	d := newDisk()
+	if _, err := SetRoutes(context.Background(), d, io.Discard, "shop", shopAndBlog[1].Routes); err != nil {
+		t.Fatal(err)
+	}
+	p := keyed()
+	if err := SetPolicy(context.Background(), d, io.Discard, p); err != nil {
+		t.Fatal(err)
+	}
+	for f, body := range d.files {
+		if strings.Contains(body, carsDigest) && f != gateSecretPath() && f != appliedPath() {
+			t.Errorf("%s holds a key's digest", f)
+		}
+	}
+	p.GateSecrets = nil
+	if err := SetPolicy(context.Background(), d, io.Discard, p); err != nil {
+		t.Errorf("want the digests taken from the server: %v", err)
+	}
+	p.Gate, p.SpareBearer = nil, false
+	if err := CheckKeys(context.Background(), newDisk(), p); err == nil || !strings.Contains(err.Error(), "CARS_DIGESTS") {
+		t.Errorf("want missing digests refused before anything changes, got %v", err)
+	}
+}
+
+// The image is asked for the matcher only by a policy with keys, and one without it is refused with the way
+// out named; the ban's probe then has no keys, as its handler gets none.
+func TestCheckKeysAsksTheProxysImage(t *testing.T) {
+	for _, c := range []struct {
+		p      Policy
+		refuse error
+		asked  bool
+		want   string
+	}{
+		{spared(), nil, false, ""},
+		{keyed(), nil, true, ""},
+		{keyed(), errors.New("unknown module: http.matchers.boks_key"), true, "refuses the check of API keys"},
+	} {
+		d := newDisk()
+		d.ps = "running\tcaddy"
+		r := &probe{disk: d, refuse: c.refuse}
+		err := CheckKeys(context.Background(), r, c.p)
+		if c.want == "" && err != nil || c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "boks proxy upgrade")) {
+			t.Errorf("refused %v: got %v", c.refuse, err)
+		}
+		if got := strings.Contains(r.stdin, `"boks_key"`); got != c.asked || c.asked && !json.Valid([]byte(r.stdin)) {
+			t.Errorf("want the matcher asked for %v: %s", c.asked, r.stdin)
+		}
+	}
+	if probe, _ := banProbeOf(keyed()); strings.Contains(string(probe), `"bearer"`) {
+		t.Errorf("the ban's probe asks for keys the handler is not given: %s", probe)
+	}
+}

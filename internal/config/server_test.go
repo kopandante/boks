@@ -96,12 +96,15 @@ func TestParseServerRejects(t *testing.T) {
 		"one lowercase host":     allow(`{host: "*.habsidev.com"}`),
 		"absolute prefix":        allow(`{paths: [pics]}`),
 		// An allow by a header without its hosts would open every host of the server to anyone writing it.
-		"needs host or domains":               allow(`{header: X-Cars-Key}`),
-		"needs host or domains: without them": allow(`{header: X-Cars-Key, paths: [/api], user_agent: bot}`),
-		"a header's name":                     allow(`{host: translate.habsidev.com, header: "X Cars Key"}`),
-		"every request brings it":             allow(`{host: translate.habsidev.com, header: user-agent}`),
-		"one or the other":                    allow(`{host: translate.habsidev.com, domains: [habsidev.com], header: X-Cars-Key}`),
-		"domains: \"*.habsidev.com\"":         allow(`{domains: ["*.habsidev.com"], header: X-Cars-Key}`),
+		"needs host or domains":                allow(`{header: X-Cars-Key}`),
+		"needs host or domains: without them":  allow(`{header: X-Cars-Key, paths: [/api], user_agent: bot}`),
+		`header "X Cars Key" is no key's`:      allow(`{host: api.example.com, header: "X Cars Key"}`),
+		`header "user-agent" is no key's`:      allow(`{host: api.example.com, header: user-agent}`),
+		`header "Accept" is no key's`:          allow(`{host: api.example.com, header: Accept}`),
+		`header "cookie" is no key's`:          allow(`{host: api.example.com, header: cookie}`),
+		`header "X-Forwarded-For" is no key's`: allow(`{host: api.example.com, header: X-Forwarded-For}`),
+		"one or the other":                     allow(`{host: translate.habsidev.com, domains: [habsidev.com], header: X-Cars-Key}`),
+		"domains: \"*.habsidev.com\"":          allow(`{domains: ["*.habsidev.com"], header: X-Cars-Key}`),
 	}
 	for want, doc := range cases {
 		if _, err := ParseServer([]byte(doc)); err == nil || !strings.Contains(err.Error(), want) {
