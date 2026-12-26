@@ -10,6 +10,8 @@ import (
 type gate struct {
 	mu    sync.Mutex
 	slots int // 0 is no limit
+	// room is whether the machine can take weight more next to the used; nil is always.
+	room  func(weight, used int) bool
 	used  int
 	queue []*ticket
 }
@@ -66,10 +68,17 @@ func (g *gate) pump() {
 		}
 		return t.granted
 	})
-	for len(g.queue) > 0 && (g.slots == 0 || g.used+g.queue[0].weight <= g.slots) {
+	for len(g.queue) > 0 && (g.slots == 0 || g.used+g.queue[0].weight <= g.slots) && (g.room == nil || g.room(g.queue[0].weight, g.used)) {
 		g.grant(g.queue[0])
 		g.queue = g.queue[1:]
 	}
+}
+
+// look lets in what has got room since: memory is freed by others too, and nobody tells the gate.
+func (g *gate) look() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.pump()
 }
 
 // quit takes a runner out of the queue. It is false when the runner has been let in already.

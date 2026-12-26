@@ -38,6 +38,17 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	build()
 
 	g := &gate{slots: c.Slots}
+	if m := c.Memory; m != nil {
+		m.meminfo = "/proc/meminfo"
+		g.room = func(weight, used int) bool {
+			ok, err := m.room(weight, used)
+			if err != nil { // the slots still hold: a queue that stops for a file would stop every repository
+				log.Error("memory", "err", err)
+				return true
+			}
+			return ok
+		}
+	}
 	workers := map[string]*worker{}
 	for _, s := range c.Sets {
 		workers[s.String()] = &worker{set: s, role: c.Roles[s.Role], machine: c.Machine, probe: c.Probe, docker: d, gate: g, express: c.Express,
@@ -87,6 +98,13 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 			build()
 		}
 	})
+	if c.Memory != nil {
+		wg.Go(func() {
+			for sleep(ctx, 5*time.Second) {
+				g.look()
+			}
+		})
+	}
 	if c.Metrics != "" {
 		wg.Go(func() {
 			for sleep(ctx, 15*time.Second) {

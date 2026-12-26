@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -39,6 +40,8 @@ type Config struct {
 	Mounts []string `yaml:"mounts"`
 	// Slots is how much weight of jobs is up at once on the machine; what does not fit waits. 0 is no limit.
 	Slots int `yaml:"slots"`
+	// Memory is the second condition of the queue; absent, only the slots count.
+	Memory *Memory `yaml:"memory"`
 	// Express are the events whose jobs do not wait for a place. Only events whose workflow GitHub takes from the
 	// default branch: under any other a pull request would let its own heavy job past the queue.
 	Express []string `yaml:"express"`
@@ -130,6 +133,9 @@ func (c *Config) validate() error {
 	}
 	if c.Slots < 0 {
 		bad("slots: negative")
+	}
+	if m := c.Memory; m != nil && (!filepath.IsAbs(m.Cgroup) || m.Reserve < 0 || c.Slots == 0) {
+		bad("memory: cgroup is an absolute path, reserve is not negative, and slots are required with it")
 	}
 	for _, e := range c.Express {
 		if e != "issue_comment" && e != "pull_request_target" {
