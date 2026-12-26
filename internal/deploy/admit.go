@@ -154,7 +154,12 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 		// Once: a leftover that cannot be removed is waited for and named like any other lock. A proxy
 		// boot outside any deploy holds no such lock — two of them can run at once — so its holder's
 		// lock is never taken back, only waited for.
-		if owner == app && app != proxyHolder && !tookBack {
+		//
+		// Unless the app's lock was cleared by hand and is another run's by now: then so is this one, and it has the
+		// time it says, and wait more. Past that it is taken back all the same, however long the term: a run that
+		// died with it must not keep the app down, and lockWait is for a run that has the app's lock (boks#255).
+		next := owner == app && app != proxyHolder && !tookBack && o.lostAppLock(ctx, r, app) && time.Since(since) <= wait+heldFor(held)
+		if owner == app && app != proxyHolder && !tookBack && !next {
 			fmt.Fprintf(log, "taking back the admission lock an earlier run of %s left behind\n", app)
 			removeAdmitLock(ctx, r, log, held)
 			tookBack = true
@@ -179,7 +184,7 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 				holderName(owner), admitLock, CleanupLimit)
 		}
 		// Not having let go in this long does not prove the owner died, so the lock is not taken over.
-		if owner != "" && time.Now().After(deadline) {
+		if owner != "" && !next && time.Now().After(deadline) {
 			return nil, fmt.Errorf("%s has held the admission lock %s at least since %s, and may need it for %s by what the lock says: "+
 				"if it is not running, `boks unlock` clears the lock (for a deploy, in the app named); if it is, run this again once it is done",
 				holderName(owner), admitLock, since.UTC().Format("15:04:05 UTC"), heldFor(held))
@@ -190,6 +195,15 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 		case <-time.After(poll):
 		}
 	}
+}
+
+// lostAppLock says whether the app's lock is known to be another run's, and not the one this run took.
+func (o Options) lostAppLock(ctx context.Context, r remote.Runner, app string) bool {
+	if o.appLock == "" {
+		return false
+	}
+	out, err := r.Run(ctx, "sh", "-c", "if "+anothers(app, o.appLock)+"; then echo lost; fi")
+	return err == nil && strings.TrimSpace(out) == "lost"
 }
 
 // holderName is the holder of the admission lock as a person knows it.

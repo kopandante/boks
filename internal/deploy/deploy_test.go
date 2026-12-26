@@ -461,6 +461,7 @@ func TestRunHappyPath(t *testing.T) {
 		"docker pull ghcr.io/x/y:v2",
 		"docker tag ghcr.io/x/y:v2@sha256:pulled ghcr.io/x/y:boks-pulled",
 		"mkdir /tmp/boks-demo.lock",
+		"stat -c " + lockFormat + " /tmp/boks-demo.lock",
 		// The proxy and its networks are every app's, so booting it takes the server's admission lock; and what
 		// the run goes by is read under it.
 		admitTake("demo", "150"),
@@ -624,6 +625,7 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"docker pull ghcr.io/x/bot:v2",
 		"docker tag ghcr.io/x/bot:v2@sha256:pulled ghcr.io/x/bot:boks-pulled",
 		"mkdir /tmp/boks-bot.lock",
+		"stat -c " + lockFormat + " /tmp/boks-bot.lock",
 		"docker image inspect --format {{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{end}} ghcr.io/x/bot:v2@sha256:pulled",
 		// What the run goes by is read under the lock.
 		admitTake("bot", "92"),

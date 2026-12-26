@@ -43,6 +43,8 @@ type Options struct {
 	// check is gone without the proxy's (CheckGateTransition) — an emergency's override; and, for
 	// `boks proxy upgrade`, the refusal to take an image older than the running one (proxy.Older).
 	Force bool
+	// appLock is the app's lock as this run took it (lockIdentity).
+	appLock string
 }
 
 func (o Options) stamp() time.Time {
@@ -187,7 +189,8 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	}
 	locked := lock(ctx, r, log, cfg.App)
 	if locked == nil {
-		defer unlock(context.WithoutCancel(ctx), r, log, cfg.App)
+		o.appLock = lockIdentity(ctx, r, cfg.App)
+		defer unlockMine(context.WithoutCancel(ctx), r, log, cfg.App, o.appLock)
 	}
 	// A deploy brings its image to the server, and the image is this app's to remove once no release
 	// names it — also when the deploy goes no further than the pull, or its copy never comes up. The
@@ -1318,6 +1321,36 @@ func servingNow(ctx context.Context, r remote.Runner, app string) (string, error
 func unlock(ctx context.Context, r remote.Runner, log io.Writer, app string) {
 	if _, err := r.Run(ctx, "rmdir", lockPath(app)); err != nil {
 		fmt.Fprintf(log, "warning: could not release %s: %v\n", lockPath(app), err)
+	}
+}
+
+// lockIdentity tells the app's lock, which this run has just taken, from one made after it at the same path: its inode,
+// and the time it was made, as an inode is used again. "" when the server does not say. A person's `boks unlock` may
+// clear the lock of a live run, and the lock there from then on is another run's (boks#255).
+func lockIdentity(ctx context.Context, r remote.Runner, app string) string {
+	out, err := r.Run(context.WithoutCancel(ctx), "stat", "-c", lockFormat, lockPath(app))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+const lockFormat = "%i %w"
+
+// anothers is the shell's test that the app's lock is there and is not mine. No answer from stat is not one.
+func anothers(app, mine string) string {
+	return "now=$(stat -c " + remote.Quote(lockFormat) + " " + lockPath(app) + " 2>/dev/null); [ -n \"$now\" ] && [ \"$now\" != " + remote.Quote(mine) + " ]"
+}
+
+// unlockMine is unlock, but for a lock that is another run's by now: that one stays.
+func unlockMine(ctx context.Context, r remote.Runner, log io.Writer, app, mine string) {
+	if mine == "" {
+		unlock(ctx, r, log, app)
+		return
+	}
+	p := lockPath(app)
+	if _, err := r.Run(ctx, "sh", "-c", "if "+anothers(app, mine)+"; then echo 'it is held by another run' >&2; exit 1; fi; rmdir "+p); err != nil {
+		fmt.Fprintf(log, "warning: could not release %s: %v\n", p, err)
 	}
 }
 
