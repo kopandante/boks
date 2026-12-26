@@ -170,10 +170,16 @@ const OriginPullFormat = 12
 const TrapFormat = 13
 
 // RedactFormat is the format of a server whose policy hides paths in the access log (log_redact,
-// boks#196), and the newest this boks reads. A boks of format 13 would assemble the config without the
+// boks#196). A boks of format 13 would assemble the config without the
 // filter, and the next deploy from it would write the secrets into the log again without a word. Like
 // 8 to 13, it is written only in the marker, by `boks server apply` of a policy that has it.
 const RedactFormat = 14
+
+// KeysFormat is the format of a server whose policy has keys of its own (server.yml `keys:`, boks#188), and
+// the newest this boks reads. A boks of format 14 would assemble the config without them, and the next
+// deploy from it would ban a client with a valid key again without a word. Like 8 to 14, it is written
+// only in the marker, by `boks server apply` of a policy that has them.
+const KeysFormat = 15
 
 // RoutesPath is the file of app's routes on the server, there while the app has any.
 func RoutesPath(app string) string { return fragmentPath(app) }
@@ -405,7 +411,7 @@ func Config(p Policy, fragments []Fragment) ([]byte, error) {
 var keyHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie", "X-Api-Token", "X-Cars-Key", "X-Admin-Key"}
 
 // accessLog is Caddy's default log, JSON to stderr as without it, with the key headers deleted from
-// every entry — keyHeaders and the header of each allow by key in p, an API sold by key — and the rest
+// every entry — keyHeaders, the header of each allow by key in p, an API sold by key, and of each of its keys — and the rest
 // of a path under a prefix of p's log_redact hidden.
 func accessLog(p Policy) *logging {
 	fields := map[string]logFilter{}
@@ -417,6 +423,9 @@ func accessLog(p Policy) *logging {
 		if a.Header != "" {
 			del(a.Header)
 		}
+	}
+	for _, k := range p.Keys {
+		del(k.Header)
 	}
 	for k, f := range redactFields(p.LogRedact) {
 		fields[k] = f
@@ -541,26 +550,33 @@ func oddHostRoute() caddyRoute {
 // policyRoutes put the policy's routes before the apps' routes, the redirect and the 404 of one server:
 // the ban, then the blocks, then the gate. The ban first: a banned address is refused on any host before
 // anything else is asked of its request, and a blocked bot's requests count toward a ban like anyone's.
-// The gate after the blocks: a refused bot is no request to check a token of. With spare_bearer the
+// The gate after the blocks: a refused bot is no request to check a token of. With check_keys a request
+// with a valid key passes by all of it, deny_ranges included, straight to what checks the key (keyMatches,
+// boks#188). With spare_bearer alone the
 // gate's partners are spared by the ban, which checks their key, and by the blocks (bearerAllows); a
-// policy without it — applied by an older boks — is assembled as that boks assembled it, so a proxy
+// policy without either — applied by an older boks — is assembled as that boks assembled it, so a proxy
 // whose ban knows no keys still takes the config.
 func policyRoutes(p Policy, hs []gateHandler, fragments []Fragment, s *server, tls bool) error {
 	gate, err := gateRoutes(hs, fragments, tls)
 	if err != nil {
 		return err
 	}
-	spared := hs
-	if !p.SpareBearer {
-		spared = nil
+	var keyed, partners []match // what every filter leaves out, and what the blocks alone do
+	var bearers []banBearer
+	switch {
+	case p.CheckKeys:
+		if keyed, err = keyMatches(p, hs, fragments, tls); err != nil {
+			return err
+		}
+	case p.SpareBearer:
+		if partners, err = bearerAllows(hs, fragments, tls); err != nil {
+			return err
+		}
+		bearers = banBearers(hs, fragments)
 	}
-	keys, err := bearerAllows(spared, fragments, tls)
-	if err != nil {
-		return err
-	}
-	s.Routes = slices.Concat(botRoutes(p, keys), gate, s.Routes)
+	s.Routes = slices.Concat(botRoutes(p, slices.Concat(partners, keyed)), gate, s.Routes)
 	if p.Ban != nil {
-		s.Routes = append([]caddyRoute{banRoute(plainBan(*p.Ban, p, tls), p, banBearers(spared, fragments))}, s.Routes...)
+		s.Routes = append([]caddyRoute{banRoute(plainBan(*p.Ban, p, tls), p, keyed, bearers)}, s.Routes...)
 	}
 	return nil
 }
@@ -709,8 +725,16 @@ type (
 		// ClientIP matches the client's address as Caddy decided it past the trusted proxies, the one
 		// the ban judges.
 		ClientIP *remoteIP `json:"client_ip,omitempty"`
+		// Key matches a request that brings a valid API key (proxy/key).
+		Key *keyMatch `json:"boks_key,omitempty"`
 		// Expression is a CEL expression over the request and its placeholders.
 		Expression string `json:"expression,omitempty"`
+	}
+	// keyMatch is Header with Digests, or Bearer, a gate group's as its handler has it.
+	keyMatch struct {
+		Header  string          `json:"header,omitempty"`
+		Digests []string        `json:"digests,omitempty"`
+		Bearer  json.RawMessage `json:"bearer,omitempty"`
 	}
 	remoteIP struct {
 		Ranges []string `json:"ranges"`
@@ -1019,9 +1043,9 @@ func Fragments(ctx context.Context, r remote.Runner) ([]Fragment, error) {
 		// The format a fragment opens with; one written before it was introduced has none.
 		var format int
 		if json.Unmarshal(v, &format) == nil {
-			if format > RedactFormat {
+			if format > KeysFormat {
 				return nil, fmt.Errorf("reading the proxy's routes: a route file has format %d, newer than this boks (%d) knows; "+
-					"update boks before changing this server", format, RedactFormat)
+					"update boks before changing this server", format, KeysFormat)
 			}
 			continue
 		}

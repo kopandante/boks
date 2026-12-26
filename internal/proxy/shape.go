@@ -165,6 +165,12 @@ func CheckBan(ctx context.Context, r remote.Runner, p Policy) error {
 	if p.Ban == nil {
 		return nil
 	}
+	probe, fields := banProbeOf(p)
+	return askImage(ctx, r, probe, "a ban with "+fields)
+}
+
+// askImage has the proxy's image validate probe in a container of its own; what names it in the refusal.
+func askImage(ctx context.Context, r remote.Runner, probe []byte, what string) error {
 	state, kind, err := State(ctx, r)
 	if err != nil || state == "" || kind != Kind {
 		return err
@@ -173,16 +179,33 @@ func CheckBan(ctx context.Context, r remote.Runner, p Policy) error {
 	if err != nil {
 		return err
 	}
-	probe, fields := banProbeOf(p)
 	if _, err := r.Pipe(ctx, probe, "docker", "run", "--rm", "-i", "--network", "none", "--entrypoint", "caddy", image, "validate", "--config", "/dev/stdin"); err != nil {
 		verb := "runs"
 		if state != "running" {
 			verb = "is a stopped container of"
 		}
-		return fmt.Errorf("the proxy %s %s, whose Caddy refuses a ban with %s (%w); "+
-			"name boks's own image in proxy_image and `boks proxy upgrade` first (an upgrade takes only a named image), then apply again", verb, image, fields, err)
+		return fmt.Errorf("the proxy %s %s, whose Caddy refuses %s (%w); "+
+			"name boks's own image in proxy_image and `boks proxy upgrade` first (an upgrade takes only a named image), then apply again", verb, image, what, err)
 	}
 	return nil
+}
+
+// keyProbe is a config of one route left out for a valid key, as every filter's is; the digest is that of nothing.
+const keyProbe = `{"admin":{"disabled":true},"apps":{"http":{"servers":{"probe":{"listen":[":80"],"routes":[{"match":[{"not":[` +
+	`{"boks_key":{"header":"X-Probe","digests":["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]}},` +
+	`{"boks_key":{"bearer":{"paths":["^/api/"],"digests":["e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"]}}}]}],` +
+	`"handle":[{"handler":"static_response"}]}]}}}}}`
+
+// CheckKeys refuses, before anything changes, a policy with keys this server cannot run: digests neither
+// the apply brings nor the server keeps, and a proxy whose image has no http.matchers.boks_key.
+func CheckKeys(ctx context.Context, r remote.Runner, p Policy) error {
+	if !p.CheckKeys {
+		return nil
+	}
+	if err := loadGateSecrets(ctx, r, &p); err != nil {
+		return err
+	}
+	return askImage(ctx, r, []byte(keyProbe), "the check of API keys")
 }
 
 // The probe's parts beside every field of the ban handler this boks writes: deny_ranges with the route's
@@ -197,7 +220,7 @@ const (
 
 // banProbeOf is a config of p's ban, and nothing else Caddy would reach out for — no admin endpoint, one
 // server no one connects to — with the fields it asks the image for: deny_ranges and a trap only when p
-// has them, the partners' keys only with spare_bearer, so an image whose handler predates any of them
+// has them, the partners' keys only with spare_bearer alone — with check_keys the handler gets none — so an image whose handler predates any of them
 // still runs a policy without it.
 func banProbeOf(p Policy) ([]byte, string) {
 	match, rules, extra, fields := ``, ``, ``, "rules and heuristics"
@@ -208,7 +231,7 @@ func banProbeOf(p Policy) ([]byte, string) {
 		rules = probeTrap
 		fields += " and a trap"
 	}
-	if p.SpareBearer {
+	if p.SpareBearer && !p.CheckKeys {
 		extra += probeBearer
 		fields += " and the gate's partner keys"
 	}

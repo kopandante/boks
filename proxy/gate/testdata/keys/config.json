@@ -1,0 +1,1187 @@
+{
+  "admin": {
+    "listen": "localhost:2019",
+    "config": {
+      "persist": false
+    }
+  },
+  "logging": {
+    "logs": {
+      "default": {
+        "writer": {
+          "output": "stderr"
+        },
+        "encoder": {
+          "format": "filter",
+          "wrap": {
+            "format": "json"
+          },
+          "fields": {
+            "request\u003eheaders\u003eAuthorization": {
+              "filter": "delete"
+            },
+            "request\u003eheaders\u003eCookie": {
+              "filter": "delete"
+            },
+            "request\u003eheaders\u003eProxy-Authorization": {
+              "filter": "delete"
+            },
+            "request\u003eheaders\u003eX-Admin-Key": {
+              "filter": "delete"
+            },
+            "request\u003eheaders\u003eX-Api-Token": {
+              "filter": "delete"
+            },
+            "request\u003eheaders\u003eX-Cars-Key": {
+              "filter": "delete"
+            }
+          }
+        }
+      }
+    }
+  },
+  "apps": {
+    "http": {
+      "servers": {
+        "http": {
+          "listen": [
+            ":80"
+          ],
+          "routes": [
+            {
+              "match": [
+                {
+                  "not": [
+                    {
+                      "header_regexp": {
+                        "Host": {
+                          "pattern": "^(?:\\[(?:[0-9A-Fa-f]*:[0-9A-Fa-f:]*|::[Ff]{4}:[0-9]{1,3}(?:\\.[0-9]{1,3}){3})\\]|[A-Za-z0-9!$%\u0026'()*+,;=._~-]*)(?::[0-9]+)?$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 400
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known/acme-challenge/*"
+                      ]
+                    },
+                    {
+                      "header_regexp": {
+                        "Host": {
+                          "pattern": "(?i)^([^.:/]+\\.)*(api\\.test)\\.?(:[0-9]+)?$"
+                        }
+                      },
+                      "boks_key": {
+                        "header": "X-Cars-Key",
+                        "digests": [
+                          "83ba021acb570beba262883af95e224a01e89051c1e95fdc84ebfe83c575b35f"
+                        ]
+                      }
+                    },
+                    {
+                      "host": [
+                        "plain.test"
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "host": [
+                        "*.w.test",
+                        "exact.test",
+                        "shop.o.test"
+                      ],
+                      "not": [
+                        {
+                          "host": [
+                            "admin.w.test"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "part.w.test"
+                          ],
+                          "path": [
+                            "/api/encar/own",
+                            "/api/encar/own/*"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "bare.w.test"
+                          ]
+                        }
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "not": [
+                    {
+                      "header_regexp": {
+                        "Host": {
+                          "pattern": "(?i)^([^.:/]+\\.)*(api\\.test)\\.?(:[0-9]+)?$"
+                        }
+                      },
+                      "boks_key": {
+                        "header": "X-Cars-Key",
+                        "digests": [
+                          "83ba021acb570beba262883af95e224a01e89051c1e95fdc84ebfe83c575b35f"
+                        ]
+                      }
+                    },
+                    {
+                      "host": [
+                        "plain.test"
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "host": [
+                        "*.w.test",
+                        "exact.test",
+                        "shop.o.test"
+                      ],
+                      "not": [
+                        {
+                          "host": [
+                            "admin.w.test"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "part.w.test"
+                          ],
+                          "path": [
+                            "/api/encar/own",
+                            "/api/encar/own/*"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "bare.w.test"
+                          ]
+                        }
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    }
+                  ],
+                  "client_ip": {
+                    "ranges": [
+                      "198.51.100.66/32"
+                    ]
+                  }
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "boks_ban",
+                  "rules": [
+                    {
+                      "name": "all",
+                      "limit": 3,
+                      "window": "1m",
+                      "class": "all"
+                    }
+                  ],
+                  "duration": "1h",
+                  "deny_ranges": [
+                    "198.51.100.66/32"
+                  ]
+                }
+              ],
+              "terminal": false
+            },
+            {
+              "match": [
+                {
+                  "header_regexp": {
+                    "User-Agent": {
+                      "pattern": "(?i)axios"
+                    }
+                  },
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known/acme-challenge/*"
+                      ]
+                    },
+                    {
+                      "header_regexp": {
+                        "Host": {
+                          "pattern": "(?i)^([^.:/]+\\.)*(api\\.test)\\.?(:[0-9]+)?$"
+                        }
+                      },
+                      "boks_key": {
+                        "header": "X-Cars-Key",
+                        "digests": [
+                          "83ba021acb570beba262883af95e224a01e89051c1e95fdc84ebfe83c575b35f"
+                        ]
+                      }
+                    },
+                    {
+                      "host": [
+                        "plain.test"
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "host": [
+                        "*.w.test",
+                        "exact.test",
+                        "shop.o.test"
+                      ],
+                      "not": [
+                        {
+                          "host": [
+                            "admin.w.test"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "part.w.test"
+                          ],
+                          "path": [
+                            "/api/encar/own",
+                            "/api/encar/own/*"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "bare.w.test"
+                          ]
+                        }
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 403
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "plain.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "app": "shop",
+                  "bearer": {
+                    "digests": [
+                      "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                    ],
+                    "paths": [
+                      "^/api/catalog$",
+                      "^/api/encar/"
+                    ]
+                  },
+                  "handler": "boks_gate",
+                  "mode": "enforce",
+                  "name": "shop",
+                  "secrets": [
+                    "ssssssssssssssssssssssssssssssss"
+                  ]
+                }
+              ],
+              "terminal": false
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "bare.w.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "other:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "plain.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "shop:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "admin.w.test",
+                    "api.test",
+                    "exact.test",
+                    "part.w.test",
+                    "shop.o.test",
+                    "*.o.test",
+                    "*.w.test"
+                  ],
+                  "not": [
+                    {
+                      "host": [
+                        "bare.w.test",
+                        "plain.test"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "headers": {
+                    "Location": [
+                      "https://{http.request.host}{http.request.uri}"
+                    ]
+                  },
+                  "status_code": 308
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            }
+          ],
+          "logs": {},
+          "trusted_proxies": {
+            "source": "static",
+            "ranges": [
+              "127.0.0.1/32"
+            ]
+          },
+          "client_ip_headers": [
+            "X-Forwarded-For"
+          ],
+          "trusted_proxies_strict": 1
+        },
+        "https": {
+          "listen": [
+            ":443"
+          ],
+          "routes": [
+            {
+              "match": [
+                {
+                  "not": [
+                    {
+                      "header_regexp": {
+                        "Host": {
+                          "pattern": "^(?:\\[(?:[0-9A-Fa-f]*:[0-9A-Fa-f:]*|::[Ff]{4}:[0-9]{1,3}(?:\\.[0-9]{1,3}){3})\\]|[A-Za-z0-9!$%\u0026'()*+,;=._~-]*)(?::[0-9]+)?$"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 400
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known/acme-challenge/*"
+                      ]
+                    },
+                    {
+                      "header_regexp": {
+                        "Host": {
+                          "pattern": "(?i)^([^.:/]+\\.)*(api\\.test)\\.?(:[0-9]+)?$"
+                        }
+                      },
+                      "boks_key": {
+                        "header": "X-Cars-Key",
+                        "digests": [
+                          "83ba021acb570beba262883af95e224a01e89051c1e95fdc84ebfe83c575b35f"
+                        ]
+                      }
+                    },
+                    {
+                      "host": [
+                        "*.w.test",
+                        "exact.test",
+                        "shop.o.test"
+                      ],
+                      "not": [
+                        {
+                          "host": [
+                            "admin.w.test"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "part.w.test"
+                          ],
+                          "path": [
+                            "/api/encar/own",
+                            "/api/encar/own/*"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "bare.w.test"
+                          ]
+                        }
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "not": [
+                    {
+                      "header_regexp": {
+                        "Host": {
+                          "pattern": "(?i)^([^.:/]+\\.)*(api\\.test)\\.?(:[0-9]+)?$"
+                        }
+                      },
+                      "boks_key": {
+                        "header": "X-Cars-Key",
+                        "digests": [
+                          "83ba021acb570beba262883af95e224a01e89051c1e95fdc84ebfe83c575b35f"
+                        ]
+                      }
+                    },
+                    {
+                      "host": [
+                        "*.w.test",
+                        "exact.test",
+                        "shop.o.test"
+                      ],
+                      "not": [
+                        {
+                          "host": [
+                            "admin.w.test"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "part.w.test"
+                          ],
+                          "path": [
+                            "/api/encar/own",
+                            "/api/encar/own/*"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "bare.w.test"
+                          ]
+                        }
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    }
+                  ],
+                  "client_ip": {
+                    "ranges": [
+                      "198.51.100.66/32"
+                    ]
+                  }
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "boks_ban",
+                  "rules": [
+                    {
+                      "name": "all",
+                      "limit": 3,
+                      "window": "1m",
+                      "class": "all"
+                    }
+                  ],
+                  "duration": "1h",
+                  "deny_ranges": [
+                    "198.51.100.66/32"
+                  ]
+                }
+              ],
+              "terminal": false
+            },
+            {
+              "match": [
+                {
+                  "header_regexp": {
+                    "User-Agent": {
+                      "pattern": "(?i)axios"
+                    }
+                  },
+                  "not": [
+                    {
+                      "path": [
+                        "/.well-known/acme-challenge/*"
+                      ]
+                    },
+                    {
+                      "header_regexp": {
+                        "Host": {
+                          "pattern": "(?i)^([^.:/]+\\.)*(api\\.test)\\.?(:[0-9]+)?$"
+                        }
+                      },
+                      "boks_key": {
+                        "header": "X-Cars-Key",
+                        "digests": [
+                          "83ba021acb570beba262883af95e224a01e89051c1e95fdc84ebfe83c575b35f"
+                        ]
+                      }
+                    },
+                    {
+                      "host": [
+                        "*.w.test",
+                        "exact.test",
+                        "shop.o.test"
+                      ],
+                      "not": [
+                        {
+                          "host": [
+                            "admin.w.test"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "part.w.test"
+                          ],
+                          "path": [
+                            "/api/encar/own",
+                            "/api/encar/own/*"
+                          ]
+                        },
+                        {
+                          "host": [
+                            "bare.w.test"
+                          ]
+                        }
+                      ],
+                      "boks_key": {
+                        "bearer": {
+                          "digests": [
+                            "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                          ],
+                          "paths": [
+                            "^/api/catalog$",
+                            "^/api/encar/"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 403
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "*.w.test",
+                    "exact.test",
+                    "shop.o.test"
+                  ],
+                  "not": [
+                    {
+                      "host": [
+                        "admin.w.test"
+                      ]
+                    },
+                    {
+                      "host": [
+                        "part.w.test"
+                      ],
+                      "path": [
+                        "/api/encar/own",
+                        "/api/encar/own/*"
+                      ]
+                    },
+                    {
+                      "host": [
+                        "bare.w.test"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "app": "shop",
+                  "bearer": {
+                    "digests": [
+                      "51dd12fa6e0ae1acbdcb28ec5150f196af5a8a5c43b33b535f2da6636aa21555"
+                    ],
+                    "paths": [
+                      "^/api/catalog$",
+                      "^/api/encar/"
+                    ]
+                  },
+                  "handler": "boks_gate",
+                  "mode": "enforce",
+                  "name": "shop",
+                  "secrets": [
+                    "ssssssssssssssssssssssssssssssss"
+                  ]
+                }
+              ],
+              "terminal": false
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "admin.w.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "other:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "api.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "other:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "exact.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "shop:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "part.w.test"
+                  ],
+                  "path": [
+                    "/api/encar/own",
+                    "/api/encar/own/*"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "other:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "shop.o.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "shop:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "*.o.test"
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "other:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "match": [
+                {
+                  "host": [
+                    "*.w.test"
+                  ],
+                  "not": [
+                    {
+                      "host": [
+                        "bare.w.test"
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "handle": [
+                {
+                  "handler": "reverse_proxy",
+                  "upstreams": [
+                    {
+                      "dial": "shop:1"
+                    }
+                  ],
+                  "stream_close_delay": "24h",
+                  "transport": {
+                    "protocol": "http",
+                    "response_header_timeout": "30s"
+                  },
+                  "headers": {
+                    "request": {
+                      "set": {
+                        "CF-Connecting-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "True-Client-IP": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Forwarded-For": [
+                          "{http.vars.client_ip}"
+                        ],
+                        "X-Real-IP": [
+                          "{http.vars.client_ip}"
+                        ]
+                      },
+                      "delete": [
+                        "Forwarded"
+                      ]
+                    }
+                  }
+                }
+              ],
+              "terminal": true
+            },
+            {
+              "handle": [
+                {
+                  "handler": "static_response",
+                  "status_code": 404
+                }
+              ],
+              "terminal": true
+            }
+          ],
+          "protocols": [
+            "h1",
+            "h2"
+          ],
+          "automatic_https": {
+            "disable_redirects": true
+          },
+          "logs": {},
+          "trusted_proxies": {
+            "source": "static",
+            "ranges": [
+              "127.0.0.1/32"
+            ]
+          },
+          "client_ip_headers": [
+            "X-Forwarded-For"
+          ],
+          "trusted_proxies_strict": 1
+        }
+      }
+    }
+  }
+}

@@ -62,8 +62,12 @@ type Server struct {
 	// Gate, when given, has the proxy check the sites' API token on the hosts of the apps it names, in
 	// place of each site (gate.go).
 	Gate *Gate `yaml:"gate"`
-	// RangeSets are named sets of addresses — a country's, from its registry's delegations — that a gate
-	// signature's `ranges` names (#140), or a group's `token_pools`: a list of addresses and CIDR ranges, or a
+	// Keys are the API keys of the apps behind the proxy: a request with a valid one passes by the ban, its
+	// deny_ranges and the bot filter (keys.go).
+	Keys []Key `yaml:"keys"`
+	// RangeSets are named sets of addresses that a gate signature's `ranges` names (#140) — a country's, from
+	// its registry's delegations — or a group's `token_pools` — one operator's own, no country: a token is
+	// shared across the whole of it. A set is a list of addresses and CIDR ranges, or a
 	// file of them beside server.yml, one on a line, # for comments. A file is read when server.yml is, and
 	// what it held goes into the policy, in the groups whose signatures or token_pools name the set: a revision holds the list it was
 	// applied with, a rollback puts that list back, and an edit of the file changes nothing until applied.
@@ -180,11 +184,11 @@ func (s *Server) validateRangeSets() error {
 		case !nameRe.MatchString(name):
 			return fmt.Errorf("range_sets: name %q must match %s", name, nameRe)
 		case len(rs.Ranges) == 0:
-			return fmt.Errorf("range_sets.%s: empty; a signature on it would match no one", name)
+			return fmt.Errorf("range_sets.%s: empty; a signature on it would match no one, and a token pool share nothing", name)
 		case len(rs.Ranges) > maxRangeSet:
 			return fmt.Errorf("range_sets.%s: %d ranges, more than %d", name, len(rs.Ranges), maxRangeSet)
 		}
-		if err := checkRanges(rs.Ranges, "holds every address; a signature on it would ignore the address"); err != nil {
+		if err := checkRanges(rs.Ranges, "holds every address; a signature on it would ignore the address, and a token pool pass a token from anywhere"); err != nil {
 			return fmt.Errorf("range_sets.%s: %w", name, err)
 		}
 		if err := checkWrittenAsIPv4(rs.Ranges); err != nil {
@@ -224,8 +228,8 @@ type Ban struct {
 	ExemptPaths []string `yaml:"exempt_paths"`
 	// ExemptRanges are addresses or CIDR ranges, such as a client's office.
 	ExemptRanges []string `yaml:"exempt_ranges"`
-	// DenyRanges are addresses or CIDR ranges the proxy refuses whatever they send: 403 on every host,
-	// before ExemptRanges, bots.allow, the rules and the gate are asked.
+	// DenyRanges are addresses or CIDR ranges the proxy refuses whatever they send but a valid key (keys.go):
+	// 403 on every host, before ExemptRanges, bots.allow, the rules and the gate are asked.
 	DenyRanges []string `yaml:"deny_ranges"`
 }
 
@@ -521,7 +525,8 @@ type BotBlock struct {
 // presence is enough because the app checks the key itself and answers 401 without a valid one: a
 // scraper writing the header gets past the blocks to that refusal. So such an allow spares the blocks
 // alone, never the ban, which would otherwise spare any client writing the header; and it names its
-// hosts, Host or Domains — without them it would open every host of the server to anyone.
+// hosts, Host or Domains — without them it would open every host of the server to anyone. Where the
+// header alone should open nothing, and a valid key pass by the ban too, `keys:` checks it (keys.go).
 type BotAllow struct {
 	Host      string   `yaml:"host"`
 	Domains   []string `yaml:"domains"`
@@ -568,12 +573,8 @@ func (a BotAllow) validateHeader() error {
 		return nil
 	case a.Host == "" && len(a.Domains) == 0:
 		return fmt.Errorf("header %s needs host or domains: without them anyone writing it would get past every block on every host of the server", a.Header)
-	case !headerRe.MatchString(a.Header):
-		return fmt.Errorf("header %q must be a header's name such as X-Cars-Key", a.Header)
-	case strings.EqualFold(a.Header, "Host") || strings.EqualFold(a.Header, "User-Agent"):
-		return fmt.Errorf("header %s: every request brings it; the allow is for a key's header", a.Header)
 	}
-	return nil
+	return checkKeyHeader(a.Header)
 }
 
 // validatePaths checks an allow's paths and its User-Agent.
@@ -676,7 +677,7 @@ func (s *Server) validate() error {
 	}
 	// A file of servers alone — what `boks server install` reads — has no policy to number. One with a
 	// policy needs its revision, and `boks server apply` asks for one either way.
-	if s.Revision < 1 && (s.Revision != 0 || len(s.Bots.Block) > 0 || len(s.Bots.Allow) > 0 || s.Egress != nil || len(s.TrustedProxies) > 0 || s.TrustedProxiesCA != "" || len(s.RangeSets) > 0 || s.Ban != nil || s.Gate != nil || len(s.LogRedact) > 0) {
+	if s.Revision < 1 && (s.Revision != 0 || len(s.Bots.Block) > 0 || len(s.Bots.Allow) > 0 || s.Egress != nil || len(s.TrustedProxies) > 0 || s.TrustedProxiesCA != "" || len(s.RangeSets) > 0 || s.Ban != nil || s.Gate != nil || len(s.LogRedact) > 0 || len(s.Keys) > 0) {
 		return errors.New("revision: required, a whole number from 1 that grows by one with every edit")
 	}
 	if s.Boks != nil {
@@ -756,6 +757,9 @@ func (s *Server) validate() error {
 	}
 	if err := s.validateCA(); err != nil {
 		return fmt.Errorf("trusted_proxies_ca: %w", err)
+	}
+	if err := s.validateKeys(); err != nil {
+		return err
 	}
 	names := map[string]bool{}
 	for i, b := range s.Bots.Block {

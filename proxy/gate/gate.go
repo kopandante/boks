@@ -25,6 +25,8 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
 	"go.uber.org/zap"
+
+	"github.com/kopandante/boks/proxy/key"
 )
 
 func init() { caddy.RegisterModule(Handler{}) }
@@ -79,8 +81,8 @@ type Handler struct {
 	// group (signature.go).
 	Signatures   []Signature    `json:"signatures,omitempty"`
 	SignatureBan caddy.Duration `json:"signature_ban,omitempty"`
-	// RangeSets are named sets of addresses — a country's, by its registry's delegations — a signature's
-	// Ranges names (#140), or the group's TokenPools. boks writes into a group the sets its signatures and
+	// RangeSets are named sets of addresses: a country's, by its registry's delegations, for a signature's
+	// Ranges (#140); one operator's own, never a country's, for the group's TokenPools. boks writes into a group the sets its signatures and
 	// its token_pools name, from server.yml's range_sets, so a revision of the policy holds the list it was
 	// applied with.
 	RangeSets map[string][]string `json:"range_sets,omitempty"`
@@ -101,7 +103,7 @@ type Handler struct {
 	checksExempt []netip.Prefix
 	checksNoBan  []netip.Prefix
 	tokenPools   [][]netip.Prefix // TokenPools' sets, one slice of prefixes each
-	bearer       *bearer
+	bearer       *key.Reader
 	bans         *banStore    // the tests' own; sharedBans when nil
 	pages        *pageStore   // the tests' own; sharedPages when nil
 	rhythms      *rhythmStore // the tests' own; sharedRhythms when nil
@@ -130,7 +132,7 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		return fmt.Errorf("exempt: %w", err)
 	}
 	if h.Bearer != nil {
-		if h.bearer, err = h.Bearer.compile(); err != nil {
+		if h.bearer, err = h.Bearer.Compile(); err != nil {
 			return fmt.Errorf("bearer: %w", err)
 		}
 	}
@@ -354,7 +356,10 @@ func (h *Handler) cookieWriter(w http.ResponseWriter, r *http.Request, ip string
 	} else if h.TokenTTL != 0 && strings.HasPrefix(p, "/api/") {
 		// A request decide let through with a token: renewed once half spent, as nothing else renews it, for
 		// whichever address the token passes from (#185). For the token's own address, not the request's: an
-		// address of two pools would otherwise carry a token of the first into the second.
+		// address of two pools would otherwise carry a token of the first into the second. One the site itself
+		// sets on the API's answer is for the request's address all the same, with the fingerprint kept (cookies):
+		// from an address of two pools it does pass in the second. That is the site's own issue to a visitor it
+		// answered, no access the gate gives.
 		if pl, reason := h.verify(requestToken(r), h.now()); reason == "" && h.passesFrom(pl.ip, ip) && h.halfSpent(pl) {
 			own, reqFP = pl.ip, pl.fp
 		}
@@ -417,7 +422,7 @@ func (h *Handler) decide(r *http.Request, ip string) decision {
 	if h.fault != nil {
 		h.fault()
 	}
-	if unclean(r.URL) {
+	if key.Unclean(r.URL) {
 		return deny("unclean_path", badPath)
 	}
 	p := path.Clean(r.URL.Path)

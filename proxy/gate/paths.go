@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -110,34 +109,6 @@ func (h *Handler) exempted(p, method string) bool {
 		}
 	}
 	return false
-}
-
-// unclean finds a path that Go and the app would resolve to different routes. Go decodes %2F and %5C
-// into the path and keeps a backslash as a character, where the WHATWG URL of Next.js keeps the escapes
-// as part of a segment and reads a backslash as a slash; and Go's path.Clean drops an empty segment
-// before `..`, which WHATWG pops instead. With a dot segment in the path any of them moves where `..`
-// lands — /p%2fq/../api/encar is /p/api/encar to Go and /api/encar to Next.js, /api/encar//../admin
-// the other way round — so such a path is refused on any route, a page's included. Without one, a path
-// that is under /api/ to either reading is refused too: the gate would judge a route the app never
-// serves (/api/auth%2Ftoken is the token's issue to Go, nothing to Next.js), or miss one it does
-// (/api\encar is /api/encar to Next.js). An escaped letter, digit or -._~ is a third: Next.js matches
-// static segments escaped, so /api/%61dmin/x is the exempt /api/admin/x to Go and a dynamic sibling
-// route to Next.js. Browsers send none of these.
-var escapedUnreserved = regexp.MustCompile(`%(2d|2e|3[0-9]|[46][1-9a-f]|[57][0-9a]|5f|7e)`)
-
-func unclean(u *url.URL) bool {
-	esc := strings.ToLower(u.EscapedPath())
-	backslash := strings.Contains(u.Path, `\`)
-	if !backslash && !strings.Contains(u.Path, "//") && !strings.Contains(esc, "%2f") && !strings.Contains(esc, "%5c") && !escapedUnreserved.MatchString(esc) {
-		return false
-	}
-	slashed := strings.ReplaceAll(u.Path, `\`, "/")
-	for _, seg := range strings.Split(slashed, "/") {
-		if seg == "." || seg == ".." {
-			return true
-		}
-	}
-	return strings.HasPrefix(path.Clean(slashed), "/api/") || strings.HasPrefix(path.Clean(u.Path), "/api/")
 }
 
 // sameOrigin is request-gate's check on the token's issue: the Origin, or the Referer without one,

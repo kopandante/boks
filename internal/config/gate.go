@@ -338,16 +338,25 @@ func (g *Gate) Secrets() (map[string][]string, error) {
 		if !ok {
 			continue
 		}
-		var digests []string
-		for i, d := range strings.Split(raw, ",") {
-			d = strings.TrimSpace(d)
-			if b, err := hex.DecodeString(d); err != nil || len(b) != 32 || strings.ToLower(d) != d {
-				// The value is not printed: it may be the token itself, put there by mistake.
-				return nil, fmt.Errorf("gate.groups[%s]: %s: entry %d is not the lowercase hex of a SHA-256", gr.Name, gr.Bearer.DigestsEnv, i+1)
-			}
-			digests = append(digests, d)
+		digests, err := splitDigests(raw)
+		if err != nil {
+			return nil, fmt.Errorf("gate.groups[%s]: %s: %w", gr.Name, gr.Bearer.DigestsEnv, err)
 		}
 		out[gr.Bearer.DigestsEnv] = digests
 	}
 	return out, nil
+}
+
+// splitDigests reads a variable of digests: the lowercase hex of a SHA-256 each, comma-separated.
+func splitDigests(raw string) ([]string, error) {
+	var digests []string
+	for i, d := range strings.Split(raw, ",") {
+		d = strings.TrimSpace(d)
+		if b, err := hex.DecodeString(d); err != nil || len(b) != 32 || strings.ToLower(d) != d {
+			// The value is not printed: it may be the token itself, put there by mistake.
+			return nil, fmt.Errorf("entry %d is not the lowercase hex of a SHA-256", i+1)
+		}
+		digests = append(digests, d)
+	}
+	return digests, nil
 }
