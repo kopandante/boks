@@ -520,12 +520,5 @@ func TestAgeOfTheSet(t *testing.T) {
 		if !w.oldest().Equal(time.Now()) {
 			t.Error("a job run again is as old as its first time")
 		}
-		// After a restart the age is what GitHub knows of the job.
-		m := heavy(1, 9, "c", false)
-		m.JobAssignedMessages[0].QueueTime = came.Add(-time.Hour)
-		w.note(m)
-		if !w.oldest().Equal(came.Add(-time.Hour)) {
-			t.Error("a restart makes the job young")
-		}
 	})
 }

@@ -182,16 +182,12 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 			}
 			o, ok := w.owed[jobKey(j.JobMessageBase)]
 			if !ok || time.Since(o.heard) > owedFor {
-				o.since = time.Now()
-				// Known to GitHub for longer when this dispatcher has just started.
-				if !j.QueueTime.IsZero() && j.QueueTime.Before(o.since) {
-					o.since = j.QueueTime
-				}
+				o.since = time.Now() // GitHub leaves QueueTime empty here, so a restart starts the wait anew
 			}
 			o.heard = time.Now()
 			w.owed[jobKey(j.JobMessageBase)] = o
 		}
-		w.log.Info("job assigned", "event", j.EventName, "id", j.JobID, "job", j.JobDisplayName, "run", j.WorkflowRunID, "queued", j.QueueTime)
+		w.log.Info("job assigned", "event", j.EventName, "id", j.JobID, "job", j.JobDisplayName, "run", j.WorkflowRunID)
 	}
 	for _, j := range m.JobStartedMessages {
 		if r := w.runners[j.RunnerName]; r != nil {
