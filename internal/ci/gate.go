@@ -73,6 +73,7 @@ func (g *gate) renew(t *ticket) {
 
 // patience is how long the jobs behind may pass one that has no room yet. Then they stop, and what is freed is kept
 // for it: without the first a heavy job idles the machine, without the second light ones keep it waiting for ever.
+// One that is first is not passed at all.
 const patience = 5 * time.Minute
 
 // pump lets in what has room, in the order of the queue. What takes no place does not wait for one.
@@ -89,7 +90,7 @@ func (g *gate) pump() {
 		case (g.slots == 0 || g.used+t.weight <= g.slots) && (g.room == nil || g.room(t.weight, g.unsettled())):
 			g.grant(t)
 			g.queue = slices.Delete(g.queue, i, i+1)
-		case time.Since(t.since) >= patience:
+		case t.first || time.Since(t.since) >= patience:
 			return
 		default:
 			i++

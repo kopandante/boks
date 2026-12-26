@@ -52,6 +52,20 @@ func TestGateOrder(t *testing.T) {
 	})
 }
 
+func TestNobodyPassesOneThatIsFirst(t *testing.T) {
+	g := &gate{slots: 2}
+	a, b := g.enter(1, false), g.enter(1, false)
+	deploy, light := g.enter(2, true), g.enter(1, false)
+	g.leave(a)
+	if light.granted {
+		t.Error("a light one took the place a deploy waits for")
+	}
+	g.leave(b)
+	if !deploy.granted || light.granted {
+		t.Errorf("deploy %v light %v", deploy.granted, light.granted)
+	}
+}
+
 func TestGateGivesUpAndHoldsOver(t *testing.T) {
 	g := &gate{slots: 1}
 	up := g.hold(1)
