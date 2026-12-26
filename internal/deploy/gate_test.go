@@ -182,3 +182,18 @@ func TestGateTransitionReadsThePolicyUnderTheLock(t *testing.T) {
 		}
 	}
 }
+
+// An exception of the body's limit for an app with no routes is refused by an apply before anything changes,
+// and by no rollback: the app may have gone since the revision.
+func TestCheckApplyRefusesABodyExceptionForNoApp(t *testing.T) {
+	f := serverFake(t, proxy.Policy{Revision: 1, Floor: 1})
+	next := proxy.Policy{Revision: 2, Body: &proxy.Body{MaxKB: 256, Except: []string{"shop"}}}
+	if err := CheckApply(context.Background(), f, next, false); err == nil || !strings.Contains(err.Error(), "shop has no routes on this server") {
+		t.Errorf("want it refused: %v", err)
+	}
+	f.out[frags] = `7
+{"app": "shop", "routes": [{"host": "shop.example.com", "dial": "shop:1", "tls": true}]}`
+	if err := CheckApply(context.Background(), f, next, false); err != nil {
+		t.Errorf("want it taken: %v", err)
+	}
+}

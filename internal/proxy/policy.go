@@ -68,6 +68,8 @@ type Policy struct {
 	// proxy's image of that time has no http.matchers.boks_key. A boks older than the field drops it and
 	// assembles as with SpareBearer alone, so it raises no format of its own.
 	CheckKeys bool `json:"check_keys,omitempty"`
+	// Body limits the requests' bodies (body.go). A policy with it needs BodyFormat.
+	Body *Body `json:"body,omitempty"`
 	// GateSecrets are the gate's secrets by the variable they came from, never recorded in the policy:
 	// they sit in gateSecretPath, read when the config is assembled.
 	GateSecrets map[string][]string `json:"-"`
@@ -237,10 +239,13 @@ func CheckCATerm(p Policy, now time.Time) error {
 	return fmt.Errorf("trusted_proxies_ca: %s; the proxies in front would be refused at the handshake", strings.Join(out, ", "))
 }
 
-// policyFormat is the format a policy needs boks to know: that of keys with them, the redaction's with log_redact, the trap's
+// policyFormat is the format a policy needs boks to know: that of the body's limit with one, of keys with them, the redaction's with log_redact, the trap's
 // with a trap, the origin pull's with a CA of the trusted
 // proxies, the keys' with a key, the deny's with a deny, the gate's with a gate, the fragments' with none.
 func policyFormat(p Policy) int {
+	if p.Body != nil {
+		return BodyFormat
+	}
 	if len(p.Keys) > 0 {
 		return KeysFormat
 	}

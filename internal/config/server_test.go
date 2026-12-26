@@ -613,3 +613,20 @@ func TestParseServerLogRedact(t *testing.T) {
 		t.Errorf("without a revision: %v", err)
 	}
 }
+
+// body takes a size the proxy can hold for every app and names of apps, and is a policy: it needs a
+// revision (boks#269).
+func TestParseServerBody(t *testing.T) {
+	s, err := ParseServer([]byte("servers: [hb-sites]\nrevision: 3\nbody: {max_kb: 256, except: [demo-convex]}\n"))
+	if err != nil || s.Body == nil || s.Body.MaxKB != 256 || len(s.Body.Except) != 1 {
+		t.Fatalf("%v %+v", err, s)
+	}
+	for _, bad := range []string{"{}", "{max_kb: 0}", "{max_kb: 1025}", "{max_kb: 256, except: [Demo/x]}", "{max_kb: 256, size: 1}"} {
+		if _, err := ParseServer([]byte("servers: [hb-sites]\nrevision: 3\nbody: " + bad + "\n")); err == nil {
+			t.Errorf("%s: want it refused", bad)
+		}
+	}
+	if _, err := ParseServer([]byte("servers: [hb-sites]\nbody: {max_kb: 256}\n")); err == nil || !strings.Contains(err.Error(), "revision") {
+		t.Errorf("without a revision: %v", err)
+	}
+}
