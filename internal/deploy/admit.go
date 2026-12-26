@@ -282,9 +282,15 @@ func stopFirstHold(cfg *config.Config, n int) time.Duration {
 	return time.Duration(n+1)*config.MaxStopTimeout + healthWait(cfg)
 }
 
-// confirm is an error unless the lock on the server is still this run's: a person's `boks unlock` may have cleared
-// it, and whoever has it since decides by what it finds, this run's old copies among it (boks#255).
-func (a *admission) confirm(ctx context.Context) error {
+// confirm is an error unless both locks on the server are still this run's: a person's `boks unlock` may have cleared
+// them, and whoever has them since decides by what it finds, this run's old copies among it (boks#255). The app's
+// lock may be gone alone, cleared while this run waited for the other: the next run would then take the admission
+// lock back as a leftover of its own app.
+func (a *admission) confirm(ctx context.Context, o Options) error {
+	app := ownerApp(a.token)
+	if !o.holdsApp(ctx, a.r, app) {
+		return fmt.Errorf("the deploy lock %s was cleared while this run held it, or could not be asked about", lockPath(app))
+	}
 	out, err := a.r.Run(ctx, "sh", "-c", "readlink "+admitLock+" 2>/dev/null || true")
 	if err != nil {
 		return fmt.Errorf("could not confirm that the admission lock %s is still this run's: %w", admitLock, err)

@@ -62,7 +62,8 @@ docker() {
 	"rm "*) ! fails rm || return 1; rm -f "box/$last";;
 	"start "*) ! fails start || return 1
 		case "$(readlink tmp/boks.admit.lock)" in demo.1|_guard.demo.*) ;; *) [ -f tmp/boks-demo.lock ] || echo "started under no lock" >> logged;; esac
-		[ -e "box/$last" ] && echo running > "box/$last";;
+		[ -e "box/$last" ] && echo running > "box/$last"
+		[ "$(cat box/* | grep -c running)" -lt 2 ] || : > two-copies;;
 	esac
 }
 sleep() { :; }

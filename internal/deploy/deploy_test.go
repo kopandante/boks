@@ -487,6 +487,8 @@ func TestRunHappyPath(t *testing.T) {
 		ownBoks,
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
 		"sh -c if [ -f '.boks/_proxy/caddy.json' ]; then echo present; cat '.boks/_proxy/caddy.json'; else echo absent; fi",
+		// A cleanup may be starting an earlier copy without that lock.
+		startAwaited("demo"),
 		// Nor did another run change what serves meanwhile.
 		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		// What the proxy serves for the app now: where a failed switch would send the routes back.
@@ -635,6 +637,8 @@ func TestRoutelessStopsTheOldCopyFirst(t *testing.T) {
 		"docker image inspect --format {{if .Config.Healthcheck}}{{json .Config.Healthcheck.Test}}{{end}} ghcr.io/x/bot:v2@sha256:pulled",
 		// What the run goes by is read under the lock.
 		admitTake("bot", "92"),
+		// A cleanup may be starting an earlier copy without that lock.
+		startAwaited("bot"),
 		// Nor did another run change what serves meanwhile.
 		"sh -c if [ -e '.boks/bot/serving' ]; then cat '.boks/bot/serving'; fi",
 		// Whether the app has routes to drop is its fragment's to say, not the proxy's.

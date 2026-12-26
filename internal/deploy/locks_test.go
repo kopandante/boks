@@ -15,76 +15,125 @@ import (
 	"github.com/kopandante/boks/internal/config"
 )
 
-// Two guards of one app, each of its own dead run and with a copy of its own to start: the first did not get the
-// app's lock and goes for the admission lock, the second gets the app's lock, given back meanwhile. The scripts
-// are real, and run at once. Each order of the two locks, and each guard held where it has looked at what runs
-// until the other has the time to look too: one copy runs in the end, the one that served last (boks#255).
+// guards are two guards of one app, each of its own dead run and with a copy of its own to start: the first has
+// demo-old-1, the second demo-v3-3, which is recorded as serving unless serving says another. The scripts are real,
+// and run at once. A script's setup comes before it, at is run where it has looked at what runs and is about to act.
+type guards struct {
+	serving        string
+	admission      string // who has the admission lock when they begin
+	setup1, setup2 string
+	at1, at2       string
+}
+
+// looked is where the rule has looked, whether it holds a lock or goes without one.
+const looked = "\n\t[ -z \"$bare\" ] || break\n"
+
+// run says which copies run in the end; two of them at any moment are an error.
+func (g guards) run(t *testing.T) (up []string, logged string) {
+	t.Helper()
+	dir := t.TempDir()
+	if g.serving == "" {
+		g.serving = "demo-v3-3"
+	}
+	for p, body := range map[string]string{"box/demo-old-1": "exited\n", "box/demo-v3-3": "exited\n", ".boks/demo/serving": "x " + g.serving + "\n"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "tmp/boks-demo.lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if g.admission != "" {
+		if err := os.Symlink(g.admission, filepath.Join(dir, "tmp/boks.admit.lock")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := func(setup, at, copy, token, done string) *exec.Cmd {
+		script := strings.Replace(bringBackScript("demo", "", []string{copy}, []string{copy}, token), looked, "\n"+at+looked, 1)
+		script = strings.Replace(script, "trap 'giveBack 2>/dev/null' EXIT", "trap 'giveBack 2>/dev/null; : > "+done+"' EXIT", 1)
+		cmd := exec.Command("timeout", "60", "sh", "-c", bringBackDocker+"sleep() { command sleep 0.02; }\nuntil_() { until [ -e $1 ]; do command sleep 0.01; done; }\n"+
+			strings.ReplaceAll(setup+"\n"+script, "/tmp/boks", dir+"/tmp/boks"))
+		cmd.Dir, cmd.Env = dir, []string{"PATH=/usr/bin:/bin"}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return cmd
+	}
+	a, b := start(g.setup1, g.at1, "demo-old-1", "demo.1", "done-1"), start(g.setup2, g.at2, "demo-v3-3", "demo.3", "done-2")
+	_, _ = a.Wait(), b.Wait()
+	for _, c := range []string{"demo-old-1", "demo-v3-3"} {
+		if body, _ := os.ReadFile(filepath.Join(dir, "box", c)); strings.TrimSpace(string(body)) == "running" {
+			up = append(up, c)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "two-copies")); err == nil {
+		t.Error("two copies at once")
+	}
+	body, _ := os.ReadFile(filepath.Join(dir, "logged"))
+	return up, string(body)
+}
+
+// However the two guards of one app come by their locks, or by none, and in whatever order they look: never two
+// copies at once, and the one that served last runs in the end (boks#255). Where one could act on a look
+// that is no longer true, it is held there for a second, for the other to look and start.
 func TestTwoGuardsOfOneAppStartOneCopy(t *testing.T) {
 	was := bringBackWaits
-	bringBackWaits.app, bringBackWaits.server, bringBackWaits.holder = 3*time.Second, 60*time.Second, 200*time.Second
+	bringBackWaits.app, bringBackWaits.server, bringBackWaits.holder = 3*time.Second, 6*time.Second, 2*time.Second
 	t.Cleanup(func() { bringBackWaits = was })
-	first := bringBackScript("demo", "", []string{"demo-old-1"}, []string{"demo-old-1"}, "demo.1")
-	second := bringBackScript("demo", "", []string{"demo-v3-3"}, []string{"demo-v3-3"}, "demo.3")
-	// pause is a guard that has looked, says so, and waits a second for the other to have looked.
-	pause := func(script, me, other string) string {
-		return strings.Replace(script, atStart, fmt.Sprintf("\n: > looked-%s; i=0; while [ ! -e looked-%s ] && [ $i -lt 20 ]; do command sleep 0.05; i=$((i+1)); done%s", me, other, atStart), 1)
+	const free = "rmdir /tmp/boks-demo.lock 2>/dev/null\n"
+	pause := func(me, other string) string {
+		return ": > looked-" + me + "; i=0; while [ ! -e looked-" + other + " ] && [ $i -lt 100 ]; do command sleep 0.01; i=$((i+1)); done"
 	}
-	for name, order := range map[string]string{
-		"the admission lock is taken first": "until [ -e looked-1 ]; do command sleep 0.02; done; rmdir /tmp/boks-demo.lock\n",
-		"the app's lock is taken first":     "rmdir /tmp/boks-demo.lock\n",
+	const dead = "convex.1.1" // past its term by the time the guards ask
+	for name, c := range map[string]struct {
+		guards
+		want string
+	}{
+		"admission, then the app's lock": {guards{at1: pause("1", "2"), setup2: "until_ looked-1; " + free, at2: pause("2", "1")}, "demo-v3-3"},
+		"the app's lock, then admission": {guards{setup1: "until_ looked-2; mkdir -p gone", setup2: free, at1: pause("1", "2"), at2: pause("2", "1")}, "demo-v3-3"},
+		"none, then the app's lock":      {guards{admission: dead, at1: pause("1", "2"), setup2: "until_ looked-1; " + free, at2: pause("2", "1")}, "demo-v3-3"},
+		"the app's lock, then none":      {guards{admission: dead, setup1: "until_ looked-2", setup2: free, at1: pause("1", "2"), at2: pause("2", "1")}, "demo-v3-3"},
+		"none and none":                  {guards{admission: dead, at1: pause("1", "2"), at2: pause("2", "1")}, "demo-v3-3"},
+		"the first is done by then":      {guards{setup1: free, setup2: "until_ done-1"}, "demo-v3-3"},
+		"the second is done by then":     {guards{setup1: "until_ done-2", setup2: free}, "demo-v3-3"},
+		"the first served":               {guards{serving: "demo-old-1", setup1: "until_ done-2", setup2: free}, "demo-old-1"},
+		"none of them served, the first": {guards{serving: "demo-v9-9", setup1: free, setup2: "until_ done-1"}, "demo-old-1"},
+		"none of them served, the other": {guards{serving: "demo-v9-9", setup1: "until_ done-2", setup2: free}, "demo-v3-3"},
+		"the first is killed as it acts": {guards{setup1: free, at1: ": > looked-1; kill -9 $$", setup2: "until_ looked-1; rm -f /tmp/boks-demo.lock"}, "demo-v3-3"},
+		"its copy does not start":        {guards{setup1: free, setup2: "until_ done-1; echo 5 > start-fails"}, "demo-old-1"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			dir := t.TempDir()
-			for p, body := range map[string]string{"box/demo-old-1": "exited\n", "box/demo-v3-3": "exited\n", ".boks/demo/serving": "demo-v3-3 demo-v3-3\n"} {
-				if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(dir, p), []byte(body), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := os.MkdirAll(filepath.Join(dir, "tmp/boks-demo.lock"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			start := func(before, script string) *exec.Cmd {
-				cmd := exec.Command("sh", "-c", bringBackDocker+"sleep() { command sleep 0.02; }\n"+strings.ReplaceAll(before+script, "/tmp/boks", dir+"/tmp/boks"))
-				cmd.Dir, cmd.Env = dir, []string{"PATH=/usr/bin:/bin"}
-				if err := cmd.Start(); err != nil {
-					t.Fatal(err)
-				}
-				return cmd
-			}
-			wait := ""
-			if strings.HasPrefix(order, "rmdir") {
-				// The first has given up on the app's lock, and is about to take the other.
-				wait = "until [ -e looked-2 ]; do command sleep 0.02; done; n=3\n"
-			}
-			one := pause(first, "1", "2")
-			one = strings.Replace(one, "\nwhile :; do\n", "\n"+wait+"while :; do\n", 1)
-			a, b := start("", one), start(order, pause(second, "2", "1"))
-			_, _ = a.Wait(), b.Wait()
-			var up []string
-			for _, c := range []string{"demo-old-1", "demo-v3-3"} {
-				if body, _ := os.ReadFile(filepath.Join(dir, "box", c)); strings.TrimSpace(string(body)) == "running" {
-					up = append(up, c)
-				}
-			}
-			if len(up) != 1 || up[0] != "demo-v3-3" {
-				t.Errorf("running %v, want demo-v3-3 alone", up)
-			}
-			if left, _ := filepath.Glob(filepath.Join(dir, "tmp/*")); len(left) > 0 {
-				t.Errorf("locks left: %v", left)
-			}
-			if logged, _ := os.ReadFile(filepath.Join(dir, "logged")); strings.Contains(string(logged), "under no lock") {
-				t.Errorf("started without a lock: %s", logged)
+			if up, logged := c.run(t); len(up) != 1 || up[0] != c.want {
+				t.Errorf("running %v, want %s alone; the log: %s", up, c.want, logged)
 			}
 		})
 	}
 }
 
-// A twin that died with its lock does not keep the app down.
-func TestADeadTwinIsNotWaitedForForever(t *testing.T) {
+// The admission lock of a dead neighbour is past its term, and the app's lock, given back at the last moment, is
+// taken by a guard that is starting its copy: the other does not start one without a lock beside it (the review of
+// boks#256).
+func TestAGuardWithoutALockWaitsForTheStartUnderWay(t *testing.T) {
+	was := bringBackWaits
+	bringBackWaits.app, bringBackWaits.server, bringBackWaits.holder = 30*time.Second, 15*time.Second, 5*time.Second
+	t.Cleanup(func() { bringBackWaits = was })
+	up, logged := guards{
+		admission: "convex.1.10",
+		setup1:    "t=0; sleep() { t=$((t+1)); echo $t > slept; [ $t != 28 ] || { : > at28; until_ looked-2; }; command sleep 0.03; }",
+		setup2:    "until_ at28; rmdir /tmp/boks-demo.lock",
+		at2:       ": > looked-2; until [ -e done-1 ] || [ \"$(cat slept)\" -ge 34 ]; do command sleep 0.01; done",
+	}.run(t)
+	if len(up) != 1 || up[0] != "demo-v3-3" {
+		t.Errorf("running %v; the log: %s", up, logged)
+	}
+}
+
+// A guard that died with its lock does not keep the app down. (Green before boks#255 too.)
+func TestADeadGuardIsNotWaitedForForever(t *testing.T) {
 	shortWaits(t)
 	for name, left := range map[string]string{
 		"the admission lock": "rmdir /tmp/boks-demo.lock; ln -s " + guardHolder + ".demo.9.4.77 /tmp/boks.admit.lock\n",
@@ -304,5 +353,114 @@ func TestACopyThatKeepsRestartingIsAnotherRuns(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "bot-v3-3") || !strings.Contains(err.Error(), "nothing of the app was changed") || f.has("docker stop") {
 			t.Errorf("%s: %v", state, err)
 		}
+	}
+}
+
+// The app's lock was cleared by hand while a run waited for the admission lock, which unlock leaves to the neighbour
+// that has it. The run gets the admission, and is one without a lock of its app: a deploy or a removal refuses,
+// and the next run of the app keeps its locks (the review of boks#256).
+func TestARunWhoseAppLockWasClearedDuringTheWaitChangesNothing(t *testing.T) {
+	s := newRmServer(t)
+	s.admit = "shop.1.60"
+	r := &clearedLock{rmServer: s}
+	before := s.state()
+	o := rmOptions(1700000000)
+	o.AdmitWait = time.Second
+	err := Remove(context.Background(), r, io.Discard, parse(t, rmYaml), o)
+	if err == nil || !strings.Contains(err.Error(), "was cleared") || !strings.Contains(err.Error(), "nothing of demo was removed") {
+		t.Errorf("rm: %v", err)
+	}
+	after := s.state()
+	delete(before, "locks")
+	delete(after, "locks")
+	for k := range before {
+		if before[k] != after[k] {
+			t.Errorf("rm changed %s: %q, now %q", k, before[k], after[k])
+		}
+	}
+	if len(before) != len(after) {
+		t.Errorf("rm changed the server: %d things on it, now %d", len(before), len(after))
+	}
+	if !s.lock {
+		t.Error("rm gave back the lock of the next run")
+	}
+}
+
+// clearedLock is a server on which the app's lock is another one from the first wait for the admission lock on.
+type clearedLock struct {
+	*rmServer
+	other bool
+}
+
+func (c *clearedLock) Run(ctx context.Context, args ...string) (string, error) {
+	cmd := strings.Join(args, " ")
+	switch {
+	case args[0] == "stat":
+		return "7 first", nil
+	case strings.HasPrefix(cmd, "sh -c if [ \"$(stat -c"):
+		if c.other == strings.Contains(cmd, "'7 first'") {
+			return map[bool]string{true: "lost", false: ""}[strings.Contains(cmd, "rmdir")], nil
+		}
+		return "held", nil
+	case strings.HasPrefix(cmd, "sh -c readlink "+admitLock) && !c.other:
+		out, err := c.rmServer.Run(ctx, args...)
+		c.other, c.admit = true, "" // cleared and taken, and the neighbour is done
+		return out, err
+	}
+	return c.rmServer.Run(ctx, args...)
+}
+
+// startAwaited is the call of awaitStart.
+func startAwaited(app string) string {
+	p := startsPath(app)
+	return "sh -c [ ! -e " + p + " ] || ! command -v flock >/dev/null || flock -w 60 " + p + " true"
+}
+
+// A deploy that gets the admission lock while a cleanup, without a lock, starts an earlier copy looks at what runs
+// only after that start; and refuses if it does not end.
+func TestADeployWaitsForTheStartOfAnEarlierCopy(t *testing.T) {
+	s := tmpShell{dir: t.TempDir()}
+	if err := awaitStart(context.Background(), s, "demo"); err != nil {
+		t.Errorf("no start was ever made: %v", err)
+	}
+	file := filepath.Join(s.dir, "boks.starts.demo")
+	hold := exec.Command("flock", file, "sh", "-c", ": > "+s.dir+"/held; sleep 1; : > "+s.dir+"/started")
+	if err := hold.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		if _, err := os.Stat(s.dir + "/held"); err == nil {
+			break
+		}
+	}
+	err := awaitStart(context.Background(), s, "demo")
+	if _, started := os.Stat(s.dir + "/started"); err != nil || started != nil {
+		t.Errorf("did not wait for the start: %v, %v", err, started)
+	}
+	_ = hold.Wait()
+	f := routelessFake("healthy")
+	f.fail[startAwaited("bot")] = fmt.Errorf("exit status 1")
+	if err := Run(context.Background(), f, io.Discard, parse(t, noPorts), "v2", quick()); err == nil || !strings.Contains(err.Error(), "nothing of the app was changed") || f.has("docker stop") || f.has("docker run") {
+		t.Errorf("%v: %v", err, f.calls)
+	}
+}
+
+// The other half: a deploy got the admission lock after the guard had decided to go without one, and before the
+// guard's look. The guard sees that the lock changed hands, and waits; the deploy serves by then.
+func TestAGuardWithoutALockSeesADeployThatGotOne(t *testing.T) {
+	was := bringBackWaits
+	bringBackWaits.app, bringBackWaits.server, bringBackWaits.holder = 3*time.Second, 6*time.Second, 2*time.Second
+	t.Cleanup(func() { bringBackWaits = was })
+	b := brought{"none", "no", "no", "ok", "record", "a neighbour"}
+	const decided = "|| { bare=1; break; }"
+	script := bringBackScript("demo", "", []string{"demo-old-1"}, []string{"demo-old-1"}, "demo.1")
+	if strings.Count(script, decided) != 1 {
+		t.Fatal("the rule changed")
+	}
+	script = strings.Replace(script, decided, "|| { bare=1; [ -e in ] || { : > in; ln -sfn demo.9.4 /tmp/boks.admit.lock; }; break; }", 1)
+	// The deploy looked before the guard started anything, and puts its copy up a little later.
+	hook := "sleep() { [ ! -e in ] || { echo running > box/demo-v3-3; echo 'x demo-v3-3' > .boks/demo/serving; rm -f tmp/boks.admit.lock; }; }\n"
+	if up, logged := b.run(t, hook+script); len(up) != 1 || up[0] != "demo-v3-3" || strings.Contains(logged, "under no lock") {
+		t.Errorf("running %v, the log: %s", up, logged)
 	}
 }

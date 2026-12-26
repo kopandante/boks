@@ -171,6 +171,9 @@ func Remove(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Con
 		}
 		return nil
 	}
+	if err := adm.confirm(ctx, o); err != nil {
+		return fmt.Errorf("%w\nnothing of %s was removed", err, app)
+	}
 	op, err := beginOperation(ctx, r, log, cfg, removeAction, "", o.Now())
 	if err != nil {
 		return err

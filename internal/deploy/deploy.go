@@ -73,6 +73,12 @@ func ContainerName(app, tag string, now time.Time) string {
 // maxNameLen is the longest DNS label.
 const maxNameLen = 63
 
+// startsPath is the file the cleanups of an app start its earlier copies under (bringBackRule). No app's lock is
+// at a path like it.
+func startsPath(app string) string {
+	return "/tmp/boks.starts." + app
+}
+
 func lockPath(app string) string {
 	return "/tmp/boks-" + app + ".lock"
 }
@@ -347,6 +353,9 @@ func (a *admission) look(ctx context.Context, cfg *config.Config, l launch, name
 		return nil, errors.New("the server was to be read under the admission lock, which is not held")
 	}
 	r, routed := a.r, len(cfg.Ports) > 0
+	if err := awaitStart(ctx, r, cfg.App); err != nil {
+		return nil, err
+	}
 	// Two runs may pull at once, and the one whose image came last must not undo the other: it was started
 	// over the version that served then.
 	if now, err := servingNow(ctx, r, cfg.App); err != nil {
@@ -415,6 +424,15 @@ func (a *admission) look(ctx context.Context, cfg *config.Config, l launch, name
 		return nil, fmt.Errorf("a container named %s already exists (the same tag was deployed less than a second ago); retry in a second", name)
 	}
 	return s, nil
+}
+
+// awaitStart waits for a cleanup that is starting an earlier copy of app (bringBackRule), with whatever lock or none.
+func awaitStart(ctx context.Context, r remote.Runner, app string) error {
+	p := startsPath(app)
+	if _, err := r.Run(ctx, "sh", "-c", "[ ! -e "+p+" ] || ! command -v flock >/dev/null || flock -w 60 "+p+" true"); err != nil {
+		return fmt.Errorf("the cleanup of an earlier run of %s is still starting a copy of it, or the server did not say; nothing of the app was changed: %w", app, err)
+	}
+	return nil
 }
 
 // checkFirst is what a server is asked before anything on it changes, the pull included.
@@ -579,7 +597,7 @@ func replaceStopFirst(ctx context.Context, r remote.Runner, log io.Writer, cfg *
 		defer func() { _ = g.disarm(cleanup); g.stop() }()
 	}
 	// The last moment at which a refusal costs nothing.
-	if err := adm.confirm(ctx); err != nil {
+	if err := adm.confirm(ctx, o); err != nil {
 		finish(ctx, r, log, cfg.App, op.id, "failed", o.Now())
 		return fmt.Errorf("%w\nnothing of the app was changed", err)
 	}
@@ -757,7 +775,7 @@ func bringBackSet(app, name string, stopped, live []string, token string) string
 	for _, v := range [][2]string{
 		{"app", app}, {"new", name}, {"exact", "name=^" + regexp.QuoteMeta(name) + "$"},
 		{"known", " " + strings.Join(append(slices.Clone(live), stopped...), " ") + " "},
-		{"admit", admitLock}, {"token", token}, {"lock", lockPath(app)}, {"wait", secs(bringBackWaits.app)},
+		{"admit", admitLock}, {"starts", startsPath(app)}, {"token", token}, {"lock", lockPath(app)}, {"wait", secs(bringBackWaits.app)},
 		{"turn", secs(bringBackWaits.server)}, {"each", secs(bringBackWaits.holder)},
 		{"routes", proxy.RoutesPath(app)}, {"serving", release.ServingPath(app)}, {"proxy", proxy.Container}, {"config", proxy.ConfigURL},
 	} {
@@ -794,11 +812,16 @@ func bringBackSet(app, name string, stopped, live []string, token string) string
 // app has the wait for the app's lock counted to it: past what its token says and $each more it is not waited
 // for again, or two abandoned locks would keep the app down for both waits in turn (boks#255). Its lock stays.
 //
-// Two of these scripts may be about one app, each with copies of its own, and one have the app's lock while the
-// other has the admission: each would look before the other's start (twin, boks#255). So whoever takes one lock
-// looks at the other after that. The one with the admission gives it back and waits; the one with the app's lock
-// keeps it and waits for that. In this order, since the app's lock is had by the one that came later, whose
-// copies served last. A twin that has not moved in $each seconds is dead, and waited for no more.
+// Two of these scripts may be about one app, each with copies of its own, and hold different locks, or one of them
+// none. So from the look to the end of the start each has a flock of the app's as well ($starts): whatever becomes
+// of the other locks, one script at a time looks and starts, and a start under way keeps the next one off for as
+// long as it takes. A flock ends with its process, so it is never abandoned, and needs no term (boks#255). A run
+// that has just got the admission lock waits for that start too, before it looks (awaitStart); and a script without
+// a lock looks, once it has the flock, whether the admission changed hands, so one of the two sees the other.
+//
+// The one that comes second finds the copy of the first by its name in that file. Two copies are not left: if its
+// own copy is the one that serves, it stops the other and starts that; if not, it starts nothing. Where the server
+// has no flock, and beside the script of an earlier boks, two copies are still possible.
 //
 // The app's lock taken here is a file that names its taker, where a run's is a directory: cleared by hand and
 // taken by another meanwhile, it is not this script's to remove, and rm removes no directory, however close the
@@ -821,8 +844,8 @@ if [ -n "$new" ]; then
 fi
 [ $# -gt 0 ] || exit 0
 
-took= n=0 since=0 holder= doubt= file= met= from=0 me="$token $$" ticket="` + guardHolder + `.$token.$$"
-held() {
+took= n=0 since=0 holder= doubt= away= back= me="$token $$" ticket="` + guardHolder + `.$token.$$"
+mine() {
 	case $took in
 	run) [ "$(readlink "$admit")" = "$token" ];;
 	app) by=; read -r by < "$lock"; [ -f "$lock" ] && [ "${by:-$me}" = "$me" ];;
@@ -830,28 +853,15 @@ held() {
 	*) return 1;;
 	esac
 } 2>/dev/null
-twin() {
-	case $took in
-	app) at=$(readlink "$admit"); case $at in "` + guardHolder + `.$app."*) ;; *) return 1;; esac;;
-	server) [ -f "$lock" ] || return 1; at=; read -r at < "$lock"; at="file $at";;
-	*) return 1;;
-	esac
-	[ "$at" = "$met" ] || { met=$at; from=$n; }
-	[ $((n-from)) -lt "$each" ]
-} 2>/dev/null
-mine() { held && ! twin; }
 take() {
-	took=run; ! held || return 0
-	took=app
-	[ -n "$file" ] && held || { file=; ! (set -C; : > "$lock") 2>/dev/null || { file=1; { echo "$me" > "$lock"; :; } 2>/dev/null; }; }
-	[ -z "$file" ] || { twin || return 0; took=; return 1; }
-	took=server; if twin || [ "$n" -lt "$wait" ] || ! ln -sn "$ticket" "$admit" 2>/dev/null; then took=; return 1; fi
-	twin || return 0
-	giveBack; return 1
+	took=run; ! mine || return 0
+	took=app; ! (set -C; : > "$lock") 2>/dev/null || { { echo "$me" > "$lock"; :; } 2>/dev/null; return 0; }
+	took=server; [ "$n" -lt "$wait" ] || ! ln -sn "$ticket" "$admit" 2>/dev/null || return 0
+	took=; return 1
 }
 over() {
 	now=$(readlink "$admit"); [ "$now" = "$holder" ] || { holder=$now; since=$n; }
-	[ "$n" -ge "$wait" ] && [ -z "$file" ] || return 1
+	[ "$n" -ge "$wait" ] || return 1
 	case $holder in "` + guardHolder + `".*) s=0;; *.*.*) s=${holder##*.};; *) s=0;; esac
 	case $s in ''|*[!0-9]*) s=0;; esac
 	last=; [ "$n" -lt $((wait+turn)) ] || last=1
@@ -862,12 +872,9 @@ over() {
 	esac
 	[ $((n-since)) -ge $((s+each)) ]
 }
-giveBack() {
-	[ -n "$took" ] || [ -z "$file" ] || took=app
-	held || return 0
-	case $took in app) rm -f "$lock"; file=;; server) rm -f "$admit";; esac; took=
-}
+giveBack() { mine || return 0; case $took in app) rm -f "$lock";; server) rm -f "$admit";; esac; took=; }
 trap 'giveBack 2>/dev/null' EXIT
+alone() { command exec 9>>"$starts" || return 0; flock -n 9; [ $? -ne 1 ]; } 2>/dev/null
 
 running() { up=$(docker ps --filter "label=boks.app=$app" --format '{{.Names}}'); }
 dialled() { dials=$(docker exec "$proxy" wget -q -T 5 -O - "$config"); }
@@ -880,31 +887,42 @@ serves() {
 	read -r _ by 2>/dev/null < "$serving" && [ "$by" = "$1" ]
 }
 while :; do
-	doubt= bare=
+	doubt= bare= swap=
 	until take; do
 		! over || { bare=1; break; }
 		n=$((n+1)); sleep 1
 	done
+	alone && { [ -z "$bare" ] || [ "$(readlink "$admit")" = "$holder" ]; } || { giveBack; exec 9>&-; n=$((n+1)); sleep 1; continue; }
 	[ "$took" != server ] || doubt="$lock was not given back in $n s; "
-	case $took:$(readlink "$admit") in "app:` + guardHolder + `.$app."*) doubt="$admit was not given back in $each s; ";; esac
 	[ -z "$bare" ] || doubt="neither $lock nor $admit was given back in $n s; "
 	dials=
 	try running || { up=; doubt="${doubt}docker did not say what runs; "; }
 	for c in $up; do
 		case "$known" in *" $c "*) continue;; esac
 		if serves "$c"; then echo "` + otherServes + `$c"; exit 0; fi
+		if grep -qxF -e "$c" "$starts" 2>/dev/null; then swap="$swap $c"; continue; fi
 		doubt="$doubt$c of another run may run beside; "
 	done
+	if [ -n "$swap" ]; then
+		ours=; for c; do ! serves "$c" || ours=1; done
+		[ -n "$ours" ] || { say "$swap, started again by another cleanup, runs, so $* stay stopped: $look"; exit 0; }
+		for c in $swap; do
+			try docker stop "$c" >/dev/null 2>&1 || { say "$c, started again by another cleanup, could not be stopped, so $* stay stopped: $look; 'docker stop $c', then 'docker start $*'"; exit 0; }
+			away="$away $c"
+		done
+	fi
 	[ -z "$bare" ] || break
 	! mine || break
-	[ "$took" != server ] || giveBack
+	exec 9>&-
 	n=$((n+1))
 done
+{ printf '%s\n' "$@" > "$starts"; } 2>/dev/null
 
 start() { why=$(docker start "$1" 2>&1 >/dev/null); }
 down=
 [ -z "$guard" ] || logger -t boks "$app: the boks deploying ${guard##*/boks.guard.} is gone; starting $* again; 'boks unlock' before the next deploy"
-for c; do try start "$c" || down="$down $c ($why)"; done
+for c; do if try start "$c"; then back=1; else down="$down $c ($why)"; fi; done
+[ -n "$back" ] || for c in $away; do ! try start "$c" || { echo "$c" >> "$starts"; } 2>/dev/null; done
 [ -z "$down" ] || say "not started:$down; the app may be down: $look, then 'docker start $*'"
 [ -z "$doubt" ] || say "${doubt}so $* were started: $look, and see that one copy runs; 'docker stop' one too many, 'docker start $*' if none does; 'boks unlock' if no deploy is running"
 exit 0`
@@ -1288,8 +1306,7 @@ func envFile(app, name string, env []byte) string {
 }
 
 // lock takes the app's lock, a directory. A file in its place is the cleanup of a cut run starting the old
-// copy again (bringBackRule), which is waited for: it holds the lock for moments, half a minute at most,
-// and longer only beside another cleanup of the app (twin), when the run gives up and says so. One
+// copy again (bringBackRule), which is waited for: it holds the lock for moments, half a minute at most. One
 // gone by the time it is asked about is free, and is tried for again.
 //
 // mine tells this directory from one made after it at the same path, "" when the server does not say. A person's

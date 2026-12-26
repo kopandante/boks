@@ -130,3 +130,47 @@ func TestADeployWhoseLocksWereClearedLeavesTheNextOneAlone(t *testing.T) {
 		t.Errorf("%v: %s\n%s", err, s.boxes(), o.out.String())
 	}
 }
+
+// The same, cleared while the first deploy waited for the admission lock of a neighbour, which the unlock leaves in
+// place: that deploy gets the admission and has no lock of its app (the review of boks#256).
+func TestADeployUnlockedWhileItWaitsLeavesTheNextOneAlone(t *testing.T) {
+	for _, next := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no next one", true: "the next one waits too"}[next], func(t *testing.T) {
+			t.Parallel()
+			s := deployUntil(t, "", setting{})
+			s.hold("pull")
+			s.until("pulling", func() bool { return s.has("held-pull") })
+			neighbour := filepath.Join(s.dir, "tmp/boks.admit.lock")
+			if err := os.Symlink("shop.1.600", neighbour); err != nil {
+				t.Fatal(err)
+			}
+			s.let("pull")
+			s.until("waiting for the neighbour", func() bool { return s.has("tmp/boks-demo.lock") })
+			time.Sleep(time.Second)
+			if u := s.other(setting{args: []string{"unlock"}}); u.cmd.Wait() != nil {
+				t.Fatal(u.out.String())
+			}
+			var o *signalled
+			if next {
+				o = s.other(setting{args: []string{"deploy", "v3"}})
+				s.until("the next one waiting", func() bool { return s.has("tmp/boks-demo.lock") })
+			}
+			if err := os.Remove(neighbour); err != nil {
+				t.Fatal(err)
+			}
+			if s.cmd.Wait() == nil || !strings.Contains(s.out.String(), "nothing of the app was changed") {
+				t.Errorf("the first deploy went on:\n%s", s.out.String())
+			}
+			want := "demo-old-1"
+			if next {
+				want = "demo-v3-"
+				if err := o.cmd.Wait(); err != nil {
+					t.Errorf("the next one: %v\n%s", err, o.out.String())
+				}
+			}
+			if !strings.HasPrefix(s.boxes(), want) || strings.Contains(s.boxes(), ",") || s.has("two-copies") || s.has("tmp/boks-demo.lock") || s.has("tmp/boks.admit.lock") {
+				t.Errorf("%s, locks %s", s.boxes(), s.locks())
+			}
+		})
+	}
+}
