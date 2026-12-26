@@ -515,6 +515,11 @@ func TestAgeOfTheSet(t *testing.T) {
 		if !w.oldest().Equal(came.Add(time.Minute)) {
 			t.Error("a cancelled job still counts")
 		}
+		time.Sleep(48 * time.Hour)
+		w.note(heavy(1, 8, "b", false)) // run again: the same run and name
+		if !w.oldest().Equal(time.Now()) {
+			t.Error("a job run again is as old as its first time")
+		}
 		// After a restart the age is what GitHub knows of the job.
 		m := heavy(1, 9, "c", false)
 		m.JobAssignedMessages[0].QueueTime = came.Add(-time.Hour)

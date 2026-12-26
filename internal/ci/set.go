@@ -181,7 +181,7 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 				w.owed = map[string]owed{}
 			}
 			o, ok := w.owed[jobKey(j.JobMessageBase)]
-			if !ok {
+			if !ok || time.Since(o.heard) > owedFor {
 				o.since = time.Now()
 				// Known to GitHub for longer when this dispatcher has just started.
 				if !j.QueueTime.IsZero() && j.QueueTime.Before(o.since) {
