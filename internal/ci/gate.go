@@ -23,24 +23,28 @@ type ticket struct {
 	weight  int
 	first   bool
 	granted bool
-	since   time.Time     // when it entered the queue, then when it was granted
+	since   time.Time     // since when its job waits, then when it was granted
 	ready   chan struct{} // closed once granted
 	gone    chan struct{} // closed once it left the queue without a place
 }
 
-// enter puts a runner in the queue. One that is first goes before all that are not, behind its equals.
-func (g *gate) enter(weight int, first bool) *ticket {
+// enter puts a runner in the queue. One that is first goes before all that are not; among its equals it stands where its
+// job, waiting since then, would.
+func (g *gate) enter(weight int, first bool, since time.Time) *ticket {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	t := &ticket{weight: weight, first: first, since: time.Now(), ready: make(chan struct{}), gone: make(chan struct{})}
+	t := &ticket{weight: weight, first: first, since: since, ready: make(chan struct{}), gone: make(chan struct{})}
 	if g.slots > 0 {
 		t.weight = min(weight, g.slots) // a job heavier than the machine runs alone, it does not wait for ever
 	}
-	at := len(g.queue)
-	if first {
-		if i := slices.IndexFunc(g.queue, func(q *ticket) bool { return !q.first }); i >= 0 {
-			at = i
+	at := slices.IndexFunc(g.queue, func(q *ticket) bool {
+		if q.first != first {
+			return first
 		}
+		return q.since.After(since)
+	})
+	if at < 0 {
+		at = len(g.queue)
 	}
 	g.queue = slices.Insert(g.queue, at, t)
 	g.pump()
