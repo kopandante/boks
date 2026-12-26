@@ -214,7 +214,8 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	}
 	// One admission from here to the end of a stop-first run, and to the start of the new copy of an overlap: what
 	// the server is found to be, what is decided by it and what is done are one piece to every other run and guard.
-	adm, err := admit(ctx, r, log, cfg.App, o)
+	// The lock says the term of a stop-first run in either mode: which it is, only the look under it tells.
+	adm, err := admitFor(ctx, r, log, cfg.App, stopFirstHold(cfg, len(l.copies)), o)
 	if err != nil {
 		return fmt.Errorf("%w\nnothing of the app was changed", err)
 	}
@@ -234,11 +235,6 @@ func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config
 	now, err := adm.look(ctx, cfg, l, name)
 	if err != nil {
 		return err
-	}
-	if now.stopFirst {
-		if err := adm.declare(ctx, stopFirstHold(cfg, len(now.live))); err != nil {
-			return fmt.Errorf("%w\nnothing of the app was changed", err)
-		}
 	}
 	// Asked again now that no other deploy is admitting a container: the first answer may be minutes old.
 	fresh, err := checkNetworks(ctx, r, cfg, name)

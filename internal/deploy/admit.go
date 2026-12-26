@@ -104,7 +104,7 @@ func admit(ctx context.Context, r remote.Runner, log io.Writer, app string, o Op
 // admitFor takes the server's admission lock, waiting for others to finish with it, lockWait in all. The token
 // is this run's alone, so a run whose lock was cleared by hand and taken by another cannot later
 // remove the lock that is no longer its own. hold is how long the app's own settings let this run wait under
-// the lock; the token says it, `app.nanos.seconds`, since only the holder knows (a stop-first run once it has read what runs: declare), and a neighbour that gave up
+// the lock; the token says it, `app.nanos.seconds`, since only the holder knows, and a neighbour that gave up
 // earlier would advise to clear the lock of a live deploy (boks#53). A boks that does not know the third part
 // reads the app before the first dot, as every boks does.
 func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, hold time.Duration, o Options) (*admission, error) {
@@ -122,8 +122,9 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 	}
 	// The wait is for one holder: when another takes the lock over, it starts anew, or that one would be
 	// said to have held it all along. Over all of them there is lockWait, and less for an interrupted run (cleanupWaits).
-	start := time.Now()
-	deadline, limit, seen := start.Add(wait), wait, ""
+	since, seen := time.Now(), ""
+	last := since.Add(lockWait)
+	deadline := last
 	waiting, vanished, tookBack := "", 0, false
 	for {
 		_, err := r.Run(ctx, "ln", "-sn", token, admitLock)
@@ -142,8 +143,10 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 			return &admission{r: r, log: log, token: token, held: true}, nil
 		}
 		if held != "" && held != seen {
-			seen, limit = held, wait+heldFor(held)
-			deadline = time.Now().Add(limit)
+			seen, since = held, time.Now()
+			if deadline = since.Add(wait + heldFor(held)); deadline.After(last) {
+				deadline = last
+			}
 		}
 		owner := ownerApp(held)
 		// The caller holds this app's deploy lock, so a lock this app holds under another token is
@@ -168,37 +171,18 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 			vanished = 0
 		}
 		if owner != "" && owner != waiting {
-			switch {
-			case owner == proxyHolder:
-				fmt.Fprintln(log, "waiting for a `boks proxy` (boot, upgrade, migrate, unban), `boks cert` or `boks server` run to finish with the proxy on this server")
-			case strings.HasPrefix(owner, guardHolder+"."):
-				fmt.Fprintf(log, "waiting for %s to end\n", holderName(owner))
-			default:
-				fmt.Fprintf(log, "waiting for the deploy of %s to finish admitting its container on this server\n", owner)
-			}
+			fmt.Fprintf(log, "waiting for %s to finish with the admission lock of this server\n", holderName(owner))
 			waiting = owner
 		}
 		if until, bound := cleanupWaits(ctx); bound && owner != "" && time.Now().After(until) {
 			return nil, fmt.Errorf("%s holds the admission lock %s, and an interrupted run waits for it no longer: it has %s for its whole cleanup",
 				holderName(owner), admitLock, CleanupLimit)
 		}
-		if time.Now().After(deadline) {
-			if owner == "" {
-				return nil, fmt.Errorf("could not take the admission lock %s: %w", admitLock, err)
-			}
-			// Not having let go in this long does not prove the owner died, so the lock is not taken over.
-			if owner == proxyHolder {
-				return nil, fmt.Errorf("a `boks proxy` (boot, upgrade, migrate, unban), `boks cert` or `boks server` run has held the admission lock %s for over %s; "+
-					"if none is running, `boks unlock` clears it", admitLock, limit)
-			}
-			app := strings.TrimPrefix(owner, guardHolder+".")
-			return nil, fmt.Errorf("%s has held the admission lock %s for over %s; "+
-				"if no deploy of %s is running, `boks unlock` in that app clears it", holderName(owner), admitLock, limit, app)
-		}
-		// Whoever holds it now is within its own time, so there is nothing to clear.
-		if waited := time.Since(start); waited >= lockWait && owner != "" {
-			return nil, fmt.Errorf("the admission lock %s was not free for %s, the longest a run waits for it; %s holds it now and may be at work: "+
-				"run this again once it is done", admitLock, lockWait, holderName(owner))
+		// Not having let go in this long does not prove the owner died, so the lock is not taken over.
+		if owner != "" && time.Now().After(deadline) {
+			return nil, fmt.Errorf("%s has held the admission lock %s at least since %s, and may need it for %s by what the lock says: "+
+				"if it is not running, `boks unlock` clears the lock (for a deploy, in the app named); if it is, run this again once it is done",
+				holderName(owner), admitLock, since.UTC().Format("15:04:05 UTC"), heldFor(held))
 		}
 		select {
 		case <-ctx.Done():
@@ -211,7 +195,7 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 // holderName is the holder of the admission lock as a person knows it.
 func holderName(owner string) string {
 	if owner == proxyHolder {
-		return "a `boks proxy`, `boks cert` or `boks server` run"
+		return "a `boks proxy` (boot, upgrade, migrate, unban), `boks cert` or `boks server` run"
 	}
 	if app, ok := strings.CutPrefix(owner, guardHolder+"."); ok {
 		return "the return of an earlier copy of " + app
@@ -242,32 +226,6 @@ func heldFor(token string) time.Duration {
 	return time.Duration(n) * time.Second
 }
 
-// declare says in the lock how long this run may wait under it from now on, as admitFor does with hold: for a
-// run that knows it only from what it read under the lock. It replaces the lock in one rename, so that it is
-// never free in between, and fails if it is not this run's any more, cleared by hand: what was read under it is
-// then no ground to act on.
-func (a *admission) declare(ctx context.Context, hold time.Duration) error {
-	token := a.token + "." + strconv.FormatInt(int64((hold+time.Second-1)/time.Second), 10)
-	next := admitLock + "." + token
-	script := "case \"$(readlink " + admitLock + ")\" in " + remote.Quote(token) + ") ;; " + remote.Quote(a.token) + ") rm -f " + next +
-		" && ln -s " + token + " " + next + " && mv -f " + next + " " + admitLock + ";; *) echo lost;; esac"
-	out, err := a.r.Run(ctx, "sh", "-c", script)
-	if err != nil && ctx.Err() == nil {
-		// Only the answer may have been lost: run again, it finds its own work done.
-		out, err = a.r.Run(ctx, "sh", "-c", script)
-	}
-	if err != nil {
-		// Under either token it is this run's to remove; release does the other.
-		removeAdmitLock(context.WithoutCancel(ctx), a.r, a.log, token)
-		return fmt.Errorf("could not say in the admission lock %s how long it is held: %w", admitLock, err)
-	}
-	if strings.TrimSpace(out) == "lost" {
-		return fmt.Errorf("the admission lock %s was cleared while this run held it: run it again", admitLock)
-	}
-	a.token = token
-	return nil
-}
-
 // healthWait is the longest a deploy of cfg waits for its new copy: deploy_timeout for each port in turn
 // (awaitReady), or once for an app without any (waitHealthy).
 func healthWait(cfg *config.Config) time.Duration {
@@ -280,7 +238,8 @@ func healthWait(cfg *config.Config) time.Duration {
 
 // stopFirstHold is the longest a stop-first deploy of cfg over n running copies waits under the admission
 // lock: for each of them to stop, for the new copy, and, when that one fails, for it to stop too. A running
-// copy has the stop_timeout it was started with, not cfg's, so the longest one there may be is counted.
+// copy has the stop_timeout it was started with, not cfg's, so the longest one there may be is counted. n is
+// known before the lock is taken: a copy that has come to run since is a refusal (look).
 func stopFirstHold(cfg *config.Config, n int) time.Duration {
 	return time.Duration(n+1)*config.MaxStopTimeout + healthWait(cfg)
 }

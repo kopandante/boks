@@ -119,7 +119,7 @@ func TestOverlapMustFitBesideTheOldCopy(t *testing.T) {
 	if f.has("docker run") || f.has("docker stop") || f.has(reloadVia) || f.appended() {
 		t.Errorf("nothing may change before the check: %v / %v", f.calls, f.appends)
 	}
-	if !f.has(admitGive("demo")) {
+	if f.at(gives) < 0 {
 		t.Errorf("a refused deploy gives the admission back: %v", f.calls)
 	}
 }
@@ -757,7 +757,7 @@ func TestAdmissionRecognizesItsOwnLock(t *testing.T) {
 	if err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", o); err != nil {
 		t.Fatal(err)
 	}
-	if !f.has(admitGive("demo")) {
+	if f.at(gives) < 0 {
 		t.Errorf("the lock it owns is given back: %v", f.calls)
 	}
 }
@@ -1200,11 +1200,11 @@ func TestTheAdmissionLockSaysHowLongItMayBeHeld(t *testing.T) {
 		yaml string
 		want []string
 	}{
-		// Nothing is said until what runs is read. Then the copy that stops and the new one that may have to, 45s
+		// The copy that stops and the new one that may have to, 45s
 		// each, and 3m for each port.
-		"stop-first": {base + "replace: stop-first\n" + twoPorts, []string{admitToken("demo", nil), admitToken("demo", []string{"450"})}},
-		// The start of the copy waits for nothing; the switch asks its health once more.
-		"overlap": {base + twoPorts, []string{admitToken("demo", nil), admitToken("demo", []string{"360"})}},
+		"stop-first": {base + "replace: stop-first\n" + twoPorts, []string{admitToken("demo", []string{"450"})}},
+		// The first says the same, whichever mode it finds; the switch asks its health once more.
+		"overlap": {base + twoPorts, []string{admitToken("demo", []string{"450"}), admitToken("demo", []string{"360"})}},
 	} {
 		f := routedFake(t)
 		if name == "stop-first" {
@@ -1217,8 +1217,6 @@ func TestTheAdmissionLockSaysHowLongItMayBeHeld(t *testing.T) {
 		for _, call := range f.calls {
 			if token, ok := strings.CutPrefix(call, "ln -sn demo."); ok {
 				got = append(got, "demo."+strings.TrimSuffix(token, " "+admitLock))
-			} else if token, ok := strings.CutPrefix(call, "declare "); ok {
-				got = append(got, token)
 			}
 		}
 		if !slices.Equal(got, c.want) {
@@ -1245,7 +1243,7 @@ func TestANeighbourWaitsAsLongAsTheHolderSays(t *testing.T) {
 		start := time.Now()
 		err := Run(context.Background(), f, io.Discard, parse(t, onePort), "v2", o)
 		took := time.Since(start)
-		if want := "for over " + (c.least + o.AdmitWait).String(); err == nil || !strings.Contains(err.Error(), want) {
+		if want := "may need it for " + c.least.String(); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, want %q", c.token, err, want)
 		}
 		if took < c.least+o.AdmitWait {

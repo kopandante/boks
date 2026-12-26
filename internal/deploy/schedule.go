@@ -23,7 +23,8 @@ import (
 func runnerPath(app string) string { return path.Join(release.Dir(app), "boks-job") }
 
 // cronLock serializes edits of the crontab, which every app on the server shares: deploys of two apps
-// hold different app locks, and the server's admission lock is let go before the release is recorded.
+// hold different app locks, and an overlap no longer has the server's admission lock. A stop-first one still
+// has it, and all the server's deploys behind it, so the wait for this lock has a limit.
 const cronLock = ".boks/crontab.lock"
 
 // runner finds the copy that serves from release.ServingPath — the release and its container,
@@ -91,7 +92,7 @@ echo "$(ts) end exit=$rc"
 const cronTools = `fail() { echo "the crontab was not changed: $1" >&2; exit 1; }
 lock() {
 	mkdir -p .boks || fail "no directory .boks"
-	exec 9>> ` + cronLock + ` && flock 9 || fail "no lock on it"
+	exec 9>> ` + cronLock + ` && flock -w 60 9 || fail "no lock on it in 60 s"
 }
 lines() {
 	LC_ALL=C awk -v want="$1" -v b="# boks:$app begin" -v e="# boks:$app end" '

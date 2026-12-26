@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -139,6 +136,7 @@ func TestACopyStartedDuringTheWaitForTheLockIsNotJoined(t *testing.T) {
 					s.at, s.single, old.replace, old.running, old.addr = -1, true, "stop-first", false, 0
 					start := time.Now()
 					freed := make(chan struct{})
+					s.admit = "convex.1699999999000000000.120"
 					go func() {
 						defer close(freed)
 						// Neighbours in turn, each within its own time.
@@ -190,56 +188,6 @@ func TestTheServerIsNotReadWithoutTheLock(t *testing.T) {
 	}
 }
 
-// The lock was cleared by hand and may be another's: what was read under it is no ground to stop anything.
-func TestARunThatLostTheLockStopsNothing(t *testing.T) {
-	f := stopFirstFake(t)
-	f.out["declare"] = "lost"
-	err := Run(context.Background(), f, io.Discard, parse(t, onePort+"replace: stop-first\n"), "v2", fixed)
-	if err == nil || !strings.Contains(err.Error(), "nothing of the app was changed") || f.has("docker stop") || f.has("docker run") || f.appended() {
-		t.Errorf("%v: %v", err, f.calls)
-	}
-}
-
-// The declaration in a real shell: it replaces this run's lock and no other, and leaves nothing beside it.
-func TestTheTermIsWrittenIntoThisRunsLockAlone(t *testing.T) {
-	for _, c := range []struct {
-		holder, want string
-		ok           bool
-	}{
-		{"demo.1", "demo.1.90", true},
-		{"demo.1.90", "demo.1.90", true}, // done already, its answer lost
-		{"demo.2", "demo.2", false},
-		{"", "", false},
-	} {
-		dir := t.TempDir()
-		link := filepath.Join(dir, "boks.admit.lock")
-		if c.holder != "" {
-			if err := os.Symlink(c.holder, link); err != nil {
-				t.Fatal(err)
-			}
-		}
-		a := &admission{r: shellIn(dir), log: io.Discard, token: "demo.1", held: true}
-		err := a.declare(context.Background(), 90*time.Second)
-		got, _ := os.Readlink(link)
-		left, _ := os.ReadDir(dir)
-		if (err == nil) != c.ok || got != c.want || len(left) > 1 || c.ok && a.token != c.want {
-			t.Errorf("held by %q: %v, now %q, token %s, files %v", c.holder, err, got, a.token, left)
-		}
-	}
-}
-
-// shellIn runs what is asked of a server in a shell here, with /tmp/ in the directory it names.
-type shellIn string
-
-func (d shellIn) Run(_ context.Context, args ...string) (string, error) {
-	out, err := exec.Command(args[0], args[1], strings.ReplaceAll(args[2], "/tmp/", string(d)+"/")).Output()
-	return strings.TrimSpace(string(out)), err
-}
-
-func (d shellIn) Pipe(context.Context, []byte, ...string) (string, error) {
-	return "", errors.New("not used")
-}
-
 // The same with a neighbour that gets the lock whenever this run first lets it go: a run with routes that booted
 // the proxy under one admission and read what runs before the next would find the old copy started in between.
 func TestARunDoesNotLetTheLockGoBetweenTheLookAndTheStart(t *testing.T) {
@@ -267,4 +215,22 @@ func TestARunDoesNotLetTheLockGoBetweenTheLookAndTheStart(t *testing.T) {
 			t.Errorf("%v: running %v, wrong on the way: %q", err, up, sim.broken)
 		}
 	})
+}
+
+// A deploy with many ports was killed and left its lock: its term reaches past the longest a run waits, and the
+// refusal still says whose the lock is and how it is cleared, as after any other wait.
+func TestAnAbandonedLockOfALongTermIsNamedWithTheWayOut(t *testing.T) {
+	for _, term := range []string{"", ".690", ".1290"} {
+		t.Run("term"+term, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newSim(t, "demo", true)
+				s.at, s.admit = -1, "shop.1699999999000000000"+term
+				start := time.Now()
+				err := Run(context.Background(), s, io.Discard, parse(t, onePort), "v2", Options{Now: time.Now})
+				if err == nil || !strings.Contains(err.Error(), "deploy of shop") || !strings.Contains(err.Error(), "`boks unlock`") || time.Since(start) > 16*time.Minute {
+					t.Errorf("after %s: %v", time.Since(start), err)
+				}
+			})
+		})
+	}
 }

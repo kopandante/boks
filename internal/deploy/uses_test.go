@@ -124,7 +124,7 @@ func TestADependencyThatCannotBeReachedRefusesTheDeploy(t *testing.T) {
 func TestTheDependencyIsAskedAgainUnderTheAdmissionLock(t *testing.T) {
 	f := cacheFake(t)
 	f.onRun = func(cmd string) {
-		if cmd == admitTake("demo") {
+		if strings.HasPrefix(cmd, "ln -sn demo.") {
 			f.out[boxes] = depLine("cache-v1-1", "cache", "boks-cache", `["cache"]`, false, "")
 		}
 	}
