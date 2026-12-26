@@ -23,7 +23,10 @@ type box struct{ state, image, kind string }
 // only refuses by prefix while the container under the proxy's name is made from newImage. slow
 // makes the proxy's stop fail in its reply while docker is still at it: the container goes on
 // running, a start meanwhile does nothing, and the stop lands after it — or with the next stop. Every
-// other command answers by its longest prefix in out.
+// other command answers by its longest prefix in out. A prefix that ends in a space names a whole word.
+//
+// sent is whether the server's firewall sends the traffic to the stand-in; dark are the calls after which no
+// running proxy had it.
 type swap struct {
 	boxes    map[string]box
 	out      map[string]string
@@ -32,7 +35,38 @@ type swap struct {
 	lost     map[string]bool
 	slow     bool
 	stopping bool
+	sent     bool
+	dark     []string
 	calls    []string
+}
+
+// served is whether the proxy that has the traffic runs.
+func (s *swap) served() bool {
+	if s.sent {
+		return s.boxes[standInName].state == "running"
+	}
+	return s.boxes[Container].state == "running"
+}
+
+// script is what the firewall scripts do on the server; ok is false for any other call.
+func (s *swap) script(args []string) (ok bool, err error) {
+	if len(args) < 4 || args[0] != "sh" {
+		return false, nil
+	}
+	switch args[3] {
+	case firewallCall:
+	case standInCall:
+		if s.boxes[args[4]].state != "running" {
+			return true, errors.New("no address")
+		}
+		s.sent = true
+	case standDownCall:
+		s.sent = false
+		delete(s.boxes, args[4])
+	default:
+		return false, nil
+	}
+	return true, nil
 }
 
 const (
@@ -61,14 +95,22 @@ func (s *swap) Run(ctx context.Context, args ...string) (string, error) {
 		return attachsim.Run(func(a ...string) (string, error) { return s.Run(ctx, a...) }, args)
 	}
 	cmd := strings.Join(args, " ")
+	if len(args) > 3 && slices.Contains([]string{firewallCall, standInCall, standDownCall}, args[3]) {
+		cmd = strings.Join(args[3:], " ")
+	}
 	s.calls = append(s.calls, cmd)
+	defer func() {
+		if !s.served() {
+			s.dark = append(s.dark, cmd)
+		}
+	}()
 	for p, err := range s.fail {
-		if strings.HasPrefix(cmd, p) {
+		if strings.HasPrefix(cmd+" ", p) {
 			return "", err
 		}
 	}
 	for p, err := range s.only {
-		if strings.HasPrefix(cmd, p) && s.boxes[Container].image == newImage {
+		if strings.HasPrefix(cmd+" ", p) && s.boxes[Container].image == newImage {
 			return "", err
 		}
 	}
@@ -87,7 +129,7 @@ func (s *swap) Run(ctx context.Context, args ...string) (string, error) {
 	s.stopping = s.stopping && !stopping
 	out, err := s.act(cmd, args)
 	for p := range s.lost {
-		if strings.HasPrefix(cmd, p) {
+		if strings.HasPrefix(cmd+" ", p) {
 			return "", errors.New("connection lost")
 		}
 	}
@@ -95,7 +137,9 @@ func (s *swap) Run(ctx context.Context, args ...string) (string, error) {
 }
 
 func (s *swap) act(cmd string, args []string) (string, error) {
-	p := s.boxes[Container]
+	if ok, err := s.script(args); ok {
+		return "", err
+	}
 	switch {
 	case filterArg.MatchString(cmd):
 		m := filterArg.FindStringSubmatch(cmd)
@@ -124,10 +168,10 @@ func (s *swap) act(cmd string, args []string) (string, error) {
 		delete(s.boxes, args[2])
 		s.boxes[args[3]] = b
 	case strings.HasPrefix(cmd, "docker create --name "+Container):
-		if _, taken := s.boxes[Container]; taken {
+		if _, taken := s.boxes[args[3]]; taken {
 			return "", errors.New("name in use")
 		}
-		s.boxes[Container] = box{"created", args[len(args)-5], Kind}
+		s.boxes[args[3]] = box{"created", args[len(args)-5], Kind}
 	case strings.HasPrefix(cmd, "docker start "):
 		b, ok := s.boxes[args[2]]
 		if !ok {
@@ -140,10 +184,10 @@ func (s *swap) act(cmd string, args []string) (string, error) {
 			return "", errors.New("cannot remove container: container is " + st)
 		}
 		delete(s.boxes, args[len(args)-1])
-	case strings.HasPrefix(cmd, "docker container ls -a --filter name=^"+Container+"$"):
+	case strings.HasPrefix(cmd, "docker container ls -a --filter name=^"+Container):
 		return "boks", nil
-	case strings.HasPrefix(cmd, "docker exec "+Container+" "):
-		if p.state != "running" {
+	case strings.HasPrefix(cmd, "docker exec "+Container):
+		if s.boxes[args[2]].state != "running" {
 			return "", errors.New("not running")
 		}
 		if strings.Contains(cmd, "/proc/sys/") {
@@ -165,7 +209,7 @@ func (s *swap) Pipe(ctx context.Context, _ []byte, args ...string) (string, erro
 
 func (s *swap) at(prefix string) int {
 	for i, c := range s.calls {
-		if strings.HasPrefix(c, prefix) {
+		if strings.HasPrefix(c+" ", prefix) {
 			return i
 		}
 	}
@@ -192,8 +236,8 @@ func quick(t *testing.T) {
 	t.Cleanup(func() { answerWait, answerPoll = w, p })
 }
 
-// Everything that can refuse runs before begin, and begin before the stop; then the old proxy is set
-// aside, the new one made from the new image, put on the routes' networks before it starts, checked,
+// Everything that can refuse runs before begin, and begin before the stand-in, which has the traffic before
+// the stop and until the new proxy answers; then the old proxy is set aside, the new one made from the new image, put on the routes' networks before it starts, checked,
 // and only then is the old one removed.
 func TestUpgradeChecksFirstThenSwaps(t *testing.T) {
 	s := newSwap(oldImage)
@@ -201,9 +245,11 @@ func TestUpgradeChecksFirstThenSwaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	order := []string{"sh -c for d in /tmp/boks-*.lock", "docker pull " + newImage, "docker run --rm", "BEGIN " + oldImage,
-		"docker stop -t 3 boks-proxy", "docker rename boks-proxy boks-proxy.old", "docker create --name boks-proxy",
-		"docker network connect boks-web boks-proxy", "docker start boks-proxy", "docker exec boks-proxy wget",
-		"docker exec boks-proxy cat /proc/sys", "docker rm -v boks-proxy.old"}
+		firewallCall, "docker create --name boks-proxy.standin ", "docker network connect boks-web boks-proxy.standin ",
+		"docker start boks-proxy.standin ", "docker exec boks-proxy.standin wget", standInCall + " boks-proxy.standin 80,443 ",
+		"docker stop -t 3 boks-proxy ", "docker rename boks-proxy boks-proxy.old", "docker create --name boks-proxy ",
+		"docker network connect boks-web boks-proxy ", "docker start boks-proxy ", "docker exec boks-proxy wget",
+		"docker exec boks-proxy cat /proc/sys", "docker rm -v boks-proxy.old", standDownCall}
 	last := -1
 	for _, p := range order {
 		i := s.at(p)
@@ -218,6 +264,106 @@ func TestUpgradeChecksFirstThenSwaps(t *testing.T) {
 	if want := map[string]box{Container: {"running", newImage, Kind}}; !maps.Equal(s.boxes, want) {
 		t.Errorf("want the new proxy alone, running: %v", s.boxes)
 	}
+	if len(s.dark) > 0 || s.sent {
+		t.Errorf("want a proxy with the traffic after every call, and the new one with it at the end; none after %q", s.dark)
+	}
+	if c := s.calls[s.at("docker create --name boks-proxy.standin ")]; strings.Contains(c, " -p ") {
+		t.Errorf("the stand-in publishes ports the old proxy still holds: %s", c)
+	}
+}
+
+// The egress port the old proxy publishes goes to the stand-in with 80 and 443.
+func TestTheStandInTakesTheEgressPort(t *testing.T) {
+	s := drifted(oldImage)
+	s.boxes[Container] = box{"running", oldImage, Kind}
+	s.out["docker inspect -f {{range"] = "3128/tcp 443/tcp 80/tcp |"
+	if _, err := s.upgrade(t); err != nil || s.at(standInCall+" boks-proxy.standin 80,443,3128 ") < 0 {
+		t.Errorf("%v\n%s", err, strings.Join(s.calls, "\n"))
+	}
+}
+
+// A new proxy that cannot serve is found out beside the old one, which is neither stopped nor without the
+// traffic for a moment; nothing of the attempt is left.
+func TestUpgradeLeavesTheOldProxyAloneWhenTheStandInFails(t *testing.T) {
+	quick(t)
+	for name, setup := range map[string]func(*swap){
+		"no root for iptables":     func(s *swap) { s.fail[firewallCall] = errors.New("a password is required") },
+		"it is not created":        func(s *swap) { s.fail["docker create"] = errors.New("no space left") },
+		"a network fails":          func(s *swap) { s.fail["docker network connect"] = errors.New("network not found") },
+		"it does not start":        func(s *swap) { s.fail["docker start "+standInName] = errors.New("refused") },
+		"it does not answer":       func(s *swap) { s.fail["docker exec "+standInName+" wget"] = errors.New("connection refused") },
+		"it has no sysctl":         func(s *swap) { s.fail["docker exec "+standInName+" cat"] = errors.New("no such file") },
+		"the rules fail":           func(s *swap) { s.fail[standInCall] = errors.New("no chain") },
+		"the rules' reply is lost": func(s *swap) { s.lost[standInCall] = true },
+	} {
+		s := newSwap(oldImage)
+		setup(s)
+		_, err := s.upgrade(t)
+		if err == nil || !strings.Contains(err.Error(), "the proxy was not touched") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if s.at("docker stop") >= 0 || len(s.dark) > 0 || s.sent || !maps.Equal(s.boxes, map[string]box{Container: {"running", oldImage, Kind}}) {
+			t.Errorf("%s: want the old proxy alone and untouched: %v, dark after %q\n%s", name, s.boxes, s.dark, strings.Join(s.calls, "\n"))
+		}
+	}
+}
+
+// cutSwap is a swap server whose run dies: call number at and every later one do nothing.
+type cutSwap struct {
+	*swap
+	n, at int
+}
+
+func (s *cutSwap) Run(ctx context.Context, args ...string) (string, error) {
+	if s.n++; s.n >= s.at {
+		return "", errors.New("connection lost")
+	}
+	return s.swap.Run(ctx, args...)
+}
+
+// Cut at any call for good, an upgrade leaves a running proxy with the traffic, and the next boot — every
+// deploy begins with one — leaves the proxy under its own name with it, and no stand-in.
+func TestACutUpgradeLeavesAProxyServing(t *testing.T) {
+	quick(t)
+	stoodIn := 0
+	for at := 1; ; at++ {
+		s := &cutSwap{swap: newSwap(oldImage), at: at}
+		err := Upgrade(context.Background(), s, io.Discard, newImage, false, func(string) error { return nil })
+		if s.n < at {
+			break
+		}
+		if err == nil && s.at < s.n {
+			t.Errorf("cut at call %d: no error", at)
+		}
+		if s.sent {
+			stoodIn++
+		}
+		left := maps.Clone(s.boxes)
+		if err := Boot(context.Background(), s.swap, io.Discard, newImage, true); err != nil {
+			t.Errorf("cut at call %d, left %v: the next boot: %v", at, left, err)
+		}
+		if _, there := s.boxes[standInName]; there || s.sent || s.boxes[Container].state != "running" {
+			t.Errorf("cut at call %d, left %v: after the next boot %v", at, left, s.boxes)
+		}
+		if len(s.dark) > 0 {
+			t.Errorf("cut at call %d, left %v: no proxy had the traffic after %q", at, left, s.dark)
+		}
+	}
+	if stoodIn == 0 {
+		t.Error("never cut while the stand-in served")
+	}
+}
+
+// A boot does not take the traffic from the stand-in for a proxy that runs and does not answer.
+func TestBootKeepsTheStandInWhileTheProxyDoesNotAnswer(t *testing.T) {
+	quick(t)
+	s := newSwap(newImage)
+	s.boxes[standInName], s.sent = box{"running", newImage, Kind}, true
+	s.fail["docker exec "+Container+" wget"] = errors.New("connection refused")
+	if err := Boot(context.Background(), s, io.Discard, newImage, true); err == nil || !strings.Contains(err.Error(), "still serves in its place") ||
+		!s.sent || len(s.dark) > 0 {
+		t.Errorf("err %v, sent %v, %v", err, s.sent, s.boxes)
+	}
 }
 
 // Each refusal before the stop leaves the proxy untouched and opens nothing in the journal.
@@ -229,6 +375,7 @@ func TestUpgradeRefusesBeforeTheStop(t *testing.T) {
 		"refuses the proxy's config": func(s *swap) { s.fail["docker run --rm"] = errors.New("loading config: unknown module") },
 		"was not touched":            func(s *swap) { s.fail["docker pull"] = errors.New("manifest unknown") },
 		"left from an upgrade":       func(s *swap) { s.boxes[asideName] = box{"exited", oldImage, Kind} },
+		"`boks proxy boot` ends it":  func(s *swap) { s.boxes[standInName] = box{"running", oldImage, Kind} },
 		"no proxy":                   func(s *swap) { delete(s.boxes, Container) },
 		"not the Caddy":              func(s *swap) { s.boxes[Container] = box{"running", "basecamp/kamal-proxy", ""} },
 		"but is exited":              func(s *swap) { s.boxes[Container] = box{"exited", newImage, Kind} },
@@ -281,14 +428,15 @@ func TestUpgradeIgnoresALookalikeOfTheSetAsideName(t *testing.T) {
 }
 
 // Whatever step of the swap fails — or fails only in its reply, docker having acted — the old proxy
-// ends up running under its name, the new one gone, and the error says the old one serves.
+// ends up running under its name, the new one gone, and the error says the old one serves. The stand-in has
+// the traffic meanwhile.
 func TestUpgradePutsTheOldProxyBack(t *testing.T) {
 	quick(t)
 	cases := map[string]func(*swap){
 		"the new one does not answer": func(s *swap) { s.only["docker exec boks-proxy wget"] = errors.New("connection refused") },
 		"the new one does not start":  func(s *swap) { s.only["docker start boks-proxy"] = errors.New("port is allocated") },
-		"create fails":                func(s *swap) { s.fail["docker create"] = errors.New("no space left") },
-		"a network does not connect":  func(s *swap) { s.fail["docker network connect"] = errors.New("network not found") },
+		"create fails":                func(s *swap) { s.fail["docker create --name boks-proxy "] = errors.New("no space left") },
+		"a network does not connect":  func(s *swap) { s.fail["docker network connect boks-web boks-proxy "] = errors.New("network not found") },
 		"the stop fails":              func(s *swap) { s.fail["docker stop"] = errors.New("timeout") },
 		"the stop's reply is lost":    func(s *swap) { s.lost["docker stop"] = true },
 		"the stop is still under way": func(s *swap) { s.slow = true },
@@ -305,11 +453,14 @@ func TestUpgradePutsTheOldProxyBack(t *testing.T) {
 		if want := map[string]box{Container: {"running", oldImage, Kind}}; !maps.Equal(s.boxes, want) {
 			t.Errorf("%s: want the old proxy alone, running: %v\n%s", name, s.boxes, strings.Join(s.calls, "\n"))
 		}
+		if len(s.dark) > 0 {
+			t.Errorf("%s: no proxy had the traffic after %q", name, s.dark)
+		}
 	}
 }
 
 // When the old proxy cannot be put back either — or is put back and does not answer — the error says
-// so, and does not claim it serves.
+// so, and does not claim it serves; the stand-in goes on serving.
 func TestUpgradeSaysWhenThePutBackFails(t *testing.T) {
 	quick(t)
 	cases := map[string]func(*swap){
@@ -326,6 +477,9 @@ func TestUpgradeSaysWhenThePutBackFails(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "putting the old proxy back failed too") || strings.Contains(err.Error(), "serves again") ||
 			!strings.Contains(err.Error(), "the new proxy failed") {
 			t.Errorf("%s: want the failed put-back named, got %v", name, err)
+		}
+		if len(s.dark) > 0 || !s.sent || !strings.Contains(err.Error(), standInName+" serves in its place") {
+			t.Errorf("%s: want the stand-in left serving, and named: %v, dark after %q", name, err, s.dark)
 		}
 	}
 }
@@ -417,8 +571,7 @@ func TestUpgradeRefusesAnOlderImage(t *testing.T) {
 	}
 }
 
-// An upgrade gives the old proxy 3 seconds to stop, not docker's 10: Caddy has closed its listeners by
-// then, so the wait refuses every new request. The stop that puts the old proxy back, and the swap of
+// An upgrade gives the old proxy 3 seconds to stop, not docker's 10: the wait is for its last requests. The stop that puts the old proxy back, and the swap of
 // Reshape, keep docker's own.
 func TestUpgradeStopsTheOldProxyIn3Seconds(t *testing.T) {
 	s := newSwap(oldImage)
@@ -460,7 +613,7 @@ func (s *signalledSwap) Run(ctx context.Context, args ...string) (string, error)
 }
 
 // Interrupted at any call, an upgrade leaves one proxy running and none aside; once the old one is
-// stopped it goes on to the new one rather than turn back, which would take every site down twice.
+// stopped it goes on to the new one rather than turn back.
 func TestAnInterruptedUpgradeLeavesOneProxyRunning(t *testing.T) {
 	before, after := 0, 0
 	for at := 1; ; at++ {

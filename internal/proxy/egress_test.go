@@ -152,7 +152,7 @@ func TestReshapePublishesTheEgressPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	mods, valid, stop, create := s.at("docker exec "+Container+" caddy list-modules"), s.at("docker exec "+Container+" caddy validate"),
-		s.at("docker stop "+Container), s.at("docker create --name "+Container)
+		s.at("docker stop "+Container+" "), s.at("docker create --name "+Container+" ")
 	if mods < 0 || valid < mods || stop < valid || create < stop {
 		t.Errorf("order: modules %d validate %d stop %d create %d\n%v", mods, valid, stop, create, s.calls)
 	}
@@ -229,7 +229,7 @@ func TestBootCreatesTheProxyInTheAppliedShape(t *testing.T) {
 		if err := Boot(context.Background(), s, io.Discard, oldImage, true); err != nil {
 			t.Fatalf("%q: %v", state, err)
 		}
-		create := s.at("docker create --name " + Container)
+		create := s.at("docker create --name " + Container + " ")
 		if create < 0 || !strings.Contains(s.calls[create], "-p 3128:3128") {
 			t.Errorf("%q: want the proxy created with the egress port: %v", state, s.calls)
 		}
@@ -272,7 +272,7 @@ func TestReshapeDropsTheEgress(t *testing.T) {
 	if err := Reshape(context.Background(), s, io.Discard, Policy{Revision: 2}); err != nil {
 		t.Fatal(err)
 	}
-	create := s.at("docker create --name " + Container)
+	create := s.at("docker create --name " + Container + " ")
 	if create < 0 || strings.Contains(s.calls[create], "3128") || strings.Contains(s.calls[create], "--mount") {
 		t.Errorf("want the proxy made again without egress: %v", s.calls)
 	}
@@ -291,7 +291,7 @@ func TestUpgradeMakesTheProxyInTheAppliedShape(t *testing.T) {
 	if _, err := s.upgrade(t); err != nil {
 		t.Fatal(err)
 	}
-	create := s.at("docker create --name " + Container)
+	create := s.at("docker create --name " + Container + " ")
 	if create < 0 || !strings.Contains(s.calls[create], "-p 3128:3128") || !strings.Contains(s.calls[create], " "+newImage+" caddy run") {
 		t.Errorf("want the proxy made again with the egress port: %v", s.calls)
 	}

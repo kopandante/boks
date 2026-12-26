@@ -60,7 +60,7 @@ func TestReattachIsTwoCalls(t *testing.T) {
 	for _, n := range []int{0, 1, 5, 20} {
 		a := &answering{}
 		var log strings.Builder
-		if err := reattach(context.Background(), a, &log, manyRoutes(n)); err != nil {
+		if err := reattach(context.Background(), a, &log, Container, manyRoutes(n)); err != nil {
 			t.Fatal(err)
 		}
 		if want := min(n, 1) + 1; len(a.calls) != want {
@@ -90,7 +90,7 @@ func TestReattachIsTwoCalls(t *testing.T) {
 func TestReattachHostsWithoutControlCharacters(t *testing.T) {
 	a := &answering{}
 	fs := []Fragment{{App: "app0", Routes: []Route{{Host: "api.example.com{x\x00}\n", Dial: "app0-v1-1:80"}}}}
-	if err := reattach(context.Background(), a, io.Discard, fs); err != nil {
+	if err := reattach(context.Background(), a, io.Discard, Container, fs); err != nil {
 		t.Fatal(err)
 	}
 	for _, call := range a.calls {
@@ -107,7 +107,7 @@ func TestReattachHostsWithoutControlCharacters(t *testing.T) {
 func TestReattachRefusesAShortRead(t *testing.T) {
 	f := &fake{state: running, out: map[string]string{}}
 	short := &shortRead{f}
-	if err := reattach(context.Background(), short, io.Discard, manyRoutes(3)); err == nil || !strings.Contains(err.Error(), "2 of 3 came back") {
+	if err := reattach(context.Background(), short, io.Discard, Container, manyRoutes(3)); err == nil || !strings.Contains(err.Error(), "2 of 3 came back") {
 		t.Errorf("want the short read refused, got %v", err)
 	}
 }
@@ -123,7 +123,7 @@ func (s *shortRead) Run(ctx context.Context, args ...string) (string, error) {
 func TestReattachJoinsASharedNetworkOnce(t *testing.T) {
 	f := &fake{state: running, out: map[string]string{networksOf: "boks", inspectOf + "'b-v1-1'": "|boks-test", inspectOf + "'c-v1-1'": "|boks-test"}}
 	fs := []Fragment{{App: "b", Routes: []Route{{Host: "b.example.com", Dial: "b-v1-1:80"}}}, {App: "c", Routes: []Route{{Host: "c.example.com", Dial: "c-v1-1:80"}}}}
-	if err := reattach(context.Background(), f, io.Discard, fs); err != nil || !slices.Equal(joins(f.calls), []string{"docker network connect boks-test boks-proxy"}) {
+	if err := reattach(context.Background(), f, io.Discard, Container, fs); err != nil || !slices.Equal(joins(f.calls), []string{"docker network connect boks-test boks-proxy"}) {
 		t.Errorf("want boks-test joined once: %v %v", err, f.calls)
 	}
 }
@@ -136,7 +136,7 @@ func TestReattachSaysWhatTheScriptsDid(t *testing.T) {
 	g.out[networksOf] = "boks"
 	fs := []Fragment{{App: "a", Routes: []Route{{Host: "a.example.com", Dial: "a-v1-1:3000"}}}, {App: "b", Routes: []Route{{Host: "b.example.com", Dial: "b-v1-1:80"}}}}
 	var log strings.Builder
-	if err := reattach(context.Background(), g, &log, fs); err != nil {
+	if err := reattach(context.Background(), g, &log, Container, fs); err != nil {
 		t.Fatal(err)
 	}
 	if want := "warning: the route of a.example.com dials a-v1-1, which is gone; deploying a again repairs it\n" +
@@ -353,7 +353,7 @@ func TestReattachOnDocker(t *testing.T) {
 	h := &onHost{}
 	var log strings.Builder
 	start := time.Now()
-	if err := reattach(context.Background(), h, &log, fs); err != nil {
+	if err := reattach(context.Background(), h, &log, Container, fs); err != nil {
 		t.Fatal(err)
 	}
 	took := time.Since(start)
@@ -370,7 +370,7 @@ func TestReattachOnDocker(t *testing.T) {
 
 	fs = server(2, false)
 	h = &onHost{afterRead: retire}
-	if err := reattach(context.Background(), h, io.Discard, fs); err != nil {
+	if err := reattach(context.Background(), h, io.Discard, Container, fs); err != nil {
 		t.Fatalf("a created proxy: want its join through, got %v", err)
 	}
 	out, err := exec.Command("docker", "start", Container).CombinedOutput()
@@ -381,7 +381,7 @@ func TestReattachOnDocker(t *testing.T) {
 
 	fs = server(3, true)
 	h = &onHost{afterRead: retire}
-	err = reattach(context.Background(), h, io.Discard, fs)
+	err = reattach(context.Background(), h, io.Discard, Container, fs)
 	if err == nil || !strings.Contains(err.Error(), "joined\tboks-it9\nthe route of it10.example.com cannot reach it10-v1-1: joining network boks-it10:") {
 		t.Fatalf("a running proxy: want the join refused naming boks-it10, got %v; the calls said:\n%s", err, strings.Join(h.said, "\n---\n"))
 	}

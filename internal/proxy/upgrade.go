@@ -22,8 +22,8 @@ func Image(ctx context.Context, r remote.Runner) (string, error) {
 }
 
 // Upgrade replaces the running proxy with one created from image — what `boks proxy upgrade` does,
-// since a boot leaves a running proxy alone. It is a short outage on 80 and 443, open WebSockets
-// included: stop, swap, start. Everything that can refuse does so before the stop: a swap an earlier
+// since a boot leaves a running proxy alone. Open WebSockets are cut, and connect again to the stand-in
+// and then to the new proxy (swapProxy); new requests are served throughout. Everything that can refuse does so before the stop: a swap an earlier
 // run left cut, a deploy of some app in progress (its reload would meet no proxy), an image that does
 // not pull, a config the new Caddy refuses, an image older than the one running (unless force). Then
 // begin is called with the image the proxy runs, and an error from it stops the upgrade with nothing
@@ -32,7 +32,7 @@ func Image(ctx context.Context, r remote.Runner) (string, error) {
 func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, force bool, begin func(from string) error) error {
 	// First: a cut swap leaves the old proxy aside and, under the proxy's name, nothing, or a new one
 	// that may never have started — whose image is the one asked for.
-	if err := checkAside(ctx, r); err != nil {
+	if err := checkCut(ctx, r); err != nil {
 		return err
 	}
 	state, kind, err := State(ctx, r)
@@ -101,8 +101,8 @@ func Upgrade(ctx context.Context, r remote.Runner, log io.Writer, image string, 
 	if err := begin(current); err != nil {
 		return fmt.Errorf("%w; the proxy was not touched", err)
 	}
-	fmt.Fprintf(log, "proxy: replacing %s with %s — 80 and 443 are down until it answers\n", current, image)
-	if err := swapProxy(ctx, r, log, current, image, abs, fs, want, upgradeStopWait); err != nil {
+	fmt.Fprintf(log, "proxy: replacing %s with %s\n", current, image)
+	if err := swapProxy(ctx, r, log, current, image, abs, fs, have, want, upgradeStopWait); err != nil {
 		return err
 	}
 	fmt.Fprintf(log, "proxy: runs %s\n", image)
@@ -120,6 +120,18 @@ func checkAside(ctx context.Context, r remote.Runner) error {
 		asideName, Container, asideName, Container, asideName, Container, Container)
 }
 
+// checkCut refuses to begin a swap while an earlier one is left cut, at any of its steps.
+func checkCut(ctx context.Context, r remote.Runner) error {
+	if err := checkAside(ctx, r); err != nil {
+		return err
+	}
+	left, err := exists(ctx, r, standInName)
+	if err != nil || !left {
+		return err
+	}
+	return fmt.Errorf("%s is left from an upgrade that was cut short and may be serving; `boks proxy boot` ends it", standInName)
+}
+
 // checkIdle refuses while a deploy is in progress: a deploy holds its app's lock from the pull of its image to its
 // end, and the admission lock only in part — its reload, between two admissions, would find no proxy.
 func checkIdle(ctx context.Context, r remote.Runner) error {
@@ -135,21 +147,50 @@ func checkIdle(ctx context.Context, r remote.Runner) error {
 
 // upgradeStopWait is how long, in seconds, an upgrade gives the old proxy to stop before docker kills it.
 // Caddy closes its listeners at once and then waits for the requests in flight with no limit of its own
-// (no grace_period in the config), so each second of the wait refuses every new request for the sake of a
-// few unfinished ones. 3 lets an ordinary request finish; a websocket is cut either way. Docker's own
-// default is 10, what the hb-sites upgrade of 22.11 waited.
+// (no grace_period in the config). New requests go to the stand-in by then, so the wait is for the few
+// unfinished ones: 3 lets an ordinary request finish; a websocket is cut either way. Docker's own default
+// is 10, what the hb-sites upgrade of 22.11 waited.
 const upgradeStopWait = "3"
 
-// swapProxy replaces the proxy running current with one created from image in shape s: stop, set aside,
-// create and start the new one; any failure after the stop puts the old one back. stopWait, when set, is
-// docker stop's -t for the old one; empty leaves docker's own.
-func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, s Shape, stopWait string) error {
-	if ctx.Err() != nil {
-		return context.Cause(ctx)
+// swapProxy replaces the proxy running current, of shape have, with one created from image in shape s. A
+// stand-in made from the same image takes the traffic first, so the old proxy's stop and the new one's
+// start, which last longer the more networks the proxy is on, refuse no one (standIn). Any failure before
+// the old proxy stops leaves it serving; any after puts it back, the stand-in serving meanwhile, and one
+// that cannot be put back either leaves the stand-in at it. stopWait, when set, is docker stop's -t for the
+// old one; empty leaves docker's own.
+func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, have, s Shape, stopWait string) error {
+	// Asked first: without the rules there is no stand-in, and without root none could be taken down.
+	if _, err := r.Run(ctx, "sh", "-c", firewallScript, firewallCall); err != nil {
+		return fmt.Errorf("the server's iptables, which hand the traffic over, cannot be used (root or `sudo -n` is needed, and docker's "+
+			"own rules in iptables); the proxy was not touched: %w", err)
 	}
-	// Once begun, an interrupt does not turn it back: that would be a second outage of every site on the
-	// server, and the new proxy is seconds away.
+	err := standIn(ctx, r, image, abs, fs, have, s)
+	if err == nil && ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+	// From here an interrupt does not turn it back: the new proxy is seconds away, and turning back takes
+	// the same steps.
 	ctx = context.WithoutCancel(ctx)
+	if err != nil {
+		if down := standDown(ctx, r); down != nil {
+			return fmt.Errorf("%w; %w", err, down)
+		}
+		return fmt.Errorf("%w; the proxy was not touched", err)
+	}
+	fmt.Fprintf(log, "proxy: %s serves while %s is replaced\n", standInName, Container)
+	err = replace(ctx, r, log, current, image, abs, fs, s, stopWait)
+	if errors.Is(err, errNotBack) {
+		return fmt.Errorf("%w; %s serves in its place until `boks proxy boot` brings %s up", err, standInName, Container)
+	}
+	if down := standDown(ctx, r); down != nil {
+		return errors.Join(err, down)
+	}
+	return err
+}
+
+// replace is the swap itself: stop, set aside, create and start the new one, and on any failure put the
+// old one back.
+func replace(ctx context.Context, r remote.Runner, log io.Writer, current, image, abs string, fs []Fragment, s Shape, stopWait string) error {
 	stop := []string{"docker", "stop", Container}
 	if stopWait != "" {
 		stop = []string{"docker", "stop", "-t", stopWait, Container}
@@ -160,7 +201,7 @@ func swapProxy(ctx context.Context, r remote.Runner, log io.Writer, current, ima
 	if _, err := r.Run(ctx, "docker", "rename", Container, asideName); err != nil {
 		return putBack(ctx, r, current, fmt.Errorf("setting the proxy aside: %w", err))
 	}
-	if err := startNew(ctx, r, log, image, abs, fs, s); err != nil {
+	if err := startNew(ctx, r, log, Container, CreateArgs(image, abs, s), fs); err != nil {
 		return putBack(ctx, r, current, fmt.Errorf("the new proxy failed: %w", err))
 	}
 	dropAside(ctx, r, log)
@@ -174,23 +215,26 @@ func dropAside(ctx context.Context, r remote.Runner, log io.Writer) {
 	}
 }
 
-// startNew creates the proxy from image in shape s, on the networks its routes dial, and waits for it
-// to answer with the sysctl a lossless reload needs.
-func startNew(ctx context.Context, r remote.Runner, log io.Writer, image, abs string, fs []Fragment, s Shape) error {
-	if _, err := r.Run(ctx, CreateArgs(image, abs, s)...); err != nil {
+// startNew creates the container name with create, on the networks the proxy's routes dial, and waits for
+// it to answer with the sysctl a lossless reload needs.
+func startNew(ctx context.Context, r remote.Runner, log io.Writer, name string, create []string, fs []Fragment) error {
+	if _, err := r.Run(ctx, create...); err != nil {
 		return err
 	}
-	if err := reattach(ctx, r, log, fs); err != nil {
+	if err := reattach(ctx, r, log, name, fs); err != nil {
 		return err
 	}
-	if _, err := r.Run(ctx, "docker", "start", Container); err != nil {
+	if _, err := r.Run(ctx, "docker", "start", name); err != nil {
 		return err
 	}
-	if err := awaitAnswer(ctx, r); err != nil {
+	if err := awaitAnswer(ctx, r, name); err != nil {
 		return err
 	}
-	return checkMigrateReq(ctx, r)
+	return checkMigrateReq(ctx, r, name)
 }
+
+// errNotBack is a swap that failed and could not put the old proxy back.
+var errNotBack = errors.New("putting the old proxy back failed too")
 
 // putBack returns the old proxy to service after cause stopped the swap, from what the server holds
 // rather than from the step that failed: an error over SSH does not prove docker did not act, so a
@@ -225,14 +269,14 @@ func putBack(ctx context.Context, r remote.Runner, current string, cause error) 
 		if _, err := r.Run(ctx, "docker", "start", Container); err != nil {
 			return errors.Join(stopErr, err)
 		}
-		if err := awaitAnswer(ctx, r); err != nil {
+		if err := awaitAnswer(ctx, r, Container); err != nil {
 			return errors.Join(stopErr, err)
 		}
 		return nil
 	}
 	if err := restore(); err != nil {
-		return fmt.Errorf("%w; putting the old proxy back failed too: %v — see `docker ps -a --filter name=%s`, "+
-			"then `docker rm -f %s; docker rename %s %s; docker start %s` if %s is there", cause, err, Container,
+		return fmt.Errorf("%w; %w: %v — see `docker ps -a --filter name=%s`, "+
+			"then `docker rm -f %s; docker rename %s %s; docker start %s` if %s is there", cause, errNotBack, err, Container,
 			Container, asideName, Container, Container, asideName)
 	}
 	return fmt.Errorf("%w; %s serves again", cause, current)

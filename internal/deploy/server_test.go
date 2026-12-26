@@ -291,7 +291,7 @@ func TestUpgradeProxyJournalsTheSwapAlone(t *testing.T) {
 	}
 
 	f = upgradeFake()
-	f.fail["docker create --name boks-proxy"] = errors.New("no space left")
+	f.fail["docker create --name boks-proxy "] = errors.New("no space left")
 	if err := UpgradeProxy(context.Background(), f, io.Discard, "caddy:new", fixed); err == nil || !strings.Contains(f.appends[serverLog], `"result":"failed"`) {
 		t.Errorf("a failed swap: want it journaled failed, got %v %s", err, f.appends[serverLog])
 	}
@@ -335,7 +335,7 @@ func TestApplyServerMakesTheProxyForEgressFirst(t *testing.T) {
 	if err := ApplyServer(context.Background(), f, &log, next, fixed); err != nil {
 		t.Fatal(err)
 	}
-	create, policy := f.callAt("docker create --name boks-proxy"), f.writeAt(policyFile, `"egress"`)
+	create, policy := f.callAt("docker create --name boks-proxy "), f.writeAt(policyFile, `"egress"`)
 	if create < 0 || policy < 0 || policy < create || !strings.Contains(f.calls[create], "-p 3128:3128") {
 		t.Errorf("want the proxy made with the port (call %d) before the policy (%d): %v", create, policy, f.calls)
 	}

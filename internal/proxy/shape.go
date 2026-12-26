@@ -28,19 +28,23 @@ func ShapeOf(p Policy) Shape {
 	return Shape{EgressPort: p.Egress.Port, HostsFile: p.Egress.HostsFile}
 }
 
-// args are the docker create options of s. The hosts file is mounted with --mount, which refuses a
+// publish are the docker create options of the egress port of s.
+func (s Shape) publish() []string {
+	if s.EgressPort == 0 {
+		return nil
+	}
+	p := strconv.Itoa(s.EgressPort)
+	return []string{"-p", p + ":" + p}
+}
+
+// hostsArgs are the docker create options of a Shape's hosts file. The file is mounted with --mount, which refuses a
 // source that is not there, where -v would make a directory of it and Caddy would resolve through
 // nothing. The mount holds the file's inode: whoever keeps it writes it in place, not by replacing it.
-func (s Shape) args() []string {
-	var a []string
-	if s.EgressPort != 0 {
-		p := strconv.Itoa(s.EgressPort)
-		a = append(a, "-p", p+":"+p)
+func hostsArgs(file string) []string {
+	if file == "" {
+		return nil
 	}
-	if s.HostsFile != "" {
-		a = append(a, "--mount", "type=bind,source="+s.HostsFile+",target=/etc/hosts,readonly")
-	}
-	return a
+	return []string{"--mount", "type=bind,source=" + file + ",target=/etc/hosts,readonly"}
 }
 
 // shapeQuery reads the published ports and the hosts file of the proxy container.
@@ -87,7 +91,7 @@ func Reshape(ctx context.Context, r remote.Runner, log io.Writer, next Policy) e
 	if err != nil || have == want {
 		return err
 	}
-	if err := checkAside(ctx, r); err != nil {
+	if err := checkCut(ctx, r); err != nil {
 		return err
 	}
 	image, err := Image(ctx, r)
@@ -114,8 +118,8 @@ func Reshape(ctx context.Context, r remote.Runner, log io.Writer, next Policy) e
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(log, "proxy: creating %s again for the egress port and hosts file — 80 and 443 are down until it answers\n", Container)
-	return swapProxy(ctx, r, log, image, image, abs, fs, want, "")
+	fmt.Fprintf(log, "proxy: creating %s again for the egress port and hosts file\n", Container)
+	return swapProxy(ctx, r, log, image, image, abs, fs, have, want, "")
 }
 
 // CheckEgress refuses, before anything changes, an egress this server cannot run: a hosts file that is

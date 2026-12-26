@@ -610,7 +610,7 @@ func TestAnInterruptedApplyKeepsPortAndPolicyTogether(t *testing.T) {
 		if s.n < at {
 			break
 		}
-		published, applied := f.has("docker create --name boks-proxy"), strings.Contains(f.files[policyFile], `"egress"`)
+		published, applied := f.has("docker create --name boks-proxy "), strings.Contains(f.files[policyFile], `"egress"`)
 		if published != applied {
 			t.Errorf("interrupted at call %d: the port published %v, its policy applied %v", at, published, applied)
 		}

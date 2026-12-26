@@ -61,7 +61,27 @@ func NotCaddy() error {
 // every app on the server shares, so the caller holds the server's admission lock. image is what a
 // server without a proxy gets; one that has a proxy keeps the image it has unless the config named
 // another itself (named) and that is no older (imageFor).
+//
+// It also ends a swap that was cut while the stand-in served (swapProxy): every deploy boots first, and
+// one that reloaded the proxy alone would leave the visitors with the stand-in's older routes.
 func Boot(ctx context.Context, r remote.Runner, log io.Writer, image string, named bool) error {
+	if err := bootProxy(ctx, r, log, image, named); err != nil {
+		return err
+	}
+	left, err := exists(ctx, r, standInName)
+	if err != nil || !left {
+		return err
+	}
+	// The boot leaves a running proxy without asking it for an answer, and here the traffic is not its yet.
+	if err := awaitAnswer(ctx, r, Container); err != nil {
+		return fmt.Errorf("%w; %s, left by a swap that was cut short, still serves in its place", err, standInName)
+	}
+	fmt.Fprintf(log, "proxy: %s is left from a swap that was cut short; %s takes the traffic back\n", standInName, Container)
+	return standDown(ctx, r)
+}
+
+// bootProxy is Boot of the proxy itself, whatever stands in for it.
+func bootProxy(ctx context.Context, r remote.Runner, log io.Writer, image string, named bool) error {
 	if err := ensureNetwork(ctx, r, log); err != nil {
 		return err
 	}
@@ -77,7 +97,7 @@ func Boot(ctx context.Context, r remote.Runner, log io.Writer, image string, nam
 		return err
 	}
 	if state == "running" {
-		if err := checkMigrateReq(ctx, r); err != nil {
+		if err := checkMigrateReq(ctx, r, Container); err != nil {
 			return err
 		}
 		// A running proxy is left alone, whatever image the config names: replacing it is an outage,
@@ -88,10 +108,10 @@ func Boot(ctx context.Context, r remote.Runner, log io.Writer, image string, nam
 			if Older(image, current) {
 				fmt.Fprintf(log, "warning: the proxy runs %s, and the config names the older %s; `boks proxy upgrade` refuses to take it back without --force\n", current, image)
 			} else {
-				fmt.Fprintf(log, "warning: the proxy runs %s, and the config names %s; `boks proxy upgrade` replaces it once proxy_image names it (80 and 443 are down meanwhile)\n", current, image)
+				fmt.Fprintf(log, "warning: the proxy runs %s, and the config names %s; `boks proxy upgrade` replaces it once proxy_image names it\n", current, image)
 			}
 		}
-		if err := reattach(ctx, r, log, fs); err != nil {
+		if err := reattach(ctx, r, log, Container, fs); err != nil {
 			return err
 		}
 		// A run cut after writing its fragment left the applied config behind the fragments: the proxy
@@ -148,17 +168,17 @@ func Boot(ctx context.Context, r remote.Runner, log io.Writer, image string, nam
 		}
 	}
 	// On its networks before it starts, so its first requests reach the copies its routes dial.
-	if err := reattach(ctx, r, log, fs); err != nil {
+	if err := reattach(ctx, r, log, Container, fs); err != nil {
 		return err
 	}
 	if _, err := r.Run(ctx, "docker", "start", Container); err != nil {
 		// A kernel older than 5.14 has no such sysctl, and docker refuses to start the container.
 		return fmt.Errorf("starting the proxy (it needs %s, Linux 5.14 or newer): %w", migrateReq, err)
 	}
-	if err := awaitAnswer(ctx, r); err != nil {
+	if err := awaitAnswer(ctx, r, Container); err != nil {
 		return err
 	}
-	if err := checkMigrateReq(ctx, r); err != nil {
+	if err := checkMigrateReq(ctx, r, Container); err != nil {
 		return err
 	}
 	if aside {
@@ -228,14 +248,14 @@ func leaveAsFound(ctx context.Context, r remote.Runner, state string, cause erro
 
 // checkMigrateReq refuses a proxy whose network namespace does not have the sysctl: every deploy
 // reloads it, and without the sysctl each reload resets connections.
-func checkMigrateReq(ctx context.Context, r remote.Runner) error {
-	out, err := r.Run(ctx, "docker", "exec", Container, "cat", "/proc/sys/"+strings.ReplaceAll(migrateReq, ".", "/"))
+func checkMigrateReq(ctx context.Context, r remote.Runner, name string) error {
+	out, err := r.Run(ctx, "docker", "exec", name, "cat", "/proc/sys/"+strings.ReplaceAll(migrateReq, ".", "/"))
 	if err != nil {
 		return fmt.Errorf("reading %s in the proxy: %w", migrateReq, err)
 	}
 	if strings.TrimSpace(out) != "1" {
 		return fmt.Errorf("the proxy runs with %s=%s, not 1, so every deploy's reload would reset connections; "+
-			"remove the container (`docker rm -f %s`) and boot the proxy again", migrateReq, strings.TrimSpace(out), Container)
+			"remove the container (`docker rm -f %s`) and boot the proxy again", migrateReq, strings.TrimSpace(out), name)
 	}
 	return nil
 }
@@ -274,14 +294,14 @@ func stateDir(ctx context.Context, r remote.Runner) (string, error) {
 // gone has no network to join and costs a warning; any other failure is the boot's, because a route to
 // a container that runs and cannot be reached is an outage the boot would otherwise report as a success.
 //
-// It is two calls over SSH however many routes: in an upgrade it runs while 80 and 443 are down, and a
+// It is two calls over SSH however many routes: a deploy and an upgrade wait for it, and a
 // call per container and per network cost about 40 s on a server of twenty apps (hb-sites, 22.11).
 // Which networks to join depends on what docker says of the proxy and of each container, never on the
 // answer of a join: readScript reads it all, this decides, joinScript joins the list.
-func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment) error {
+func reattach(ctx context.Context, r remote.Runner, log io.Writer, name string, fs []Fragment) error {
 	type route struct{ host, app string }
 	of := map[string]route{}
-	read := []string{"sh", "-c", readScript, readName, Container}
+	read := []string{"sh", "-c", readScript, readName, name}
 	for _, f := range fs {
 		for _, rt := range f.Routes {
 			c, _, _ := strings.Cut(rt.Dial, ":")
@@ -298,7 +318,7 @@ func reattach(ctx context.Context, r remote.Runner, log io.Writer, fs []Fragment
 	}
 	joined, told := map[string]bool{}, 0
 	known := func(c string) bool { _, ok := of[c]; return ok }
-	join := []string{"sh", "-c", joinScript, joinName, Container}
+	join := []string{"sh", "-c", joinScript, joinName, name}
 	for _, line := range strings.Split(out, "\n") {
 		// The runner trims the output, and with it the tab before an empty last field: a field may be missing.
 		f := append(strings.Split(strings.TrimSpace(line), "\t"), "", "")
@@ -407,20 +427,20 @@ done`
 
 // awaitAnswer waits for a proxy that was just started to answer on its admin endpoint, which it does
 // once it has loaded its config: a container that is up is not yet a proxy that routes.
-func awaitAnswer(ctx context.Context, r remote.Runner) error {
+func awaitAnswer(ctx context.Context, r remote.Runner, name string) error {
 	// The bound covers the calls themselves, not only the pauses between them: a call that hangs past
 	// it is cancelled.
 	ctx, cancel := context.WithTimeout(ctx, answerWait)
 	defer cancel()
 	for {
-		_, err := r.Run(ctx, "docker", "exec", Container, "wget", "-q", "-O", "/dev/null", adminURL+"/config/")
+		_, err := r.Run(ctx, "docker", "exec", name, "wget", "-q", "-O", "/dev/null", adminURL+"/config/")
 		if err == nil && ctx.Err() == nil {
 			return nil
 		}
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("the proxy was started but did not answer within %s (`docker logs %s` says why — "+
-				"a certificate file its routes name and the server lacks stops it): %w", answerWait, Container, errors.Join(err, ctx.Err()))
+				"a certificate file its routes name and the server lacks stops it): %w", answerWait, name, errors.Join(err, ctx.Err()))
 		case <-time.After(answerPoll):
 		}
 	}

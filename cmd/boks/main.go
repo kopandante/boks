@@ -64,7 +64,8 @@ const usage = `usage: boks [-f boks.yml] <command>
                    every app on the server (once per server)
   proxy upgrade    replace the running proxy with proxy_image, which the config must name
                    (a boot leaves a running one alone);
-                   80 and 443 are down for the swap, and a failed one puts the old proxy back;
+                   a stand-in serves during the swap, and a failed one puts the old proxy back;
+                   needs root or sudo -n on the server, for iptables;
                    an image older than the running one (ban/gate in the tag) needs --force
   proxy unban <ip> lift the ban a rate rule or a trap gave one address, on each server, and say
                    which; a fingerprint's ban and the policy's deny stay (proxy of ban13 or later)

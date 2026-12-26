@@ -1369,10 +1369,15 @@ func caddyRunning(ctx context.Context, r remote.Runner) (bool, error) {
 // the driver named so the caps apply whatever the daemon's default driver is. s adds what the server's
 // policy needs: the egress port and the hosts file.
 func CreateArgs(image, abs string, s Shape) []string {
-	args := []string{"docker", "create", "--name", Container, "--restart", "unless-stopped", "--label", "boks.proxy=" + Kind,
+	return createArgs(Container, image, abs, s.HostsFile, append([]string{"-p", "80:80", "-p", "443:443"}, s.publish()...))
+}
+
+// createArgs are CreateArgs of the container name, with the options that publish its ports, if any.
+func createArgs(name, image, abs, hostsFile string, publish []string) []string {
+	args := []string{"docker", "create", "--name", name, "--restart", "unless-stopped", "--label", "boks.proxy=" + Kind,
 		"--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=5",
-		"--sysctl", migrateReq + "=1", "--network", Network, "-p", "80:80", "-p", "443:443"}
-	args = append(args, s.args()...)
+		"--sysctl", migrateReq + "=1", "--network", Network}
+	args = append(append(args, publish...), hostsArgs(hostsFile)...)
 	return append(args, "-v", DataVolume+":/data", "-v", CertsVolume+":/certs", "-v", abs+":"+mountDir+":ro",
 		image, "caddy", "run", "--config", inProxy(appliedPath()))
 }

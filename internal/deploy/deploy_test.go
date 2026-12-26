@@ -114,9 +114,10 @@ func newFake() *fake {
 	f.out["docker pull"] = "Digest: sha256:pulled"
 	f.out[loginCall] = "\nDigest: sha256:pulled"
 	f.out["sh -c umask 077 && mkdir -p .boks/_pulling"] = ".boks/_pulling/claim"
-	f.out[tagID] = "sha256:id"          // the image of a release recorded without a digest
-	f.out[netOwner] = "absent"          // the app's network is not made yet
-	f.out[applied] = "absent"           // the proxy has no applied config yet
+	f.out[tagID] = "sha256:id" // the image of a release recorded without a digest
+	f.out[netOwner] = "absent" // the app's network is not made yet
+	f.out[applied] = "absent"  // the proxy has no applied config yet
+	f.out["docker exec boks-proxy.standin cat /proc/sys/"] = "1"
 	f.out[migrateReq] = "1"             // the proxy runs with the sysctl a lossless reload needs
 	f.out[upstreams] = "[]"             // and holds no request in flight
 	f.out[probe] = "\nboks-probe 200 0" // and every copy it probes answers
@@ -480,6 +481,8 @@ func TestRunHappyPath(t *testing.T) {
 		ownBoks,
 		"sh -c if [ -f '.boks/_server/policy.json' ]; then echo present; cat '.boks/_server/policy.json'; else echo absent; fi",
 		"sh -c if [ -f '.boks/_proxy/caddy.json' ]; then echo present; cat '.boks/_proxy/caddy.json'; else echo absent; fi",
+		// No swap of the proxy was cut while its stand-in served.
+		`docker ps -a --filter name=^boks-proxy\.standin$ --format {{.Names}}`,
 		// Nor did another run change what serves meanwhile.
 		"sh -c if [ -e '.boks/demo/serving' ]; then cat '.boks/demo/serving'; fi",
 		// What the proxy serves for the app now: where a failed switch would send the routes back.
