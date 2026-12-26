@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/kopandante/boks/internal/config"
 )
@@ -306,19 +308,115 @@ func TestCheckHairpinAsksEveryTLSHost(t *testing.T) {
 // A host that does not answer fails the check, named with what the container got for it; a host that
 // answered is not named.
 func TestCheckHairpinFailsLoudly(t *testing.T) {
-	f := hairpinFake(hairpinMark + "https://a.example.com/\nConnecting to a.example.com (203.0.113.7:443)\nwget: download timed out\n" +
-		hairpinMark + "https://b.example.com/\nConnecting to b.example.com (203.0.113.7:443)\n  HTTP/1.1 200 OK\n")
-	err := CheckHairpin(context.Background(), f, &strings.Builder{}, hairpinConfig(t, true, "a.example.com", "b.example.com"))
-	if err == nil || !strings.Contains(err.Error(), "https://a.example.com/: Connecting to a.example.com (203.0.113.7:443) wget: download timed out") ||
-		strings.Contains(err.Error(), "b.example.com") || !strings.Contains(err.Error(), "at 203.0.113.7") || !strings.Contains(err.Error(), "`boks server apply`") {
-		t.Errorf("want a named, b not: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		f := hairpinFake(hairpinMark + "https://a.example.com/\nConnecting to a.example.com (203.0.113.7:443)\nwget: download timed out\n" +
+			hairpinMark + "https://b.example.com/\nConnecting to b.example.com (203.0.113.7:443)\n  HTTP/1.1 200 OK\n")
+		err := CheckHairpin(context.Background(), f, &strings.Builder{}, hairpinConfig(t, true, "a.example.com", "b.example.com"))
+		if err == nil || !strings.Contains(err.Error(), "https://a.example.com/: Connecting to a.example.com (203.0.113.7:443) wget: download timed out") ||
+			strings.Contains(err.Error(), "b.example.com") || !strings.Contains(err.Error(), "at 203.0.113.7") || !strings.Contains(err.Error(), "`boks server apply`") {
+			t.Errorf("want a named, b not: %v", err)
+		}
+		// A host the output says nothing about — the container cut short — has not answered either.
+		f = hairpinFake(hairpinMark + "https://a.example.com/\n  HTTP/1.1 200 OK\n")
+		if err := CheckHairpin(context.Background(), f, &strings.Builder{}, hairpinConfig(t, true, "a.example.com", "b.example.com")); err == nil ||
+			!strings.Contains(err.Error(), "https://b.example.com/") {
+			t.Errorf("want b named: %v", err)
+		}
+	})
+}
+
+// hairpinTurns answers each probe container with the next of outs, and the last from then on; each takes
+// as long as took says.
+func hairpinTurns(took time.Duration, outs ...string) *fake {
+	f := hairpinFake("")
+	n := 0
+	f.onRun = func(cmd string) {
+		if strings.HasPrefix(cmd, hairpinRun) {
+			f.out[hairpinRun] = outs[min(n, len(outs)-1)]
+			n++
+			time.Sleep(took)
+		}
 	}
-	// A host the output says nothing about — the container cut short — has not answered either.
-	f = hairpinFake(hairpinMark + "https://a.example.com/\n  HTTP/1.1 200 OK\n")
-	if err := CheckHairpin(context.Background(), f, &strings.Builder{}, hairpinConfig(t, true, "a.example.com", "b.example.com")); err == nil ||
-		!strings.Contains(err.Error(), "https://b.example.com/") {
-		t.Errorf("want b named: %v", err)
+	return f
+}
+
+// hairpinBroken is what a container gets from a proxy that reloads as it answers (hb-sites, 2026-12-26).
+const hairpinBroken = "Connecting to a.example.com (203.0.113.7:443)\nwget: error getting response: Invalid argument\n"
+
+// A host whose first request a reload of the proxy broke is asked again, alone, and its answer passes.
+func TestCheckHairpinAsksASilentHostAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := hairpinTurns(0, hairpinMark+"https://a.example.com/\n"+hairpinBroken+hairpinMark+"https://b.example.com/\n  HTTP/1.1 200 OK\n",
+			hairpinMark+"https://a.example.com/\n  HTTP/1.1 200 OK\n")
+		var log strings.Builder
+		if err := CheckHairpin(context.Background(), f, &log, hairpinConfig(t, true, "a.example.com", "b.example.com")); err != nil {
+			t.Fatal(err)
+		}
+		var runs []string
+		for _, c := range f.calls {
+			if strings.HasPrefix(c, hairpinRun) {
+				runs = append(runs, c)
+			}
+		}
+		if len(runs) != 2 || !strings.Contains(runs[1], "a.example.com") || strings.Contains(runs[1], "b.example.com") {
+			t.Errorf("want a asked again, b not: %q", runs)
+		}
+		for _, h := range []string{"a", "b"} {
+			if strings.Count(log.String(), "hairpin: https://"+h+".example.com/ answers") != 1 {
+				t.Errorf("want %s said to answer once: %s", h, log.String())
+			}
+		}
+	})
+}
+
+// A host that never answers is the error, with what it got at first, and asking again ends within
+// hairpinRetry: a firewall that drops costs each request 5 s, a refusal nothing.
+func TestCheckHairpinStopsAskingAHostThatNeverAnswers(t *testing.T) {
+	for _, c := range []struct {
+		took time.Duration
+		runs int
+	}{{5 * time.Second, 3}, {0, 8}} {
+		synctest.Test(t, func(t *testing.T) {
+			f := hairpinTurns(c.took, hairpinMark+"https://a.example.com/\n"+hairpinBroken, hairpinMark+"https://a.example.com/\n")
+			start := time.Now()
+			err := CheckHairpin(context.Background(), f, &strings.Builder{}, hairpinConfig(t, true, "a.example.com"))
+			if err == nil || !strings.Contains(err.Error(), "https://a.example.com/: Connecting to a.example.com (203.0.113.7:443) wget: error getting response: Invalid argument\n") ||
+				!strings.Contains(err.Error(), "`boks server apply` puts the rule back") {
+				t.Errorf("want a named with what it got: %v", err)
+			}
+			if n := strings.Count(strings.Join(f.calls, "\n"), hairpinRun); n != c.runs || time.Since(start)-c.took > hairpinRetry {
+				t.Errorf("%v a request: asked %d times in %v, want %d", c.took, n, time.Since(start), c.runs)
+			}
+		})
 	}
+}
+
+// Many hosts that a firewall drops do not make the retry longer: its container is given the time that is
+// left, and ends with it although a request is still running.
+func TestCheckHairpinBoundsARetryOfManyHosts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := hairpinTurns(0, "")
+		if err := CheckHairpin(context.Background(), f, &strings.Builder{}, hairpinConfig(t, true, "a.example.com", "b.example.com")); err == nil {
+			t.Fatal("want an error")
+		}
+		runs := f.calls[f.callAt(hairpinRun):]
+		if len(runs) < 3 || strings.Contains(runs[0], "-c timeout") || !strings.Contains(runs[1], "-c timeout 13 sh -c '") || !strings.Contains(runs[2], "-c timeout 11 sh -c '") {
+			t.Errorf("want each retry bounded by the time left: %q", runs)
+		}
+	})
+}
+
+// A deploy that is interrupted does not wait for the retry.
+func TestCheckHairpinStopsWithItsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		start := time.Now()
+		err := CheckHairpin(ctx, hairpinTurns(0, ""), &strings.Builder{}, hairpinConfig(t, true, "a.example.com"))
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != time.Second {
+			t.Errorf("want the context's error at once: %v after %v", err, time.Since(start))
+		}
+	})
 }
 
 // A server whose address cannot be read is an error, and nothing is run.
