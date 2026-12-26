@@ -180,7 +180,7 @@ func realFlock(t *testing.T, bin string) {
 	if _, err := exec.LookPath("perl"); err != nil {
 		t.Skip("perl is needed to stand in for flock")
 	}
-	stub(t, bin, "flock", `n=; [ "$1" = -n ] && { n=1; shift; }
+	stub(t, bin, "flock", `n=; [ "$1" = -n ] && { n=1; shift; }; [ "$1" = -w ] && shift 2
 exec perl -MFcntl=:flock -e 'open(my $f, ">&=", $ARGV[0]) or die "fd: $!"; flock($f, LOCK_EX | ($ARGV[1] ? LOCK_NB : 0)) or exit 1' "$1" "$n"
 `)
 }

@@ -15,8 +15,8 @@ func TestUnlockOwnFromTheCommandLine(t *testing.T) {
 		args    string
 		holders string // whose admission lock may go; "" is a refusal
 	}{
-		{"unlock", "web.*|_proxy.*)"},
-		{"unlock --own", "web.*)"},
+		{"unlock", "web.*|_guard.web.*|_proxy.*)"},
+		{"unlock --own", "web.*|_guard.web.*)"},
 		{"unlock --onw", ""},
 		{"unlock --own web", ""},
 	} {

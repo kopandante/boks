@@ -289,3 +289,16 @@ func TestCandidateConfigTakesTheGatesSecrets(t *testing.T) {
 		t.Errorf("config differs from Config of the gated policy")
 	}
 }
+
+// The first boks with `check` sent the bare policy. What is old then is the one that asks, and advising a
+// newer build on the server would change nothing (boks#164).
+func TestCandidateConfigSaysWhichBoksIsOld(t *testing.T) {
+	for in, want := range map[string]string{
+		string(marshal(Policy{Revision: 4})): "the boks that asks is older than this one",
+		`{"policy": {}, "newer": 1}`:         "this boks is older than the one that asks",
+	} {
+		if _, err := CandidateConfig(context.Background(), home(t, ""), []byte(in)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", in, err, want)
+		}
+	}
+}

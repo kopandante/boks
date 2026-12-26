@@ -100,7 +100,7 @@ func TestARefusedLoginChangesNothing(t *testing.T) {
 		!strings.Contains(err.Error(), "nothing was changed") {
 		t.Fatalf("want the refused login named, got %v", err)
 	}
-	if !changedNothing(f) || f.has(admitTake("demo")) {
+	if !changedNothing(f) || f.at("ln -sn demo.") >= 0 {
 		t.Errorf("nothing may change: %v", f.calls)
 	}
 	if f.has("mkdir /tmp/boks-demo.lock") {
@@ -131,7 +131,7 @@ func TestATokenRefusedAtThePullIsNamed(t *testing.T) {
 		!strings.Contains(err.Error(), "nothing was changed") {
 		t.Fatalf("want the token named, got %v", err)
 	}
-	if !changedNothing(f) || f.has(admitTake("demo")) {
+	if !changedNothing(f) || f.at("ln -sn demo.") >= 0 {
 		t.Errorf("nothing may change: %v", f.calls)
 	}
 	// Any other failure of the pull is said as it is.

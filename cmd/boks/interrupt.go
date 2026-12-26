@@ -10,13 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kopandante/boks/internal/deploy"
 	"github.com/kopandante/boks/internal/remote"
 )
-
-// cleanupLimit is how long an interrupted run may take to finish the command under way and clean up. The
-// longest part is putting the routes back behind another deploy, which waits for the admission lock
-// up to five minutes; the rest is stops of up to 45s each and starts.
-const cleanupLimit = 7 * time.Minute
 
 // repeatWindow is how soon after the first a signal of the same kind is that one again: GNU timeout,
 // which CI runs boks under, signals the process and then its whole group.
@@ -24,8 +20,8 @@ const repeatWindow = time.Second
 
 // interruptible is the context a command that reaches servers runs under. The first SIGINT, SIGTERM or
 // SIGHUP cancels it with remote.ErrInterrupted: the command under way finishes, no other starts, and
-// the run undoes or completes what it began and gives its locks back. The second, or cleanupLimit,
-// ends the process at once, whatever is left on the server.
+// the run undoes or completes what it began and gives its locks back. The second, or deploy.CleanupLimit,
+// which the cleanup's waits are cut to fit, ends the process at once, whatever is left on the server.
 //
 // A signal boks was started with ignored (nohup, a shell's background job) stays ignored.
 func interruptible(errw io.Writer) (context.Context, func()) {
@@ -66,8 +62,8 @@ func interruptible(errw io.Writer) (context.Context, func()) {
 				if first == nil {
 					first, at = s, time.Now()
 					cancel(remote.ErrInterrupted)
-					limit = time.After(cleanupLimit)
-					say(errw, "%s: finishing the step under way and cleaning up, up to %s; a second signal exits at once\n", s, cleanupLimit)
+					limit = time.After(deploy.CleanupLimit)
+					say(errw, "%s: finishing the step under way and cleaning up, up to %s; a second signal exits at once\n", s, deploy.CleanupLimit)
 					continue
 				}
 				// A closed terminal sends SIGHUP twice, from the kernel and from the shell: no one asked twice.
@@ -76,7 +72,7 @@ func interruptible(errw io.Writer) (context.Context, func()) {
 				}
 				abandon(s.String() + " after " + first.String())
 			case <-limit:
-				abandon("the cleanup did not end within " + cleanupLimit.String())
+				abandon("the cleanup did not end within " + deploy.CleanupLimit.String())
 			}
 		}
 	}()
