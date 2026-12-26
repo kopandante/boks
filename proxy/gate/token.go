@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -110,4 +111,34 @@ func (h *Handler) verify(tok string, now time.Time) (payload, string) {
 		return p, "expired"
 	}
 	return p, ""
+}
+
+// nonceRe is the nonce createApiToken writes: nothing else of a token nobody verified goes into a header.
+var nonceRe = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// tokenMark is the Server-Timing of a refusal over the token, as request-gate 2.4 writes it (tokenRefused):
+// a page sees neither the code nor the body of an <img>'s answer, but it does see this header, and lib/security
+// 2.13 asks for the image once more by it (cars-cli#586). On any other refusal it would have the browser
+// repeat what will not pass. The nonce is the refused token's, whatever is wrong with the token: by it the client
+// tells whether the token has changed since, and an empty one reads as changed.
+func tokenMark(tok string) string {
+	return `cars-token;desc="` + refusedNonce(tok) + `"`
+}
+
+// refusedNonce is the nonce of a token not verified; "" for one the sites do not write.
+func refusedNonce(tok string) string {
+	enc, _, _ := strings.Cut(tok, ".")
+	raw, err := decodePayload(enc)
+	if err != nil {
+		return ""
+	}
+	var fields map[string]any
+	if json.Unmarshal(raw, &fields) != nil {
+		return ""
+	}
+	nonce, _ := fields["nonce"].(string)
+	if _, ok := fields["iat"].(float64); !ok || !nonceRe.MatchString(nonce) {
+		return ""
+	}
+	return nonce
 }

@@ -221,20 +221,22 @@ func (h *Handler) Validate() error {
 	return nil
 }
 
-// refusal is a response of the gate: the code and the error request-gate answers with.
+// refusal is a response of the gate: the code and the error request-gate answers with. token says that the
+// visitor's token is what is wrong, and a new one may pass: such a refusal alone carries tokenMark.
 type refusal struct {
 	status int
 	error  string
+	token  bool
 }
 
 var (
-	accessDenied    = &refusal{http.StatusUnauthorized, "Access denied"}
-	foreignOrigin   = &refusal{http.StatusForbidden, "Access denied"}
-	forbidden       = &refusal{http.StatusForbidden, "Forbidden"}
-	fpMismatch      = &refusal{http.StatusForbidden, "Fingerprint mismatch"}
-	addressMismatch = &refusal{http.StatusForbidden, "Token address mismatch"}
-	badPath         = &refusal{http.StatusBadRequest, "Bad request"}
-	unavailable     = &refusal{http.StatusServiceUnavailable, "Service unavailable"}
+	accessDenied    = &refusal{http.StatusUnauthorized, "Access denied", true}
+	foreignOrigin   = &refusal{http.StatusForbidden, "Access denied", false}
+	forbidden       = &refusal{http.StatusForbidden, "Forbidden", false}
+	fpMismatch      = &refusal{http.StatusForbidden, "Fingerprint mismatch", false}
+	addressMismatch = &refusal{http.StatusForbidden, "Token address mismatch", true}
+	badPath         = &refusal{http.StatusBadRequest, "Bad request", false}
+	unavailable     = &refusal{http.StatusServiceUnavailable, "Service unavailable", false}
 )
 
 // decision is the gate's verdict on a request: what the access log records, and the refusal when there is one.
@@ -273,6 +275,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	}
 	switch {
 	case d.refuse != nil:
+		if d.refuse.token {
+			w.Header().Set("Server-Timing", tokenMark(requestToken(r)))
+		}
 		return refuse(w, d.refuse)
 	case d.verdict == "issue":
 		var err error
