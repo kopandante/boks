@@ -61,7 +61,7 @@ func TestStandInOnDocker(t *testing.T) {
 			t.Errorf("from a container of another network: %s serves, want %s", got, want)
 		}
 	}
-	rules := func() string { return run("sh", "-c", asRoot+"$S iptables-save | grep -i standin; true") }
+	rules := func() string { return run("sh", "-c", asRoot+"$S iptables-save | grep -i standin || true") }
 
 	run("sh", "-c", firewallScript, firewallCall)
 	serves(Container)
