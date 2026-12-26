@@ -153,6 +153,8 @@ type launch struct {
 // drain one queue twice), and the one storage with a single writer needs (two copies on one SQLite
 // volume can corrupt it).
 func put(ctx context.Context, r remote.Runner, log io.Writer, cfg *config.Config, l launch, o Options) error {
+	ctx, watched := noteInterrupt(ctx)
+	defer watched()
 	// Before anything on the server changes, the proxy included: a deploy that has to be refused
 	// for its data must leave the server as it found it.
 	routed := len(cfg.Ports) > 0

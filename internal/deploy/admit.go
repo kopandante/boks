@@ -126,7 +126,7 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 		poll = time.Second
 	}
 	// The wait is for one holder: when another takes the lock over, it starts anew, or that one would be
-	// said to have held it all along.
+	// said to have held it all along. A run that was interrupted has a bound over all of them (cleanupWaits).
 	deadline, limit, seen := time.Now().Add(wait), wait, ""
 	waiting, vanished, tookBack := "", 0, false
 	for {
@@ -179,6 +179,10 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 			}
 			waiting = owner
 		}
+		if until, bound := cleanupWaits(ctx); bound && owner != "" && time.Now().After(until) {
+			return nil, fmt.Errorf("%s holds the admission lock %s, and an interrupted run waits for it no longer: it has %s for its whole cleanup",
+				holderName(owner), admitLock, CleanupLimit)
+		}
 		if time.Now().After(deadline) {
 			if owner == "" {
 				return nil, fmt.Errorf("could not take the admission lock %s: %w", admitLock, err)
@@ -197,6 +201,14 @@ func admitFor(ctx context.Context, r remote.Runner, log io.Writer, app string, h
 		case <-time.After(poll):
 		}
 	}
+}
+
+// holderName is the holder of the admission lock as a person knows it.
+func holderName(owner string) string {
+	if owner == proxyHolder {
+		return "a `boks proxy`, `boks cert` or `boks server` run"
+	}
+	return "the deploy of " + owner
 }
 
 // ownerApp is the app named in a lock token.
