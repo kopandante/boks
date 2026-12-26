@@ -38,6 +38,19 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	build()
 
 	g := &gate{slots: c.Slots}
+	if m := c.Memory; m != nil {
+		m.meminfo = "/proc/meminfo"
+		if err := m.fits(c.Roles); err != nil {
+			return err
+		}
+		g.room = func(weight, fresh int) bool {
+			ok, err := m.room(weight, fresh)
+			if err != nil {
+				log.Error("memory", "err", err)
+			}
+			return ok
+		}
+	}
 	workers := map[string]*worker{}
 	for _, s := range c.Sets {
 		workers[s.String()] = &worker{set: s, role: c.Roles[s.Role], machine: c.Machine, probe: c.Probe, docker: d, gate: g, express: c.Express,
@@ -87,6 +100,17 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 			build()
 		}
 	})
+	if c.Memory != nil {
+		wg.Go(func() {
+			var said time.Time
+			for sleep(ctx, 5*time.Second) {
+				if n := g.look(); n > 0 && time.Since(said) >= 5*time.Minute {
+					log.Info("jobs wait for a place or for memory", "jobs", n)
+					said = time.Now()
+				}
+			}
+		})
+	}
 	if c.Metrics != "" {
 		wg.Go(func() {
 			for sleep(ctx, 15*time.Second) {
