@@ -40,11 +40,10 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	g := &gate{slots: c.Slots}
 	if m := c.Memory; m != nil {
 		m.meminfo = "/proc/meminfo"
-		g.room = func(weight, used int) bool {
-			ok, err := m.room(weight, used)
-			if err != nil { // the slots still hold: a queue that stops for a file would stop every repository
+		g.room = func(weight, fresh int) bool {
+			ok, err := m.room(weight, fresh)
+			if err != nil {
 				log.Error("memory", "err", err)
-				return true
 			}
 			return ok
 		}
@@ -100,8 +99,12 @@ func Run(ctx context.Context, c *Config, log *slog.Logger) error {
 	})
 	if c.Memory != nil {
 		wg.Go(func() {
+			var said time.Time
 			for sleep(ctx, 5*time.Second) {
-				g.look()
+				if n := g.look(); n > 0 && time.Since(said) >= 5*time.Minute {
+					log.Info("jobs wait for a place or for memory", "jobs", n)
+					said = time.Now()
+				}
 			}
 		})
 	}

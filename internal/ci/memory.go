@@ -3,54 +3,35 @@ package ci
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
-// Memory lets a job in only when the machine has the memory for it at that moment, whoever took the rest. With it the
-// weight of a role is GiB. The slots stay the ceiling.
+// Memory lets the next job in only when the machine keeps its reserve after it, whoever took the rest. With it the
+// weight of a role is the GiB a job is expected to take.
 type Memory struct {
-	// Cgroup is the directory of the slice all the jobs are in.
-	Cgroup string `yaml:"cgroup"`
-	// Reserve is how many GiB must stay available after the job took its weight.
+	// Reserve is how many GiB must stay available with the next job up.
 	Reserve int `yaml:"reserve"`
 
 	meminfo string // /proc/meminfo, another file in the tests
 }
 
-const gib = 1 << 30
+// settles is how long a job counts for its whole weight: it installs and compiles before it takes its memory. After
+// that only what it really holds counts, so light jobs do not keep others waiting for memory they never take.
+const settles = 3 * time.Minute
 
-// room reports whether weight more fits next to the jobs of weight used that are up. A job takes its memory minutes
-// after its start, so what the running ones have not taken yet is not free.
-func (m *Memory) room(weight, used int) (bool, error) {
-	available, err := field(m.meminfo, "MemAvailable:", 1<<10)
+// room reports whether weight more fits. fresh is the weight of the jobs that have not settled.
+func (m *Memory) room(weight, fresh int) (bool, error) {
+	b, err := os.ReadFile(m.meminfo)
 	if err != nil {
 		return false, err
 	}
-	var held int64
-	for _, k := range []string{"anon", "shmem"} { // the page cache is given back on demand and is in MemAvailable
-		n, err := field(filepath.Join(m.Cgroup, "memory.stat"), k, 1)
-		if err != nil {
-			return false, err
-		}
-		held += n
-	}
-	promised := max(0, int64(used)*gib-held)
-	return available-promised >= int64(weight+m.Reserve)*gib, nil
-}
-
-// field is the number after key in a file of "key number" lines.
-func field(path, key string, unit int64) (int64, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0, err
-	}
 	for line := range strings.Lines(string(b)) {
-		if f := strings.Fields(line); len(f) > 1 && f[0] == key {
-			n, err := strconv.ParseInt(f[1], 10, 64)
-			return n * unit, err
+		if f := strings.Fields(line); len(f) > 1 && f[0] == "MemAvailable:" {
+			kib, err := strconv.Atoi(f[1])
+			return kib >= (weight+fresh+m.Reserve)<<20, err
 		}
 	}
-	return 0, fmt.Errorf("%s: no %s", path, key)
+	return false, fmt.Errorf("%s: no MemAvailable", m.meminfo)
 }
