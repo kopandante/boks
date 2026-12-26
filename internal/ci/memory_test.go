@@ -27,7 +27,7 @@ func TestNextJobKeepsTheReserve(t *testing.T) {
 			return ok
 		}}
 		free(12)
-		a, b := g.enter(5, false), g.enter(5, false)
+		a, b := g.enter(5, false, time.Now()), g.enter(5, false, time.Now())
 		if !a.granted || b.granted {
 			t.Fatalf("a %v b %v: a is about to take 5, 12 is not room for 5 more and the reserve", a.granted, b.granted)
 		}
@@ -38,7 +38,7 @@ func TestNextJobKeepsTheReserve(t *testing.T) {
 		}
 		time.Sleep(settles)
 		free(7) // the neighbours took the rest
-		c := g.enter(5, true)
+		c := g.enter(5, true, time.Now())
 		if c.granted {
 			t.Error("let in at the expense of the reserve")
 		}
@@ -46,7 +46,7 @@ func TestNextJobKeepsTheReserve(t *testing.T) {
 		if g.look(); !c.granted {
 			t.Error("did not notice the memory others gave back")
 		}
-		d := g.enter(5, false)
+		d := g.enter(5, false, time.Now())
 		if g.leave(c); !d.granted {
 			t.Error("one that left still counts as fresh")
 		}
@@ -56,13 +56,13 @@ func TestNextJobKeepsTheReserve(t *testing.T) {
 func TestJobCountsFromItsStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := &gate{room: func(_, fresh int) bool { return fresh < 5 }}
-		runner := g.enter(5, false)
+		runner := g.enter(5, false, time.Now())
 		time.Sleep(settles)
 		if n := g.unsettled(); n != 0 {
 			t.Fatalf("%d after it settled", n)
 		}
 		g.weigh(runner, 5)
-		if next := g.enter(1, false); next.granted {
+		if next := g.enter(1, false, time.Now()); next.granted {
 			t.Error("the job of a runner that waited long has taken nothing yet, and does not count")
 		}
 	})

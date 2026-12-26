@@ -14,20 +14,20 @@ import (
 func TestGateOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := &gate{slots: 3}
-		a := g.enter(2, false)
-		heavy := g.enter(3, false)
-		light := g.enter(1, false)
-		free := g.enter(0, false)
+		a := g.enter(2, false, time.Now())
+		heavy := g.enter(3, false, time.Now())
+		light := g.enter(1, false, time.Now())
+		free := g.enter(0, false, time.Now())
 		if !a.granted || heavy.granted || !light.granted || !free.granted {
 			t.Fatalf("a %v heavy %v light %v free %v: a light one takes the place the heavy one cannot use", a.granted, heavy.granted, light.granted, free.granted)
 		}
 		time.Sleep(patience)
-		late := g.enter(1, false)
+		late := g.enter(1, false, time.Now())
 		g.leave(light)
 		if late.granted {
 			t.Error("light ones pass the heavy one for ever")
 		}
-		first := g.enter(1, true)
+		first := g.enter(1, true, time.Now())
 		if !first.granted {
 			t.Error("one that is first waits behind one that is not")
 		}
@@ -44,7 +44,7 @@ func TestGateOrder(t *testing.T) {
 		if !late.granted || g.used != 1 {
 			t.Errorf("late %v used %d", late.granted, g.used)
 		}
-		huge := g.enter(9, false)
+		huge := g.enter(9, false, time.Now())
 		g.leave(late)
 		if !huge.granted {
 			t.Error("a job heavier than the machine waits for ever")
@@ -54,8 +54,8 @@ func TestGateOrder(t *testing.T) {
 
 func TestNobodyPassesOneThatIsFirst(t *testing.T) {
 	g := &gate{slots: 2}
-	a, b := g.enter(1, false), g.enter(1, false)
-	deploy, light := g.enter(2, true), g.enter(1, false)
+	a, b := g.enter(1, false, time.Now()), g.enter(1, false, time.Now())
+	deploy, light := g.enter(2, true, time.Now()), g.enter(1, false, time.Now())
 	g.leave(a)
 	if light.granted {
 		t.Error("a light one took the place a deploy waits for")
@@ -70,7 +70,7 @@ func TestGateGivesUpAndHoldsOver(t *testing.T) {
 	g := &gate{slots: 1}
 	up := g.hold(1)
 	second := g.hold(1) // adopted: it runs, room or not
-	quits, next := g.enter(1, false), g.enter(1, false)
+	quits, next := g.enter(1, false, time.Now()), g.enter(1, false, time.Now())
 	if !g.quit(quits) {
 		t.Error("a waiting one could not give up")
 	}
@@ -432,5 +432,95 @@ func TestEachJobTakenBackHasItsOwnMinute(t *testing.T) {
 		time.Sleep(keepFor)
 		w.scale(t.Context(), nil, nil)
 		w.wg.Wait()
+	})
+}
+
+// heavy is a message about a pull request's job of a run: given to the set, or taken back from it.
+func heavy(asked int, run int64, id string, back bool) *scaleset.RunnerScaleSetMessage {
+	m := stats(asked)
+	j := scaleset.JobMessageBase{JobID: id, WorkflowRunID: run, JobDisplayName: "check", EventName: "pull_request"}
+	if back {
+		m.JobCompletedMessages = []*scaleset.JobCompleted{{Result: "canceled", JobMessageBase: j}}
+	} else {
+		m.JobAssignedMessages = []*scaleset.JobAssigned{{JobMessageBase: j}}
+	}
+	return m
+}
+
+// autohubkorea-site, 26.12: every five minutes the merge-gate of the same set took the runner the check stood in the queue
+// with, and the check waited anew while the jobs of other sets went by.
+func TestAHeavyJobKeepsItsAgeWhenAnExpressOneTakesItsRunner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h, g := newHost(), &gate{slots: 6}
+		w, _ := newWorker(h, Role{Image: "job", Weight: 6})
+		w.gate, w.express = g, []string{"issue_comment"}
+		light := g.enter(1, false, time.Now()) // other sets keep the machine from ever being empty
+		w.scale(t.Context(), nil, heavy(1, 7, "a", false))
+		time.Sleep(patience - time.Second)
+		w.scale(t.Context(), nil, heavy(0, 7, "a", true))
+		w.scale(t.Context(), nil, given(1, "gate"))
+		synctest.Wait()
+		n := w.names()[0]
+		if h.up() != 1 {
+			t.Fatal("the express job waits")
+		}
+		m := heavy(1, 7, "b", false) // the check again, under a new id
+		m.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: n, JobMessageBase: scaleset.JobMessageBase{JobID: "gate", EventName: "issue_comment"}}}
+		m.JobCompletedMessages = []*scaleset.JobCompleted{{RunnerName: n, JobMessageBase: scaleset.JobMessageBase{JobID: "gate", EventName: "issue_comment"}}}
+		w.scale(t.Context(), nil, m)
+		h.set(n, "exited")
+		time.Sleep(5 * time.Second)
+		if next := g.enter(1, false, time.Now()); next.granted {
+			t.Error("the check has waited its five minutes, and is passed again")
+		}
+		g.leave(light)
+		synctest.Wait()
+		if h.up() != 1 {
+			t.Error("the check has the machine to itself and does not run")
+		}
+		start := stats(1)
+		start.JobStartedMessages = []*scaleset.JobStarted{{RunnerName: w.names()[0], JobMessageBase: scaleset.JobMessageBase{WorkflowRunID: 7, JobDisplayName: "check", EventName: "pull_request"}}}
+		w.note(start)
+		if len(w.owed) != 0 {
+			t.Errorf("a job that runs is still owed: %v", w.owed)
+		}
+		w.note(stats(0))
+		h.endAll()
+		w.wg.Wait()
+	})
+}
+
+func TestAgeOfTheSet(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, _ := newWorker(newHost(), Role{Image: "job"})
+		w.express = []string{"issue_comment"}
+		w.note(given(1, "gate"))
+		time.Sleep(time.Minute)
+		if !w.oldest().Equal(time.Now()) {
+			t.Error("an express job gives the set an age: it has a way of its own")
+		}
+		came := time.Now()
+		w.note(heavy(1, 7, "a", false))
+		time.Sleep(time.Minute)
+		w.note(heavy(1, 8, "b", false))
+		if !w.oldest().Equal(came) {
+			t.Error("not the oldest job's")
+		}
+		w.note(heavy(1, 7, "a", true)) // cancelled for good, the other goes on waiting
+		for range 7 {
+			time.Sleep(5 * time.Minute)
+			w.note(heavy(1, 8, "b", true))
+			w.note(heavy(1, 8, "b", false))
+		}
+		if !w.oldest().Equal(came.Add(time.Minute)) {
+			t.Error("a cancelled job still counts")
+		}
+		// After a restart the age is what GitHub knows of the job.
+		m := heavy(1, 9, "c", false)
+		m.JobAssignedMessages[0].QueueTime = came.Add(-time.Hour)
+		w.note(m)
+		if !w.oldest().Equal(came.Add(-time.Hour)) {
+			t.Error("a restart makes the job young")
+		}
 	})
 }

@@ -49,9 +49,41 @@ type worker struct {
 	desired int
 	// hurry are the express jobs that came and have not started yet, by job, and when they came.
 	hurry map[string]time.Time
+	// owed are the other jobs that came and have not started yet, by run and name: GitHub takes a waiting job back every
+	// five minutes and gives it again under a new id.
+	owed map[string]owed
 	// surplus is since when more runners are there than asked for; zero when not so.
 	surplus time.Time
 	wg      sync.WaitGroup
+}
+
+// owed is a job that waits for a runner.
+type owed struct {
+	since time.Time // when it came first
+	heard time.Time // when GitHub spoke of it last
+}
+
+// owedFor is how long a job GitHub is silent about is remembered: one that waits is heard of every few minutes, one that
+// was cancelled no more.
+const owedFor = 30 * time.Minute
+
+func jobKey(j scaleset.JobMessageBase) string {
+	return fmt.Sprintf("%d/%s", j.WorkflowRunID, j.JobDisplayName)
+}
+
+// oldest is since when the set waits. A runner is asked for by the set, not by a job, and an express job may take the one
+// that stood in the queue: the next one takes over the age of the job still waiting, or a heavy job would start its wait
+// anew each time and light ones of other sets pass it for ever.
+func (w *worker) oldest() time.Time {
+	at := time.Now()
+	for key, o := range w.owed {
+		if time.Since(o.heard) > owedFor {
+			delete(w.owed, key)
+		} else if o.since.Before(at) {
+			at = o.since
+		}
+	}
+	return at
 }
 
 type runner struct {
@@ -129,6 +161,12 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 			w.surplus = time.Now() // each job taken back has its own minute to come again
 		}
 		delete(w.hurry, j.JobID)
+		if o, ok := w.owed[jobKey(j.JobMessageBase)]; ok && j.RunnerName == "" {
+			o.heard = time.Now()
+			w.owed[jobKey(j.JobMessageBase)] = o
+		} else {
+			delete(w.owed, jobKey(j.JobMessageBase))
+		}
 		w.log.Info("job completed", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID, "result", j.Result)
 	} // Told of every job that comes, by itself or acquired. One that waits for five minutes GitHub takes back and gives
 	// again: that is "completed" with no runner, and "assigned" after it, at times in one message.
@@ -138,8 +176,22 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 				w.hurry = map[string]time.Time{}
 			}
 			w.hurry[j.JobID] = time.Now()
+		} else {
+			if w.owed == nil {
+				w.owed = map[string]owed{}
+			}
+			o, ok := w.owed[jobKey(j.JobMessageBase)]
+			if !ok {
+				o.since = time.Now()
+				// Known to GitHub for longer when this dispatcher has just started.
+				if !j.QueueTime.IsZero() && j.QueueTime.Before(o.since) {
+					o.since = j.QueueTime
+				}
+			}
+			o.heard = time.Now()
+			w.owed[jobKey(j.JobMessageBase)] = o
 		}
-		w.log.Info("job assigned", "event", j.EventName, "id", j.JobID, "job", j.JobDisplayName, "run", j.WorkflowRunID)
+		w.log.Info("job assigned", "event", j.EventName, "id", j.JobID, "job", j.JobDisplayName, "run", j.WorkflowRunID, "queued", j.QueueTime)
 	}
 	for _, j := range m.JobStartedMessages {
 		if r := w.runners[j.RunnerName]; r != nil {
@@ -152,6 +204,7 @@ func (w *worker) note(m *scaleset.RunnerScaleSetMessage) {
 			}
 		}
 		delete(w.hurry, j.JobID)
+		delete(w.owed, jobKey(j.JobMessageBase))
 		w.log.Info("job started", "runner", j.RunnerName, "job", j.JobDisplayName, "run", j.WorkflowRunID)
 	}
 
@@ -173,7 +226,7 @@ func (w *worker) reconcile(ctx context.Context) {
 	tickets := map[string]*ticket{}
 	for range start {
 		name := runnerName(w.machine, w.set.Repo)
-		tickets[name] = w.gate.enter(w.role.Weight, w.role.First)
+		tickets[name] = w.gate.enter(w.role.Weight, w.role.First, w.oldest())
 		w.runners[name] = &runner{since: time.Now(), ticket: tickets[name]}
 	}
 	w.pass()
